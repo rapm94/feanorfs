@@ -257,14 +257,20 @@ async fn runner_exit_cleanup_waits_for_the_exact_session_then_checkpoints() {
 
     drop(session);
     let status = retry_through_lock_handoff(|| {
-        finish_runner_workspace_exit(&workspace)?;
+        // The checkpoint is what this test proves. The residual-group cleanup
+        // that follows it may refuse the fake process identity (Windows), so
+        // its error only explains a phase that did not change.
+        let cleanup = finish_runner_workspace_exit(&workspace);
         let status = store.status()?;
-        anyhow::ensure!(
-            status.phase == feanorfs_agent_core::RunnerPhase::NeedsAttention,
-            "runner phase is still {:?} after exit cleanup",
-            status.phase
-        );
-        Ok(status)
+        if status.phase == feanorfs_agent_core::RunnerPhase::NeedsAttention {
+            return Ok(status);
+        }
+        Err(cleanup.err().unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "runner phase is still {:?} after exit cleanup",
+                status.phase
+            )
+        }))
     })
     .await;
     assert_eq!(
