@@ -247,7 +247,7 @@ fn dispatcher_name(explicit: Option<&str>) -> Result<String> {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    feanorfs_common::now_unix_ms()
 }
 
 fn attempt_status(attempt: &IntegratorAttempt) -> IntegratorAttemptStatus {
@@ -345,6 +345,7 @@ async fn send_assignment_request(
             about_snapshot: Some(assignment.about_snapshot.clone()),
             reply_to: None,
             from: Some(dispatcher.to_string()),
+            about_workspace: None,
         },
     )
     .await?;
@@ -1310,7 +1311,7 @@ pub async fn materialize_conflicts(
         edits.push((edit.clone(), kind));
     }
 
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = feanorfs_common::now_unix_ms();
     let dir = crate::paths::conflicts_dir(ctx.base)?.join(format!("materialize_{ts}"));
     tokio::fs::create_dir_all(&dir).await?;
 
@@ -2334,6 +2335,7 @@ pub async fn integrator_reply(
             about_snapshot: Some(offer.about_snapshot.clone()),
             reply_to: Some(offer.request_message_id.clone()),
             from: Some(agent.to_string()),
+            about_workspace: None,
         },
     )
     .await?;
@@ -2363,6 +2365,7 @@ mod offer_tests {
             about_snapshot: "b".repeat(64),
             reply_to: None,
             created_at_ms: i64::from(id),
+            about_workspace: None,
         }
     }
 
@@ -2462,6 +2465,7 @@ mod tests {
             },
             body: encode_integrator_profile(profile).unwrap(),
             about_snapshot: "a".repeat(64),
+            about_workspace: None,
             reply_to: reply_to.map(str::to_string),
             created_at_ms: 2,
         }

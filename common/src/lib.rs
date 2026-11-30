@@ -24,6 +24,7 @@
 
 pub mod agent_contract;
 pub mod coordination_contract;
+pub mod fleet_contract;
 pub mod git_baseline;
 pub mod hub_contract;
 pub mod integrator_contract;
@@ -56,6 +57,20 @@ pub use coordination_contract::{
     IntegratorReplyInput, IntegratorReplyKind, IntegratorReplyResult, LifecycleItem, LifecycleKind,
     LifecycleStage, NextAction, RosterEntry, CAPABILITY_RECIPIENT_PREFIX,
     COORDINATION_SCHEMA_VERSION,
+};
+pub use fleet_contract::{
+    encode_flow_signal, is_valid_credential_ref, is_valid_workspace_ref, parse_flow_signal,
+    validate_fleet_manifest, validate_flow_signal, validate_flow_view, validate_peer_entry,
+    validate_peer_events, validate_peer_registry, validate_presence_snapshot, FleetManifest,
+    FleetService, FlowEdge, FlowSignalKind, FlowSignalProfile, FlowView, PeerDirection, PeerEntry,
+    PeerEvent, PeerEventKind, PeerEventsFile, PeerRegistry, PresenceEntry, PresenceSnapshot,
+    FLEET_DEFAULT_PRESENCE_TTL_MS, FLEET_FLOW_DISCRIMINATOR, FLEET_MAX_CREDENTIAL_REF_BYTES,
+    FLEET_MAX_DETAIL_BYTES, FLEET_MAX_ENDPOINT_BYTES, FLEET_MAX_EVENT_DETAIL_BYTES,
+    FLEET_MAX_FLOW_EDGES, FLEET_MAX_FLOW_NODES, FLEET_MAX_FLOW_PROFILE_BYTES, FLEET_MAX_PEERS,
+    FLEET_MAX_PEER_EVENTS, FLEET_MAX_PRESENCE, FLEET_MAX_PRESENCE_TTL_MS, FLEET_MAX_SERVICES,
+    FLEET_MAX_SERVICE_CAPABILITIES, FLEET_MAX_SERVICE_PATH_BYTES, FLEET_MAX_SERVICE_SCOPE,
+    FLEET_MAX_SERVICE_SCOPE_BYTES, FLEET_MAX_TOPIC_BYTES, FLEET_MAX_WORKSPACE_BYTES,
+    FLEET_MIN_PRESENCE_TTL_MS,
 };
 pub use invite::{
     decode_hub_invite, decode_invite, encode_hub_invite, encode_invite, hub_ca_fingerprint,
@@ -163,6 +178,40 @@ pub fn generate_password() -> Result<String> {
     getrandom::fill(&mut seed)
         .map_err(|e| anyhow::anyhow!("Failed to generate random bytes: {e}"))?;
     Ok(blake3::hash(&seed).to_hex().to_string())
+}
+
+/// Current wall-clock time as Unix milliseconds, floored like
+/// `chrono::Utc::now().timestamp_millis()`.
+#[must_use]
+pub fn now_unix_ms() -> i64 {
+    unix_millis_at(std::time::SystemTime::now())
+}
+
+/// Current wall-clock time as Unix seconds, floored like
+/// `chrono::Utc::now().timestamp()`.
+#[must_use]
+pub fn now_unix_secs() -> i64 {
+    unix_secs_at(std::time::SystemTime::now())
+}
+
+fn signed_unix_nanos(now: std::time::SystemTime) -> i128 {
+    use std::time::UNIX_EPOCH;
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
+        Err(before) => -i128::try_from(before.duration().as_nanos()).unwrap_or(i128::MAX),
+    }
+}
+
+fn unix_millis_at(now: std::time::SystemTime) -> i64 {
+    clamp_i64(signed_unix_nanos(now).div_euclid(1_000_000))
+}
+
+fn unix_secs_at(now: std::time::SystemTime) -> i64 {
+    clamp_i64(signed_unix_nanos(now).div_euclid(1_000_000_000))
+}
+
+fn clamp_i64(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -757,6 +806,33 @@ pub use sealed_envelope::{open, seal, EnvelopeDomain, SealError, SealedEnvelope}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_time_helpers_floor_around_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(unix_millis_at(UNIX_EPOCH), 0);
+        assert_eq!(unix_secs_at(UNIX_EPOCH), 0);
+        assert_eq!(
+            unix_millis_at(UNIX_EPOCH + Duration::from_millis(1_500)),
+            1_500
+        );
+        assert_eq!(unix_secs_at(UNIX_EPOCH + Duration::from_millis(1_500)), 1);
+        assert_eq!(
+            unix_millis_at(UNIX_EPOCH - Duration::from_millis(500)),
+            -500
+        );
+        assert_eq!(unix_secs_at(UNIX_EPOCH - Duration::from_millis(500)), -1);
+        assert_eq!(unix_millis_at(UNIX_EPOCH - Duration::from_micros(500)), -1);
+    }
+
+    #[test]
+    fn now_unix_helpers_return_current_epoch_bounds() {
+        // 2020-01-01: any real wall clock is after this, so a zero or negative
+        // value means the conversion overflowed or used the wrong epoch.
+        assert!(now_unix_ms() > 1_577_836_800_000);
+        assert!(now_unix_secs() > 1_577_836_800);
+        assert!(now_unix_secs() <= now_unix_ms().div_euclid(1_000) + 1);
+    }
 
     #[test]
     fn crypt_bytes_roundtrip_returns_original() {

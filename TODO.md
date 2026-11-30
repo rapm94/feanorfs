@@ -139,6 +139,11 @@ before editing; false positives and compatibility constraints need evidence.
   metadata-bearing GC logs, and timing-dependent waiter tests; its repair
   agent was cancelled. Cross-crate and platform acceptance remain pending.
   Do not treat these focused green runs as final acceptance.
+- [ ] Refresh the supervised hub after a TLS leaf change (minor, accepted,
+  from review S18): `start --host` updates the leaf in-process, but the
+  supervisor watches only `relay.json`/`listen-port`, so raw-IP clients can
+  fail until a natural restart. Also `refresh_installation` still reports the
+  tray Running after the user quits it because the supervisor job is up.
 
 Done when every confirmed finding has executable acceptance evidence or an
 explicit compatibility/platform blocker. Native Windows, Wayland, signing,
@@ -232,8 +237,8 @@ with no split or retired live state.
 - [ ] Measure the small-file two-client LAN convergence target (p95 < 3 s,
   excluding backoff and conflict resolution) with the head-wait path active.
 
-Done when the verification matrix in `prd-continuous-agent-development.md`
-passes on installed products with no lost updates, automatic merge, unbounded
+Done when the verification matrix in `docs/acceptance-evidence.md` passes on
+installed products with no lost updates, automatic merge, unbounded
 loop, plaintext regression, Git dependency, or false exactly-once execution
 claim.
 
@@ -242,8 +247,9 @@ claim.
 P0–P3 shipped (see `docs/mesh-transport.md`); remaining before calling the
 direct path production-default on real networks:
 
-- [ ] Release UPnP mappings on hub stop and supervisor shutdown (renewal
-  shipped; leases otherwise expire after 30 minutes).
+- [x] Release UPnP mappings on hub stop and supervisor shutdown (renewal
+  shipped; leases otherwise expire after 30 minutes; `service hub-run` now
+  releases the advertised mapping within a 3 s bound on SIGTERM/SIGINT).
 - [ ] Restrict punch admission to workspace members once membership is
   queryable without new hub endpoints; any token holder may punch today
   (nonce-bound token proof); per-identity membership admission remains deferred
@@ -271,17 +277,6 @@ with recorded stats, no relay configured, and no secret-bearing surface added.
 Done: publication walks the bounded parent DAG and one typed missing-blob
 repair re-uploads hash-verified cached ciphertext; live two-machine evidence in
 `docs/mesh-field-evidence.md` ("Fixes shipped after the field test").
-
-### AI-11. Replace chrono with std::time
-
-- [ ] Replace the `chrono` dependency (RUSTSEC-2026-0543, unmaintained) with
-  `std::time` across `common`, `agent-core`, `client`, and `server`; it is used
-  almost only for `Utc::now()` timestamps.
-- [ ] Remove the `RUSTSEC-2026-0543` exception from `deny.toml`.
-
-Acceptance: `chrono` is gone from `Cargo.lock`, `cargo deny check` passes without
-that exception, and stored or wire timestamps are byte-identical before and
-after.
 
 ### AI-12. Windows dropped-connection upload retries
 

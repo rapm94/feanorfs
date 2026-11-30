@@ -178,6 +178,7 @@ async fn dispatcher_lifecycle_completes_over_http_hub() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -221,6 +222,7 @@ async fn dispatcher_lifecycle_completes_over_http_hub() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -304,6 +306,7 @@ async fn fast_acceptance_and_result_complete_in_one_observe_pass() {
                 about_snapshot: Some(head.clone()),
                 reply_to: Some(assigned.request_message_id.clone()),
                 from: Some(assigned.selected.clone()),
+                about_workspace: None,
             },
         )
         .await
@@ -491,6 +494,7 @@ async fn post_acceptance_timeout_never_silently_falls_back() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -556,6 +560,7 @@ async fn blocked_reply_with_fallback_policy_offers_next() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -592,6 +597,7 @@ async fn blocked_reply_with_fallback_policy_offers_next() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(second.request_message_id.clone()),
             from: Some(second.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -662,6 +668,7 @@ async fn late_acceptance_after_supersession_is_rejected_end_to_end() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(first.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -703,6 +710,7 @@ async fn late_acceptance_after_supersession_is_rejected_end_to_end() {
             about_snapshot: Some(head.clone()),
             reply_to: status.attempts[1].request_message_id.clone(),
             from: Some(second),
+            about_workspace: None,
         },
     )
     .await
@@ -912,6 +920,7 @@ async fn hub_storage_contains_no_plaintext_assignment_traffic() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -994,6 +1003,7 @@ async fn resume_after_restart_completes_without_duplicate_request() {
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
             from: Some(assigned.selected.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -1239,6 +1249,7 @@ async fn resume_refuses_ambiguous_duplicate_offers() {
             about_snapshot: Some(head.clone()),
             reply_to: None,
             from: Some("human".to_string()),
+            about_workspace: None,
         },
     )
     .await

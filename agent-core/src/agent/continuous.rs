@@ -714,7 +714,7 @@ pub fn build_status(
         attention,
         owner_pid,
         owner_start_id,
-        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        updated_at_ms: feanorfs_common::now_unix_ms(),
     }
 }
 

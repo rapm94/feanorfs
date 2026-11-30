@@ -109,8 +109,8 @@ fn replacement_backup_path(target: &Path) -> PathBuf {
 
 /// Copy one opened workspace file into the new worktree.
 ///
-/// Each copy is only handed to the device here. [`flush_worktree`] makes the
-/// whole worktree durable at once, before the base ref is published.
+/// Each copy is flushed to the page cache here. [`flush_worktree`] drains the
+/// device once for the whole worktree before the base ref is published.
 fn copy_opened_source(
     mut source: std::fs::File,
     destination: &Path,
@@ -120,7 +120,7 @@ fn copy_opened_source(
     if let Some(parent) = destination.parent().filter(|parent| !parent.is_dir()) {
         std::fs::create_dir_all(parent)?;
     }
-    let (output, copied) = match clone_opened_source(&source, &before, destination)
+    let (mut output, copied) = match clone_opened_source(&source, &before, destination)
         .with_context(|| format!("open agent clone for {logical_path}"))?
     {
         Some(clone) => {
@@ -147,7 +147,11 @@ fn copy_opened_source(
         )));
     }
     output.set_permissions(before.permissions())?;
-    sync_to_device(&output)?;
+    // Hand the bytes to the device exactly once: `flush_worktree` performs the
+    // single `F_FULLFSYNC` barrier, so a per-file fsync here would drain the
+    // device for every copied file.
+    use std::io::Write as _;
+    output.flush()?;
     Ok(())
 }
 
@@ -199,36 +203,90 @@ fn clone_opened_source(
     Ok(None)
 }
 
-/// Hand a file to the device without draining the device write cache.
-///
-/// `sync_all` is `F_FULLFSYNC` on macOS and drains the whole device queue, which
-/// costs milliseconds per file. Elsewhere it is an ordinary flush.
-fn sync_to_device(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd as _;
+/// Build/dependency directories seeded copy-on-write so a spawn copies no
+/// block until either tree is written.
+const BUILD_CACHE_DIRS: &[&str] = &["node_modules", ".venv", ".next", "target"];
 
-        loop {
-            // SAFETY: the descriptor is open for the duration of the call.
-            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
+/// Seeds top-level build caches from `base` into a new agent worktree.
+///
+/// Fail-soft: unsupported filesystems, existing destinations, symlinked
+/// sources, and an affirmative `FEANORFS_NO_SEED_CACHES` (`1`, `true`, or
+/// `yes`) simply skip seeding. Returns how many directories were cloned.
+fn seed_build_caches(base: &Path, target: &Path) -> usize {
+    let disabled = std::env::var_os("FEANORFS_NO_SEED_CACHES");
+    if seed_caches_disabled(disabled.as_deref().and_then(|value| value.to_str())) {
+        return 0;
+    }
+    let mut seeded = 0;
+    for name in BUILD_CACHE_DIRS {
+        let source = base.join(name);
+        let destination = target.join(name);
+        let Ok(metadata) = std::fs::symlink_metadata(&source) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        if std::fs::symlink_metadata(&destination).is_ok() {
+            continue;
+        }
+        match clone_directory(&source, &destination) {
+            Ok(()) => seeded += 1,
+            Err(error) => {
+                tracing::debug!("not seeding {name} cache for the agent worktree: {error}");
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file.sync_all()
+    seeded
+}
+
+/// Whether a `FEANORFS_NO_SEED_CACHES` value disables seeding.
+///
+/// Only explicit affirmative values count; `0`, `false`, `no`, or an empty
+/// value keep the default (seed).
+fn seed_caches_disabled(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Directory-level copy-on-write clone. Never byte-copies gigabytes and never
+/// turns the whole spawn into a failure; unsupported platforms report it.
+#[cfg(target_os = "macos")]
+fn clone_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    /// `<sys/clonefile.h>`; not exported by the `libc` crate.
+    const CLONE_NOOWNERCOPY: u32 = 0x0002;
+
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths outlive the call and the destination
+    // does not exist yet.
+    let status =
+        unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOOWNERCOPY) };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_directory(_source: &Path, _destination: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "directory copy-on-write cloning needs APFS",
+    ))
 }
 
 /// Make every copied file durable before the agent base ref can name it.
 ///
-/// On macOS one `F_FULLFSYNC` persists all data already passed to `fsync` on
-/// the same device. Elsewhere [`sync_to_device`] flushed each file already.
+/// Each file was already flushed to the page cache; this drains the device
+/// once for the whole worktree. On macOS one `F_FULLFSYNC` persists all data
+/// already handed to the device on the same volume.
 fn flush_worktree(worktree: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -377,20 +435,9 @@ async fn spawn_agent_with_ctx(
             .await?
     };
 
-    let dehydrated = ctx
-        .db
-        .get_cache_entries()
-        .await?
-        .into_iter()
-        .filter(|(_, entry)| !entry.hydrated && entry.deleted_at.is_none())
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
-    if !dehydrated.is_empty() {
-        bail!(
-            "Cannot spawn with unhydrated placeholders. Run `feanorfs hydrate` first: {}",
-            dehydrated.join(", ")
-        );
-    }
+    // Lazy workspaces may still hold unhydrated placeholders. The worktree is
+    // a plain copy of the folder, so it starts with the same placeholders and
+    // hydrates them on demand instead of refusing the spawn.
 
     let restore_from = if replace && fs::try_exists(&owned_root).await? {
         // Move the complete agent-owned root so a failed replacement restores
@@ -444,6 +491,11 @@ async fn spawn_agent_with_ctx(
                 .with_context(|| format!("open agent source {normalized}"))?;
             copy_opened_source(source, &target.join(&normalized), &normalized)?;
             copied += 1;
+        }
+
+        let seeded = seed_build_caches(ctx.base, &target);
+        if seeded > 0 {
+            tracing::debug!("seeded {seeded} copy-on-write build caches for agent '{name}'");
         }
 
         flush_worktree(&target).context("flush agent worktree before publishing its base")?;
@@ -594,5 +646,98 @@ mod tests {
         result.unwrap();
         assert_eq!(std::fs::metadata(&destination).unwrap().st_flags(), 0);
         std::fs::write(&destination, b"editable").unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn build_cache_seeding_is_copy_on_write_and_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, target) = (dir.path().join("base"), dir.path().join("agent"));
+        std::fs::create_dir_all(base.join("target/debug")).unwrap();
+        std::fs::write(base.join("target/debug/app"), b"compiled").unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        assert_eq!(seed_build_caches(&base, &target), 1);
+        let seeded = target.join("target/debug/app");
+        assert_eq!(std::fs::read(&seeded).unwrap(), b"compiled");
+
+        std::fs::write(&seeded, b"agent build").unwrap();
+        assert_eq!(
+            std::fs::read(base.join("target/debug/app")).unwrap(),
+            b"compiled"
+        );
+    }
+
+    #[test]
+    fn no_seed_caches_only_accepts_affirmative_values() {
+        for value in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(
+                seed_caches_disabled(Some(value)),
+                "{value:?} must disable cache seeding"
+            );
+        }
+        for value in ["0", "false", "", "2", "no"] {
+            assert!(
+                !seed_caches_disabled(Some(value)),
+                "{value:?} must keep the default seeding behavior"
+            );
+        }
+        assert!(!seed_caches_disabled(None));
+    }
+
+    #[tokio::test]
+    async fn lazy_placeholders_spawn_without_hydrating() {
+        let base = tempfile::tempdir().unwrap();
+        let hub_data = tempfile::tempdir().unwrap();
+        let hub = crate::hub::LocalHub::open(hub_data.path().to_path_buf(), None)
+            .await
+            .unwrap();
+        let api = crate::api::ApiClient::local(hub, None);
+        let state = crate::workspace_layout::ensure_workspace_state(base.path()).unwrap();
+        let db = ClientDb::new(&state).await.unwrap();
+        let password = "l".repeat(64);
+        let ctx = SyncCtx::with_format_version(
+            &api,
+            &db,
+            base.path(),
+            "lazy-spawn",
+            Some(&password),
+            feanorfs_common::LegacyPolicy::Reject,
+            3,
+        );
+
+        std::fs::write(base.path().join("lazy.txt"), b"remote content").unwrap();
+        spawn_agent_with_ctx(&ctx, "seed", false, false)
+            .await
+            .unwrap();
+
+        // Turn the synced file into a lazy placeholder the way `--lazy` does:
+        // zero bytes on disk while the cache still names the remote content.
+        let cached = db
+            .get_cache_entries()
+            .await
+            .unwrap()
+            .remove("lazy.txt")
+            .expect("synced file is cached");
+        assert!(cached.hydrated);
+        std::fs::write(base.path().join("lazy.txt"), b"").unwrap();
+        db.upsert_cache_entry(&crate::local::CacheEntry {
+            hydrated: false,
+            ..cached
+        })
+        .await
+        .unwrap();
+
+        let copied = spawn_agent_with_ctx(&ctx, "lazy", false, false)
+            .await
+            .unwrap();
+
+        assert_eq!(copied, 1);
+        let placeholder = agent_dir(base.path(), "lazy").unwrap().join("lazy.txt");
+        assert_eq!(std::fs::metadata(&placeholder).unwrap().len(), 0);
+        assert!(
+            !db.get_cache_entries().await.unwrap()["lazy.txt"].hydrated,
+            "spawning must not hydrate the shared placeholder"
+        );
     }
 }

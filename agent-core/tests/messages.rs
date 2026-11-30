@@ -81,6 +81,7 @@ impl TestWorkspace {
             about_snapshot: None,
             reply_to: None,
             from: None,
+            about_workspace: None,
         }
     }
 
@@ -105,6 +106,7 @@ async fn send_appends_message_only_snapshot_reusing_head_root() {
             about_snapshot: None,
             reply_to: None,
             from: Some("linux-dev".to_string()),
+            about_workspace: None,
         },
     )
     .await
@@ -149,6 +151,7 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
             about_snapshot: None,
             reply_to: None,
             from: Some("requester".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -162,6 +165,7 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
             about_snapshot: Some(request.about_snapshot.clone()),
             reply_to: Some(request.message_id.clone()),
             from: Some("worker".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -177,6 +181,7 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
             about_snapshot: Some(request.about_snapshot.clone()),
             reply_to: Some(request.message_id.clone()),
             from: Some("worker".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -219,6 +224,7 @@ async fn conditional_fallback_can_retry_after_unrelated_head_advancement() {
             about_snapshot: None,
             reply_to: None,
             from: Some("requester".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -232,6 +238,7 @@ async fn conditional_fallback_can_retry_after_unrelated_head_advancement() {
             about_snapshot: None,
             reply_to: None,
             from: Some("other-worker".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -243,6 +250,7 @@ async fn conditional_fallback_can_retry_after_unrelated_head_advancement() {
         about_snapshot: Some(request.about_snapshot.clone()),
         reply_to: Some(request.message_id.clone()),
         from: Some("worker".into()),
+        about_workspace: None,
     };
 
     assert_eq!(
@@ -808,6 +816,7 @@ async fn reply_to_validates_against_a_reachable_signal() {
             about_snapshot: None,
             reply_to: None,
             from: Some("linux-dev".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -821,6 +830,7 @@ async fn reply_to_validates_against_a_reachable_signal() {
             about_snapshot: None,
             reply_to: Some(first.message_id.clone()),
             from: Some("mac-test".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -868,6 +878,7 @@ async fn empty_workspace_has_no_signals_and_cannot_send() {
         about_snapshot: None,
         reply_to: None,
         from: None,
+        about_workspace: None,
     };
     assert!(send_message(&ctx, input).await.is_err());
 }
@@ -896,6 +907,7 @@ async fn signals_fail_clearly_before_format_v3() {
             about_snapshot: None,
             reply_to: None,
             from: None,
+            about_workspace: None,
         },
     )
     .await

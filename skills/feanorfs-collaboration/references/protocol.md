@@ -126,11 +126,13 @@ Global `--json` emits `AgentSendResult` and `AgentInboxResult`.
 
 ## MCP
 
-`feanorfs mcp` lists nine compact tools: `status` (sync state plus the
-unified lifecycle and `next_actions`), `send`, `inbox`, and the `op`-routed
-`agent`, `work`, `conflicts`, `resolve`, `integrator`, and `history`.
+`feanorfs mcp` lists 17 compact tools: `status` (sync state plus the
+unified lifecycle and `next_actions`), `send`, `inbox`, the `op`-routed
+`agent`, `work`, `conflicts`, `resolve`, `integrator`, and `history`, plus
+read-only peer, fleet, and disk visibility (`peer_status`, `peer_ls`,
+`peer_find`, `peer_grep`, `peer_cat`, `peer_diff`, `flow`, and `disk`).
 
-- `send(from?, to, kind, body, about_snapshot?, reply_to?)`
+- `send(from?, to, kind, body, about_snapshot?, about_workspace?, reply_to?)`
 - `inbox(for?, after?, limit?)`
 
 The legacy per-operation names (`agent_send`, `agent_inbox`, …) stay callable;

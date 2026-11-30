@@ -272,7 +272,7 @@ impl WorkStore {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    feanorfs_common::now_unix_ms()
 }
 
 /// One transition candidate inside an apply pass.
@@ -1537,6 +1537,7 @@ async fn publish_profile(
             about_snapshot,
             reply_to: None,
             from: Some(sender.clone()),
+            about_workspace: None,
         },
     )
     .await?;
@@ -1804,6 +1805,7 @@ mod tests {
             about_snapshot: hex64(b'b'),
             reply_to: None,
             created_at_ms: 1_785_852_000_000,
+            about_workspace: None,
         }
     }
 
@@ -2012,6 +2014,7 @@ mod tests {
                 about_snapshot: hex64(b'b'),
                 reply_to: None,
                 created_at_ms: 1_785_852_000_001,
+                about_workspace: None,
             },
             AgentMessage {
                 message_id: hex64(b'd'),
@@ -2022,6 +2025,7 @@ mod tests {
                 about_snapshot: hex64(b'b'),
                 reply_to: None,
                 created_at_ms: 1_785_852_000_002,
+                about_workspace: None,
             },
         ];
 

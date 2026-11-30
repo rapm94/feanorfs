@@ -2610,6 +2610,7 @@ mod smoke {
             about_snapshot: None,
             reply_to: None,
             from: Some("ffi-sender".to_string()),
+            about_workspace: None,
         })
         .unwrap();
         let input = CString::new(input).unwrap();

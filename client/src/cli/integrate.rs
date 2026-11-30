@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use feanorfs_agent_core::fleet::{active_presence, read_peer_events};
+use feanorfs_common::PeerEventKind;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -899,6 +901,121 @@ fn hook_settings_path(
     }
 }
 
+/// Only events inside this window are worth injecting into a session.
+const FLEET_HOOK_RECENT_MS: i64 = 15 * 60 * 1000;
+const FLEET_HOOK_MAX_EVENTS: usize = 3;
+const FLEET_HOOK_MAX_DETAIL_CHARS: usize = 100;
+
+/// Formats the local fleet context injected by an `integrate` session-start or
+/// rate-limited `PreToolUse` hook.
+///
+/// Reads only the workspace's private `peer-events.json` and `presence.json`
+/// through `feanorfs_agent_core::fleet`; it performs no network I/O, so it is
+/// safe inside a hook timeout. Returns `None` when the workspace is not
+/// configured, either projection is unreadable, or nothing recent/active
+/// exists. The result is a bounded 3–5 line summary of recent watched-path
+/// changes plus aliases active in more than one workspace.
+pub(crate) fn format_fleet_hook_context(workspace_root: &Path, now_ms: i64) -> Option<String> {
+    let state_dir = feanorfs_agent_core::find_workspace_state(workspace_root)
+        .ok()
+        .flatten()?;
+    let events = read_peer_events(&state_dir).ok()?;
+    let presence = active_presence(&state_dir, now_ms).ok()?;
+
+    let recent: Vec<_> = events
+        .events
+        .iter()
+        .rev()
+        .filter(|event| now_ms.saturating_sub(event.at_ms) <= FLEET_HOOK_RECENT_MS)
+        .take(FLEET_HOOK_MAX_EVENTS)
+        .collect();
+
+    let mut workspaces_by_alias: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in &presence {
+        workspaces_by_alias
+            .entry(entry.alias.as_str())
+            .or_default()
+            .insert(entry.workspace.as_str());
+    }
+    let overlaps: Vec<(&str, Vec<&str>)> = workspaces_by_alias
+        .into_iter()
+        .filter(|(_, workspaces)| workspaces.len() > 1)
+        .map(|(alias, workspaces)| (alias, workspaces.into_iter().collect()))
+        .collect();
+
+    if recent.is_empty() && overlaps.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec![format!(
+        "FeanorFS fleet: {} recent watched change(s), {} presence overlap(s).",
+        recent.len(),
+        overlaps.len()
+    )];
+    for event in &recent {
+        let alias = event.alias.as_deref().unwrap_or("peer");
+        let detail = event
+            .detail
+            .as_deref()
+            .map(sanitize_hook_text)
+            .unwrap_or_else(|| peer_event_label(event.kind).to_string());
+        lines.push(format!(
+            "- {alias}: {detail} ({} ago)",
+            format_hook_age(now_ms, event.at_ms)
+        ));
+    }
+    if !overlaps.is_empty() {
+        let joined: String = overlaps
+            .iter()
+            .take(3)
+            .map(|(alias, workspaces)| format!("{alias} in {}", workspaces.join(" + ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(300)
+            .collect();
+        lines.push(format!("- presence overlap: {joined}."));
+    }
+    if lines.len() < 3 {
+        lines.push("- run `feanorfs agent next` for the full flow view.".to_string());
+    }
+    Some(lines.join("\n"))
+}
+
+fn peer_event_label(kind: PeerEventKind) -> &'static str {
+    match kind {
+        PeerEventKind::Added => "peer added",
+        PeerEventKind::Removed => "peer removed",
+        PeerEventKind::Connected => "peer connected",
+        PeerEventKind::Disconnected => "peer disconnected",
+        PeerEventKind::ManifestUpdated => "manifest updated",
+    }
+}
+
+fn format_hook_age(now_ms: i64, at_ms: i64) -> String {
+    let age_ms = now_ms.saturating_sub(at_ms);
+    if age_ms < 1_000 {
+        "now".to_string()
+    } else if age_ms < 60_000 {
+        format!("{}s", age_ms / 1_000)
+    } else {
+        format!("{}m", age_ms / 60_000)
+    }
+}
+
+fn sanitize_hook_text(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    let mut bounded: String = cleaned.chars().take(FLEET_HOOK_MAX_DETAIL_CHARS).collect();
+    if cleaned.chars().count() > FLEET_HOOK_MAX_DETAIL_CHARS {
+        bounded.push('…');
+    }
+    bounded
+}
+
 fn hook_command(exe_path: &Path, args: &str) -> Result<String> {
     let exe = exe_path
         .to_str()
@@ -1453,5 +1570,89 @@ mod tests {
             hook_command(Path::new("/Program Files/feanorfs"), GUARD_HOOK_ARGS).unwrap(),
             "\"/Program Files/feanorfs\" agent guard --hook"
         );
+    }
+
+    fn presence(alias: &str, workspace: &str, heartbeat_ms: i64) -> feanorfs_common::PresenceEntry {
+        feanorfs_common::PresenceEntry {
+            alias: alias.to_string(),
+            workspace: workspace.to_string(),
+            heartbeat_ms,
+            ttl_ms: feanorfs_common::FLEET_DEFAULT_PRESENCE_TTL_MS,
+        }
+    }
+
+    #[test]
+    fn fleet_hook_context_is_none_without_recent_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(format_fleet_hook_context(dir.path(), 1_000_000).is_none());
+    }
+
+    #[test]
+    fn fleet_hook_context_summarizes_recent_events_and_presence_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let state = feanorfs_agent_core::ensure_workspace_state(dir.path()).unwrap();
+        feanorfs_agent_core::fleet::record_peer_event(
+            &state,
+            PeerEventKind::ManifestUpdated,
+            Some("service-orders"),
+            Some("exposes OrderDTO.currency"),
+            now - 5_000,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::record_peer_event(
+            &state,
+            PeerEventKind::Connected,
+            Some("bff-gateway"),
+            None,
+            now - 2_000,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence("worker", "service-orders", now - 1_000),
+            now,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence("worker", "bff-gateway", now - 1_000),
+            now,
+        )
+        .unwrap();
+
+        let context = format_fleet_hook_context(dir.path(), now).unwrap();
+        let lines: Vec<&str> = context.lines().collect();
+        assert!(
+            (3..=5).contains(&lines.len()),
+            "context must be 3-5 lines: {context}"
+        );
+        assert!(context.contains("2 recent watched change(s)"));
+        assert!(context.contains("service-orders: exposes OrderDTO.currency (5s ago)"));
+        assert!(context.contains("bff-gateway: peer connected (2s ago)"));
+        assert!(context.contains("presence overlap: worker in bff-gateway + service-orders."));
+    }
+
+    #[test]
+    fn fleet_hook_context_ignores_stale_events_and_expired_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let state = feanorfs_agent_core::ensure_workspace_state(dir.path()).unwrap();
+        feanorfs_agent_core::fleet::record_peer_event(
+            &state,
+            PeerEventKind::Added,
+            Some("service-orders"),
+            Some("old event"),
+            now - FLEET_HOOK_RECENT_MS - 1,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence("worker", "service-orders", now - 120_000),
+            now,
+        )
+        .unwrap();
+
+        assert!(format_fleet_hook_context(dir.path(), now).is_none());
     }
 }

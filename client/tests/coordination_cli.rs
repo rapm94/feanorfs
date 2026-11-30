@@ -139,7 +139,10 @@ async fn compact_mcp_next_actions_and_guard_drive_one_work_lifecycle() {
             json!({ "op": "propose", "agent": "linux", "task_id": "parser", "sequence": 1, "coordinator": "human", "paths": ["src/**"] }),
         ),
     ]);
-    assert_eq!(responses[0]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        responses[0]["result"]["tools"].as_array().unwrap().len(),
+        17
+    );
     let proposal = result(&responses[1])["message_id"]
         .as_str()
         .unwrap()

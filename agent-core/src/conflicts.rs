@@ -150,7 +150,7 @@ pub async fn register_and_write_conflicts(
     items: &[(ConcurrentEdit, ConflictKind)],
     ours_base: Option<&Path>,
 ) -> Result<(PathBuf, HashSet<String>)> {
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = feanorfs_common::now_unix_ms();
     let dir = conflicts_dir(ctx.base)?.join(ts.to_string());
     fs::create_dir_all(&dir).await?;
 
@@ -360,14 +360,7 @@ pub async fn resolve_conflict(
             let mode = portable_disk_mode(src).await?;
             atomic_write_visible(ctx.base, path, &content).await?;
             apply_executable_mode(&ctx.base.join(path), mode).await?;
-            upload_sealed(
-                ctx,
-                path,
-                &content,
-                chrono::Utc::now().timestamp_millis(),
-                mode,
-            )
-            .await?;
+            upload_sealed(ctx, path, &content, feanorfs_common::now_unix_ms(), mode).await?;
             selected_modes.insert(path.to_string(), mode);
         }
         ResolveKeep::Local => {
@@ -395,14 +388,8 @@ pub async fn resolve_conflict(
                 } else {
                     atomic_write_visible(ctx.base, path, &content).await?;
                     apply_executable_mode(&ctx.base.join(path), mode).await?;
-                    upload_sealed(
-                        ctx,
-                        path,
-                        &content,
-                        chrono::Utc::now().timestamp_millis(),
-                        mode,
-                    )
-                    .await?;
+                    upload_sealed(ctx, path, &content, feanorfs_common::now_unix_ms(), mode)
+                        .await?;
                     selected_modes.insert(path.to_string(), mode);
                 }
             } else {
@@ -433,7 +420,7 @@ pub async fn resolve_conflict(
                         ctx,
                         &alt_path,
                         &content,
-                        chrono::Utc::now().timestamp_millis(),
+                        feanorfs_common::now_unix_ms(),
                         mode,
                     )
                     .await?;
@@ -929,7 +916,7 @@ async fn upload_tombstone_for(ctx: &SyncCtx<'_>, path: &str) -> Result<()> {
         .get(path)
         .map(|c| c.encrypted_hash.clone())
         .unwrap_or_else(|| feanorfs_common::hash_bytes(b""));
-    let mtime = chrono::Utc::now().timestamp_millis();
+    let mtime = feanorfs_common::now_unix_ms();
     if ctx.format_version() >= 3 {
         return Ok(());
     }
@@ -1025,7 +1012,7 @@ pub async fn register_placeholder_corruption(base: &Path, db: &ClientDb, path: &
     let (stray, _) = crate::workspace_read::WorkspaceReadRoot::open(base)?
         .read_regular_stable(path, u64::MAX - 1)
         .await?;
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = feanorfs_common::now_unix_ms();
     let dir = conflicts_dir(base)?.join(format!("placeholder_{ts}"));
     fs::create_dir_all(&dir).await?;
     let local_dest = resolve_artifact(&dir, path, ArtifactRole::Local);

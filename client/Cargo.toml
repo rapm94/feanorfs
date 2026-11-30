@@ -36,7 +36,6 @@ semver = { workspace = true }
 # Release archives publish SHA-256 checksums; self-update verifies them.
 sha2 = { workspace = true }
 anyhow = { workspace = true }
-chrono = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 http = { workspace = true }

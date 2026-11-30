@@ -116,6 +116,7 @@ mod tests {
             about_snapshot: id('f'),
             reply_to: reply_to.map(id),
             created_at_ms: message_id as i64,
+            about_workspace: None,
         }
     }
 

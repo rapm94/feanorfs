@@ -528,6 +528,7 @@ impl ControllerCore {
                 kind: feanorfs_common::AgentMessageKind::Request,
                 body,
                 about_snapshot: self.observed_head.clone(),
+                about_workspace: None,
                 reply_to: None,
                 from: Some(self.agent.clone()),
             },
@@ -561,7 +562,7 @@ impl ControllerCore {
                     message_id: intent_message_id.clone(),
                     reason: None,
                     out_of_scope_count,
-                    observed_at_ms: chrono::Utc::now().timestamp_millis(),
+                    observed_at_ms: feanorfs_common::now_unix_ms(),
                 };
                 if let Err(error) = ownership.record_work_wait(&self.base, &self.agent, &wait) {
                     tracing::warn!(?error, "record scope amendment wait");
@@ -1371,12 +1372,14 @@ pub async fn spawn_runner_controller(
     })
 }
 
-/// Runs the full interactive lifecycle for `agent run`: acquire the lease,
-/// launch the child, reconcile continuously, flush on exit, and report.
-pub async fn run_agent_interactive(
+/// Interactive lifecycle for `agent run`: acquire the lease, launch the child,
+/// reconcile continuously, flush on exit, and optionally clean an ephemeral
+/// worktree after a clean settled run.
+pub async fn run_agent_interactive_with_options(
     workspace_root: &Path,
     name: &str,
     command: &[String],
+    ephemeral: bool,
 ) -> Result<LiveFinalOutcome> {
     let config = feanorfs_client::load_config(workspace_root)?;
     ensure!(
@@ -1431,10 +1434,60 @@ pub async fn run_agent_interactive(
     )
     .await
     {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            if ephemeral {
+                match maybe_clean_ephemeral_worktree(workspace_root, name, &outcome).await {
+                    Ok(()) => {}
+                    Err(error) => tracing::warn!(
+                        ?error,
+                        agent = name,
+                        "ephemeral agent cleanup failed; worktree retained"
+                    ),
+                }
+            }
+            Ok(outcome)
+        }
         Err(error) => {
             child.terminate().await;
             Err(error)
+        }
+    }
+}
+
+/// Whether an ephemeral run may remove its worktree.
+///
+/// A conflict or attention state, offline/unsettled reconciliation, deferred
+/// paths, or an unsuccessful child exit all retain the worktree so nothing
+/// that still needs review is destroyed.
+fn ephemeral_cleanup_gate(outcome: &LiveFinalOutcome) -> std::result::Result<(), &'static str> {
+    if outcome.attention.is_some() {
+        return Err("conflicts or attention need review");
+    }
+    if outcome.offline || !outcome.settled {
+        return Err("unlanded edits remain");
+    }
+    if outcome.deferred_count > 0 {
+        return Err("deferred paths remain");
+    }
+    if outcome.child_exit != Some(0) {
+        return Err("the agent command did not exit cleanly");
+    }
+    Ok(())
+}
+
+async fn maybe_clean_ephemeral_worktree(
+    workspace_root: &Path,
+    name: &str,
+    outcome: &LiveFinalOutcome,
+) -> Result<()> {
+    match ephemeral_cleanup_gate(outcome) {
+        Ok(()) => {
+            let db = feanorfs_client::open_client_db(workspace_root).await?;
+            feanorfs_agent_core::clean_agent(workspace_root, &db, name).await
+        }
+        Err(reason) => {
+            tracing::info!(agent = name, reason, "retaining ephemeral agent worktree");
+            Ok(())
         }
     }
 }
@@ -2094,6 +2147,79 @@ mod tests {
         })
         .await
         .expect("direct child exit must terminate descendants");
+    }
+
+    fn settled_outcome() -> LiveFinalOutcome {
+        LiveFinalOutcome {
+            settled: true,
+            offline: false,
+            attention: None,
+            settled_snapshot: Some("a".repeat(64)),
+            deferred_count: 0,
+            child_exit: Some(0),
+        }
+    }
+
+    #[test]
+    fn ephemeral_gate_requires_a_clean_settled_run() {
+        assert!(ephemeral_cleanup_gate(&settled_outcome()).is_ok());
+
+        let mut conflicted = settled_outcome();
+        conflicted.attention = Some(ContinuousAttention {
+            reason: "pending_conflicts".to_string(),
+            detail: "overlap".to_string(),
+        });
+        assert!(ephemeral_cleanup_gate(&conflicted).is_err());
+
+        let mut unlanded = settled_outcome();
+        unlanded.settled = false;
+        unlanded.offline = true;
+        assert!(ephemeral_cleanup_gate(&unlanded).is_err());
+
+        let mut deferred = settled_outcome();
+        deferred.deferred_count = 1;
+        assert!(ephemeral_cleanup_gate(&deferred).is_err());
+
+        let mut child_failed = settled_outcome();
+        child_failed.child_exit = Some(1);
+        assert!(ephemeral_cleanup_gate(&child_failed).is_err());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_cleanup_removes_only_a_settled_worktree() {
+        let base = tempfile::tempdir().unwrap();
+        feanorfs_client::save_config(
+            base.path(),
+            &feanorfs_client::Config {
+                server_url: "http://127.0.0.1:1".to_string(),
+                workspace_id: "ephemeral-test".to_string(),
+                encryption_password: Some("e".repeat(64)),
+                server_password: None,
+                tls_ca_pem: None,
+                format_version: 3,
+                hub_local: false,
+                relay: None,
+                mesh: None,
+            },
+        )
+        .unwrap();
+        let worktree = feanorfs_agent_core::agent_dir(base.path(), "worker").unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let mut conflicted = settled_outcome();
+        conflicted.attention = Some(ContinuousAttention {
+            reason: "pending_conflicts".to_string(),
+            detail: "overlap".to_string(),
+        });
+        maybe_clean_ephemeral_worktree(base.path(), "worker", &conflicted)
+            .await
+            .unwrap();
+        assert!(worktree.exists(), "conflicts must retain the worktree");
+
+        maybe_clean_ephemeral_worktree(base.path(), "worker", &settled_outcome())
+            .await
+            .unwrap();
+        assert!(!worktree.exists(), "a settled run removes its worktree");
     }
 }
 

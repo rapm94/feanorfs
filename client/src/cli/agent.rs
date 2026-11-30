@@ -1,11 +1,17 @@
 use clap::{Subcommand, ValueEnum};
+use feanorfs_agent_core::{hibernate_agent, prune_idle_agents};
 use feanorfs_client::{
     check_agent, clean_agent, invalidate_agent_cache, land_agent, list_agents, load_config,
     refresh_agent_with_options, spawn_agent, AgentCleanResult, AgentInboxQuery, AgentListEntry,
     AgentListOfflineResult, AgentListResult, AgentMessageInput, AgentMessageKind, ApiClient,
     ClientDb, RefreshOptions, SpawnResult,
 };
+use feanorfs_common::{
+    encode_flow_signal, FlowSignalKind, FlowSignalProfile, PeerDirection, PresenceEntry,
+    FLEET_DEFAULT_PRESENCE_TTL_MS,
+};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::util::{output_json, terminal_line};
 
@@ -32,9 +38,26 @@ struct SendSignalArgs {
     recipient: String,
     kind: MessageKindArg,
     about: Option<String>,
+    about_workspace: Option<String>,
     reply_to: Option<String>,
     from: Option<String>,
     body: String,
+}
+
+struct NotifyArgs {
+    downstream: bool,
+    upstream: bool,
+    about: Option<String>,
+    about_workspace: Option<String>,
+    summary: String,
+}
+
+struct AskArgs {
+    target: Option<String>,
+    upstream: bool,
+    downstream: bool,
+    wait: bool,
+    question: String,
 }
 
 #[derive(Subcommand)]
@@ -80,8 +103,19 @@ pub enum AgentAction {
         /// command starts (repeatable), e.g. `--capability ios-build`.
         #[arg(long = "capability", value_name = "CAPABILITY")]
         capabilities: Vec<String>,
+        /// Remove the agent worktree after a clean settled run with no
+        /// conflicts or unlanded edits.
+        #[arg(long)]
+        ephemeral: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Remove regeneratable build artifacts from one dormant agent worktree.
+    Hibernate { name: String },
+    /// Hibernate agents idle for at least the given number of minutes.
+    Prune {
+        #[arg(long, default_value_t = 30)]
+        idle_minutes: u64,
     },
     /// Send an encrypted agent signal tied to a snapshot (no file changes).
     Send {
@@ -93,6 +127,9 @@ pub enum AgentAction {
         /// Snapshot this signal concerns; defaults to the current workspace head.
         #[arg(long)]
         about: Option<String>,
+        /// Foreign peer workspace the snapshot belongs to (bounded alias).
+        #[arg(long = "about-workspace", value_name = "ALIAS")]
+        about_workspace: Option<String>,
         /// Signal snapshot being answered.
         #[arg(long)]
         reply_to: Option<String>,
@@ -101,6 +138,45 @@ pub enum AgentAction {
         from: Option<String>,
         /// Message body (bounded at 8 KiB).
         body: String,
+    },
+    /// Notify upstream providers or downstream consumers of a WIP change.
+    Notify {
+        /// Notify downstream consumers.
+        #[arg(long, conflicts_with = "upstream")]
+        downstream: bool,
+        /// Notify upstream providers.
+        #[arg(long)]
+        upstream: bool,
+        /// Snapshot the change is based on.
+        #[arg(long)]
+        about: Option<String>,
+        /// Foreign peer workspace the snapshot belongs to (bounded alias).
+        #[arg(long = "about-workspace", value_name = "ALIAS")]
+        about_workspace: Option<String>,
+        /// One-line change summary.
+        summary: String,
+    },
+    /// Ask one service, or every upstream/downstream peer, a bounded question.
+    Ask {
+        /// Target service alias. Omit when using `--upstream`/`--downstream`.
+        target: Option<String>,
+        /// Ask every upstream provider.
+        #[arg(long, conflicts_with = "downstream")]
+        upstream: bool,
+        /// Ask every downstream consumer.
+        #[arg(long)]
+        downstream: bool,
+        /// Wait up to 300 seconds for an answer.
+        #[arg(long)]
+        wait: bool,
+        /// Question about endpoints, payloads, error codes, or business rules.
+        question: String,
+    },
+    /// Record this agent's active presence, or display active fleet presence.
+    Presence {
+        /// Workspace-relative paths this agent is touching (records presence).
+        #[arg(long = "paths", value_name = "PATHS", num_args = 1..)]
+        paths: Vec<String>,
     },
     /// Read encrypted agent signals addressed to you.
     Inbox {
@@ -433,6 +509,36 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
                 println!("Agent '{name}' removed.");
             }
         }
+        AgentAction::Hibernate { name } => {
+            let root = control_workspace_root(current_dir)?;
+            let result = hibernate_agent(&root, &name).await?;
+            if json {
+                output_json(&result)?;
+            } else {
+                println!(
+                    "Agent '{}' hibernated: {} directories removed, {} bytes freed.",
+                    result.agent, result.dirs_removed, result.bytes_freed
+                );
+            }
+        }
+        AgentAction::Prune { idle_minutes } => {
+            let root = control_workspace_root(current_dir)?;
+            let idle = Duration::from_secs(idle_minutes.saturating_mul(60));
+            let results = prune_idle_agents(&root, idle).await?;
+            if json {
+                output_json(&results)?;
+            } else if results.is_empty() {
+                println!("No agents were idle for at least {idle_minutes} minute(s).");
+            } else {
+                println!("Hibernated {} agent(s):", results.len());
+                for result in &results {
+                    println!(
+                        "  {}: {} directories removed, {} bytes freed",
+                        result.agent, result.dirs_removed, result.bytes_freed
+                    );
+                }
+            }
+        }
         AgentAction::Capabilities { for_agent, set } => {
             super::coordination::run_capabilities(
                 current_dir,
@@ -445,6 +551,7 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
         AgentAction::Run {
             name,
             capabilities,
+            ephemeral,
             command,
         } => {
             if command.is_empty() {
@@ -472,8 +579,13 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
                     "Agent workspace '{name}' not found. Run `feanorfs agent spawn {name}` first."
                 );
             }
-            let outcome =
-                super::agent_live::run_agent_interactive(current_dir, &name, &command).await?;
+            let outcome = super::agent_live::run_agent_interactive_with_options(
+                current_dir,
+                &name,
+                &command,
+                ephemeral,
+            )
+            .await?;
             if json {
                 output_json(&outcome)?;
             } else {
@@ -496,6 +608,7 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
             recipient,
             kind,
             about,
+            about_workspace,
             reply_to,
             from,
             body,
@@ -507,6 +620,7 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
                     recipient,
                     kind,
                     about,
+                    about_workspace,
                     reply_to,
                     from,
                     body,
@@ -514,6 +628,47 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
             )
             .await?
         }
+        AgentAction::Notify {
+            downstream,
+            upstream,
+            about,
+            about_workspace,
+            summary,
+        } => {
+            run_agent_notify(
+                current_dir,
+                json,
+                NotifyArgs {
+                    downstream,
+                    upstream,
+                    about,
+                    about_workspace,
+                    summary,
+                },
+            )
+            .await?
+        }
+        AgentAction::Ask {
+            target,
+            upstream,
+            downstream,
+            wait,
+            question,
+        } => {
+            run_agent_ask(
+                current_dir,
+                json,
+                AskArgs {
+                    target,
+                    upstream,
+                    downstream,
+                    wait,
+                    question,
+                },
+            )
+            .await?
+        }
+        AgentAction::Presence { paths } => run_agent_presence(current_dir, json, paths).await?,
         AgentAction::Inbox {
             for_recipient,
             after,
@@ -606,6 +761,7 @@ async fn run_agent_send(
             kind: args.kind.into(),
             body: args.body,
             about_snapshot: args.about,
+            about_workspace: args.about_workspace,
             reply_to: args.reply_to,
             from: Some(sender),
         },
@@ -620,6 +776,258 @@ async fn run_agent_send(
             &result.message_id[..8],
             args.recipient,
             &result.about_snapshot[..8]
+        );
+    }
+    Ok(())
+}
+
+/// Resolve flow recipients: explicit downstream/upstream peers, or broadcast.
+fn flow_targets(state_dir: &Path, downstream: bool, upstream: bool) -> anyhow::Result<Vec<String>> {
+    if !downstream && !upstream {
+        return Ok(vec!["*".to_string()]);
+    }
+    let direction = if downstream {
+        PeerDirection::Downstream
+    } else {
+        PeerDirection::Upstream
+    };
+    let registry = feanorfs_agent_core::fleet::list_peers(state_dir)?;
+    let targets = registry
+        .peers
+        .into_iter()
+        .filter(|peer| peer.direction == direction)
+        .map(|peer| peer.alias)
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        anyhow::bail!(
+            "no {} peers are configured in the fleet registry",
+            if downstream { "downstream" } else { "upstream" }
+        );
+    }
+    Ok(targets)
+}
+
+async fn run_agent_notify(current_dir: &Path, json: bool, args: NotifyArgs) -> anyhow::Result<()> {
+    let control_root = control_workspace_root(current_dir)?;
+    let config = load_config(&control_root)?;
+    let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
+    let db = crate::open_client_db(&control_root).await?;
+    let api = crate::open_api_client(&control_root, &config).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let sender = agent_sender(None);
+    let profile = FlowSignalProfile {
+        kind: FlowSignalKind::Notify,
+        alias: sender.clone(),
+        workspace: config.workspace_id.clone(),
+        topic: Some(args.summary),
+        about_snapshot: args.about,
+        detail: None,
+        ttl_ms: None,
+    };
+    let body = encode_flow_signal(&profile)?;
+    let mut sent = Vec::new();
+    for to in flow_targets(&state, args.downstream, args.upstream)? {
+        sent.push(
+            feanorfs_client::send_message(
+                &ctx,
+                AgentMessageInput {
+                    to,
+                    kind: AgentMessageKind::Status,
+                    body: body.clone(),
+                    about_snapshot: profile.about_snapshot.clone(),
+                    about_workspace: args.about_workspace.clone(),
+                    reply_to: None,
+                    from: Some(sender.clone()),
+                },
+            )
+            .await?,
+        );
+    }
+    if json {
+        output_json(&sent)?;
+    } else {
+        println!("Sent {} change notification(s).", sent.len());
+        for result in &sent {
+            println!("  {}", &result.message_id[..8]);
+        }
+    }
+    Ok(())
+}
+
+async fn run_agent_ask(current_dir: &Path, json: bool, args: AskArgs) -> anyhow::Result<()> {
+    let control_root = control_workspace_root(current_dir)?;
+    let config = load_config(&control_root)?;
+    let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
+    let db = crate::open_client_db(&control_root).await?;
+    let api = crate::open_api_client(&control_root, &config).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let sender = agent_sender(None);
+    if args.target.is_some() && (args.upstream || args.downstream) {
+        anyhow::bail!("pass a target alias or --upstream/--downstream, not both");
+    }
+    let targets = match args.target {
+        Some(target) => vec![target],
+        None => flow_targets(&state, args.downstream, args.upstream)?,
+    };
+    let mut sent = Vec::new();
+    for to in &targets {
+        let topic = if to == "*" { "fleet" } else { to.as_str() };
+        let profile = FlowSignalProfile {
+            kind: FlowSignalKind::Ask,
+            alias: sender.clone(),
+            workspace: config.workspace_id.clone(),
+            topic: Some(topic.to_string()),
+            about_snapshot: None,
+            detail: Some(args.question.clone()),
+            ttl_ms: None,
+        };
+        let body = encode_flow_signal(&profile)?;
+        sent.push(
+            feanorfs_client::send_message(
+                &ctx,
+                AgentMessageInput {
+                    to: to.clone(),
+                    kind: AgentMessageKind::Request,
+                    body,
+                    about_snapshot: None,
+                    about_workspace: None,
+                    reply_to: None,
+                    from: Some(sender.clone()),
+                },
+            )
+            .await?,
+        );
+    }
+    if args.wait {
+        let message_ids = sent
+            .iter()
+            .map(|result| result.message_id.clone())
+            .collect::<Vec<_>>();
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            let inbox = feanorfs_client::inbox(
+                &ctx,
+                AgentInboxQuery {
+                    recipient: sender.clone(),
+                    after: None,
+                    limit: 100,
+                },
+            )
+            .await?;
+            if let Some(answer) = inbox.messages.into_iter().find(|message| {
+                message
+                    .reply_to
+                    .as_deref()
+                    .is_some_and(|reply| message_ids.iter().any(|id| id == reply))
+            }) {
+                if json {
+                    output_json(&answer)?;
+                } else {
+                    println!(
+                        "Answer from '{}': {}",
+                        terminal_line(&answer.from),
+                        terminal_line(&answer.body)
+                    );
+                }
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("no answer arrived within 300 seconds");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    if json {
+        output_json(&sent)?;
+    } else {
+        println!("Asked {} peer(s).", sent.len());
+        for result in &sent {
+            println!("  {}", &result.message_id[..8]);
+        }
+    }
+    Ok(())
+}
+
+async fn run_agent_presence(
+    current_dir: &Path,
+    json: bool,
+    paths: Vec<String>,
+) -> anyhow::Result<()> {
+    let control_root = control_workspace_root(current_dir)?;
+    let config = load_config(&control_root)?;
+    let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
+    let now = feanorfs_common::now_unix_ms();
+    if paths.is_empty() {
+        let entries = feanorfs_agent_core::fleet::active_presence(&state, now)?;
+        if json {
+            output_json(&entries)?;
+        } else if entries.is_empty() {
+            println!("No active fleet presence.");
+        } else {
+            for entry in &entries {
+                println!(
+                    "{} @ {} (expires in {}s)",
+                    terminal_line(&entry.alias),
+                    terminal_line(&entry.workspace),
+                    (entry.expires_at_ms() - now).max(0) / 1000
+                );
+            }
+        }
+        return Ok(());
+    }
+    for path in &paths {
+        if !feanorfs_common::is_safe_rel_path(path) {
+            anyhow::bail!("presence path {path:?} is not a safe workspace-relative path");
+        }
+    }
+    let db = crate::open_client_db(&control_root).await?;
+    let api = crate::open_api_client(&control_root, &config).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let sender = agent_sender(None);
+    let entry = PresenceEntry {
+        alias: sender.clone(),
+        workspace: config.workspace_id.clone(),
+        heartbeat_ms: now,
+        ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+    };
+    let snapshot = feanorfs_agent_core::fleet::update_presence(&state, entry, now)?;
+    let profile = FlowSignalProfile {
+        kind: FlowSignalKind::Presence,
+        alias: sender.clone(),
+        workspace: config.workspace_id.clone(),
+        topic: None,
+        about_snapshot: None,
+        detail: None,
+        ttl_ms: Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+    };
+    let body = encode_flow_signal(&profile)?;
+    let sent = feanorfs_client::send_message(
+        &ctx,
+        AgentMessageInput {
+            to: "*".to_string(),
+            kind: AgentMessageKind::Status,
+            body,
+            about_snapshot: None,
+            about_workspace: None,
+            reply_to: None,
+            from: Some(sender.clone()),
+        },
+    )
+    .await?;
+    if json {
+        output_json(&snapshot)?;
+    } else {
+        println!(
+            "Presence recorded for '{}' across {} path(s); {} active entr{} (signal {}).",
+            sender,
+            paths.len(),
+            snapshot.entries.len(),
+            if snapshot.entries.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+            &sent.message_id[..8]
         );
     }
     Ok(())

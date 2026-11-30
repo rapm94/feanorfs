@@ -241,7 +241,7 @@ async fn run_cycle(
                 message_id,
                 reason: Some(reason),
                 out_of_scope_count: 0,
-                observed_at_ms: chrono::Utc::now().timestamp_millis(),
+                observed_at_ms: feanorfs_common::now_unix_ms(),
             })?;
             tracing::warn!(
                 reason = reason.as_str(),

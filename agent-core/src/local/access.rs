@@ -13,7 +13,7 @@ impl ClientDb {
         if !weight_delta.is_finite() {
             anyhow::bail!("non-finite weight delta {weight_delta} for {path}/{sibling}");
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = feanorfs_common::now_unix_ms();
         let path = path.to_string();
         let sibling = sibling.to_string();
         self.state.with_write(|state| {

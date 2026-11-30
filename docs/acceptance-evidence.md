@@ -34,6 +34,39 @@ procedure in the required environment.
 Prerequisite for all AI-6/AI-2 field rows: AI-1 installed-product acceptance
 (founder-dependent).
 
+### AI-6 — continuous-agent product verification matrix
+
+This is the complete product verification matrix, carried over from the retired
+`prd-continuous-agent-development.md`. The local automated suite covers the
+controller, HTTP/LocalHub head waiting, ownership, conflict, signal-only,
+shutdown, and compatibility cases. Installed macOS/Windows/Linux ownership, a
+network-isolated two-agent soak, and the LAN p95 measurement remain open under
+`TODO.md` AI-6.
+
+| Scenario | Expected result |
+|---|---|
+| Agent A edits `a.rs`; Agent B is idle | A reconciles automatically; B refreshes automatically |
+| A edits `a.rs`; B edits `b.rs` concurrently | Both changes become reachable and both agents converge |
+| A and B edit `a.rs` from one base | All legs are preserved; automatic mutation pauses for explicit resolution |
+| Agent writes ten files in one burst | Events coalesce; final generation is reconciled once settled |
+| File changes again during land | Stable-read/CAS logic rejects stale input and retries the newest generation |
+| Remote head advances during refresh | Current pass completes safely; one rerun observes the newer head |
+| Signal publishes with unchanged tree | Inbox wakes; no worktree write or outbound echo occurs |
+| Signal and land publish concurrently | Both remain reachable and the latest file tree is preserved |
+| Agent refresh writes remote files | Agent watcher does not republish them as new local work |
+| Agent exits immediately after a final save | Final burst is drained and one bounded reconcile is attempted |
+| Hub is offline during edits | Local work remains; bounded retry resumes and three-way reconciles on reconnect |
+| Hub restarts during a long wait | Wait fails retryably; fallback/backoff recovers without losing the observed cursor |
+| Old hub ignores wait parameters | Client detects unsupported waiting and uses bounded periodic fallback |
+| Head waiter limit is exhausted | Request fails/bounds cleanly; no resource leak or global outage |
+| Land CAS succeeds before client crash | Existing recovery finishes materialization and advances the agent base safely |
+| Runner child was active during crash | File state is recoverable; request execution is marked ambiguous and not replayed |
+| Pending workspace conflict exists | Continuous mutation pauses and reports attention |
+| Same agent is launched twice | Second reconciliation owner is rejected before mutation |
+| Dormant dirty agent exists during upgrade | No automatic land or file modification occurs |
+| Workspace contains no `.git`/`.jj` | Full continuous scenario succeeds |
+| Hub data and logs are inspected | Only existing opaque IDs, ciphertext metadata, counts, and timing are visible |
+
 ## AI-9 — local daily-workflow evidence (2026-09-12)
 
 `scripts/acceptance-matrix.sh` now fails when a local check fails and retains

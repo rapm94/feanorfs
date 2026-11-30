@@ -1221,7 +1221,7 @@ pub(super) fn touch_completed(completed: &mut Vec<String>, request_id: &str) {
     }
 }
 pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    feanorfs_common::now_unix_ms()
 }
 pub(super) fn ensure_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).context("create private runner state directory")?;

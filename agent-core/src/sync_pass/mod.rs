@@ -312,7 +312,19 @@ pub(crate) async fn run_sync_pass_locked(
     mode: SyncMode,
     lazy: bool,
 ) -> Result<(SyncPassOutcome, HashSet<String>)> {
-    match run_sync_pass_once(ctx, mode, lazy, false).await {
+    run_sync_pass_locked_with_dirty(ctx, mode, lazy, None).await
+}
+
+/// `dirty_paths` names the watcher burst that woke this pass; the local view
+/// is then re-scanned incrementally and falls back to a full scan whenever the
+/// burst cannot prove it (see [`ClientDb::scan_dirty_paths`]).
+async fn run_sync_pass_locked_with_dirty(
+    ctx: &SyncCtx<'_>,
+    mode: SyncMode,
+    lazy: bool,
+    dirty_paths: Option<&[String]>,
+) -> Result<(SyncPassOutcome, HashSet<String>)> {
+    match run_sync_pass_once(ctx, mode, lazy, false, dirty_paths).await {
         Err(error) if is_manifest_rejection(&error) => {
             let state_dir = ctx.state_dir()?;
             if manifest_recovery_is_recent(&state_dir) {
@@ -320,7 +332,7 @@ pub(crate) async fn run_sync_pass_locked(
                     "hub rejected the reachability manifest again; the full re-upload recovery runs at most once per hour",
                 ));
             }
-            let now = chrono::Utc::now().timestamp().to_string();
+            let now = feanorfs_common::now_unix_secs().to_string();
             tokio::fs::write(state_dir.join(MANIFEST_RECOVERY_STAMP), now)
                 .await
                 .context("record manifest recovery attempt")?;
@@ -328,7 +340,7 @@ pub(crate) async fn run_sync_pass_locked(
                 "Hub rejected a reachability manifest; clearing the uploaded-object registry and retrying with full uploads"
             );
             let _ = crate::upload_registry::clear(&state_dir).await;
-            run_sync_pass_once(ctx, mode, lazy, true).await
+            run_sync_pass_once(ctx, mode, lazy, true, dirty_paths).await
         }
         result => result,
     }
@@ -363,6 +375,7 @@ async fn run_sync_pass_once(
     mode: SyncMode,
     lazy: bool,
     force_upload_all: bool,
+    dirty_paths: Option<&[String]>,
 ) -> Result<(SyncPassOutcome, HashSet<String>)> {
     let label = match mode {
         SyncMode::Push => "Push",
@@ -372,7 +385,17 @@ async fn run_sync_pass_once(
     tracing::info!("{label} started (lazy={lazy})");
     recover_materialization_stages(ctx).await?;
     discard_hard_excluded_state(ctx).await?;
-    let local_files = crate::local::scan_local_directory(ctx.base, ctx.db, ctx.password()).await?;
+    let local_files = match dirty_paths {
+        Some(paths) => match ctx
+            .db
+            .scan_dirty_paths(ctx.base, ctx.password(), paths)
+            .await?
+        {
+            Some(files) => files,
+            None => crate::local::scan_local_directory(ctx.base, ctx.db, ctx.password()).await?,
+        },
+        None => crate::local::scan_local_directory(ctx.base, ctx.db, ctx.password()).await?,
+    };
     tracing::debug!("Scanned {} entries", local_files.len());
     crate::snapshot::SnapshotEngine::new(ctx)
         .snapshot_local_view(&local_files, "you")
@@ -499,7 +522,7 @@ async fn discard_hard_excluded_state(ctx: &SyncCtx<'_>) -> Result<()> {
                     ctx.workspace_id(),
                     path,
                     &hash,
-                    chrono::Utc::now().timestamp_millis(),
+                    feanorfs_common::now_unix_ms(),
                 )
                 .await?;
         }
@@ -537,10 +560,38 @@ pub async fn do_sync_guarded(
     workspace_id: &str,
     password: Option<&str>,
     lazy: bool,
+    guard: &SyncLock,
+) -> Result<(SyncPassOutcome, HashSet<String>)> {
+    do_sync_guarded_dirty(
+        api,
+        db,
+        base_path,
+        workspace_id,
+        password,
+        lazy,
+        None,
+        guard,
+    )
+    .await
+}
+
+/// Run a full sync while the caller retains the sync guard, re-scanning only
+/// `dirty_paths` when the watcher reported them. `None` (or a burst the dirty
+/// scan cannot prove) runs the ordinary full scan.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn do_sync_guarded_dirty(
+    api: &ApiClient,
+    db: &ClientDb,
+    base_path: &Path,
+    workspace_id: &str,
+    password: Option<&str>,
+    lazy: bool,
+    dirty_paths: Option<&[String]>,
     _guard: &SyncLock,
 ) -> Result<(SyncPassOutcome, HashSet<String>)> {
     let ctx = build_ctx_or_fallback(api, db, base_path, workspace_id, password)?;
-    run_sync_pass_locked(&ctx, SyncMode::Full, lazy).await
+    run_sync_pass_locked_with_dirty(&ctx, SyncMode::Full, lazy, dirty_paths).await
 }
 
 pub(crate) async fn process_delete_local(

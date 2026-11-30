@@ -67,10 +67,10 @@ scripts/       installers, packaging, smoke tests
 | Wire types, crypto, invites | [common/src/](common/src/) (`lib.rs`, `invite.rs`, `*_contract.rs`, `git_baseline.rs`) |
 | Objects, snapshots, refs, history | [objects.rs](agent-core/src/objects.rs), [snapshot.rs](agent-core/src/snapshot.rs), [history.rs](agent-core/src/history.rs) |
 | Sync pass and materialization | [sync_pass/](agent-core/src/sync_pass/), [commands.rs](client/src/commands.rs), [watch.rs](client/src/watch.rs) |
-| Local state and scanning | [local/](agent-core/src/local/), [state/](agent-core/src/state/), [workspace_read.rs](agent-core/src/workspace_read.rs) |
+| Local state, scanning, disk accounting | [local/](agent-core/src/local/), [state/](agent-core/src/state/), [disk.rs](agent-core/src/disk.rs), [workspace_read.rs](agent-core/src/workspace_read.rs) |
 | Workspace-state identity and retirement | [workspace_state_registry.rs](agent-core/src/workspace_state_registry.rs), [workspace_layout.rs](agent-core/src/workspace_layout.rs) |
 | Agents and continuous reconciliation | [agent/](agent-core/src/agent/), [agent_live.rs](client/src/cli/agent_live.rs) |
-| Signals and coordination | [messages.rs](agent-core/src/messages.rs), [work.rs](agent-core/src/work.rs), [integrator.rs](agent-core/src/integrator.rs), [resolution.rs](agent-core/src/resolution.rs), [resolution_protocol.rs](agent-core/src/resolution_protocol.rs), [coordination.rs](agent-core/src/coordination.rs) |
+| Signals, fleet, and coordination | [messages.rs](agent-core/src/messages.rs), [fleet.rs](agent-core/src/fleet.rs), [work.rs](agent-core/src/work.rs), [integrator.rs](agent-core/src/integrator.rs), [resolution.rs](agent-core/src/resolution.rs), [resolution_protocol.rs](agent-core/src/resolution_protocol.rs), [coordination.rs](agent-core/src/coordination.rs) |
 | Conflicts | [conflicts.rs](agent-core/src/conflicts.rs), [conflict_artifacts.rs](agent-core/src/conflict_artifacts.rs), [tree_reconcile.rs](agent-core/src/tree_reconcile.rs) |
 | Transport, TLS, mesh, relay | [api.rs](agent-core/src/api.rs), [mesh/](agent-core/src/mesh/), [tunnel.rs](agent-core/src/tunnel.rs), [tls.rs](server/src/tls.rs), [endpoint.rs](client/src/endpoint.rs) |
 | Lifecycle, pairing, recovery | [supervisor/](client/src/cli/supervisor/), [start.rs](client/src/cli/start.rs), [pair.rs](client/src/cli/pair.rs), [recovery.rs](client/src/recovery.rs), [server/src/recovery.rs](server/src/recovery.rs) |

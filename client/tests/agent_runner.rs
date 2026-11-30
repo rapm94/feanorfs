@@ -156,6 +156,7 @@ async fn send_request(fixture: &RunnerFixture, to: &str, body: &str) -> AgentSen
             about_snapshot: None,
             reply_to: None,
             from: Some("requester".to_string()),
+            about_workspace: None,
         },
     )
     .await
@@ -576,6 +577,7 @@ async fn work_amend_scope(
             // The amendment is an author transition: it must be signed by
             // the proposal author (the configured runner agent).
             from: Some(AGENT.to_string()),
+            about_workspace: None,
         },
     )
     .await
@@ -1301,6 +1303,7 @@ async fn visible_runner_cli_reconfigures_redacts_resets_and_preserves_agent_on_r
                 about_snapshot: current_head,
                 reply_to: None,
                 created_at_ms: 1,
+                about_workspace: None,
             }],
         })
         .unwrap();
@@ -2136,6 +2139,7 @@ async fn send_filler_signals(fixture: &RunnerFixture, to: &str, count: usize) {
                 about_snapshot: None,
                 reply_to: None,
                 from: Some("human".to_string()),
+                about_workspace: None,
             },
         )
         .await

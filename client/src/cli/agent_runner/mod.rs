@@ -149,6 +149,7 @@ mod tests {
             about_snapshot: id('f'),
             reply_to: None,
             created_at_ms: 1,
+            about_workspace: None,
         };
         session
             .admit_inbox(&feanorfs_common::AgentInboxResult {
@@ -178,6 +179,7 @@ mod tests {
             about_snapshot: request.about_snapshot.clone(),
             reply_to: Some(request.message_id.clone()),
             created_at_ms: 2,
+            about_workspace: None,
         }
     }
 
@@ -255,6 +257,7 @@ mod tests {
             about_snapshot: id('f'),
             reply_to: None,
             created_at_ms: 1,
+            about_workspace: None,
         };
         session
             .admit_inbox(&feanorfs_common::AgentInboxResult {
@@ -299,6 +302,7 @@ mod tests {
             about_snapshot: id('f'),
             reply_to: None,
             created_at_ms: 1,
+            about_workspace: None,
         };
         session
             .admit_inbox(&feanorfs_common::AgentInboxResult {

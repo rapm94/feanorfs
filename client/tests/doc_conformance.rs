@@ -107,6 +107,7 @@ fn canonical_fixtures_roundtrip_through_the_real_decoders() {
         kind: AgentMessageKind::Request,
         body: "Run iOS simulator tests".into(),
         about_snapshot: hex64(),
+        about_workspace: None,
         reply_to: None,
     };
     let encoded = encode_agent_message(&message).unwrap();

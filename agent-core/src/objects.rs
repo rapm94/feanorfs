@@ -5,11 +5,11 @@ use anyhow::{bail, ensure, Context, Result};
 use feanorfs_common::{
     canonical_manifest_hashes, hash_bytes, is_safe_rel_path, is_valid_hash, pack_bytes,
     unpack_bytes_with_policy, ConcurrentEdit, FileState, LegacyPolicy, Snapshot, Tree, TreeBundle,
-    TreeEntryKind, MANIFEST_MAX_ENTRIES, MAX_CANONICAL_OBJECT_BYTES, MAX_ENCRYPTED_OBJECT_BYTES,
-    MAX_TREE_DEPTH, MAX_TREE_OBJECTS, MAX_TREE_OUTPUT_PATHS, MAX_TREE_PATH_BYTES_TOTAL,
-    MAX_TREE_WORK_ITEMS,
+    TreeChange, TreeChangeKind, TreeEntry, TreeEntryKind, MANIFEST_MAX_ENTRIES,
+    MAX_CANONICAL_OBJECT_BYTES, MAX_ENCRYPTED_OBJECT_BYTES, MAX_TREE_DEPTH, MAX_TREE_OBJECTS,
+    MAX_TREE_OUTPUT_PATHS, MAX_TREE_PATH_BYTES_TOTAL, MAX_TREE_WORK_ITEMS,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use tokio::fs;
 
@@ -37,6 +37,58 @@ enum TreeStateWork {
 enum ObjectReadSource {
     CacheOrHub,
     CacheOnly,
+}
+
+/// Default client-side redaction guard for peer-visible path reads.
+///
+/// Checkout-free reads, searches, and diffs skip paths whose final component
+/// looks like a credential: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`,
+/// `*.pfx`, `id_rsa`, or `id_ed25519`, matched case-insensitively per path
+/// component.
+///
+/// This is **not a cryptographic boundary**. Two peers that share one E2EE key
+/// can decrypt the same blobs, so this filter only keeps ordinary agent reads
+/// from volunteering local secrets. Multi-team isolation requires a derived,
+/// filtered workspace instead.
+#[must_use]
+pub fn is_peer_secret_path(rel_path: &str) -> bool {
+    rel_path.split(['/', '\\']).any(|component| {
+        let name = component.to_ascii_lowercase();
+        name == ".env"
+            || name.starts_with(".env.")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name == "id_rsa"
+            || name == "id_ed25519"
+    })
+}
+
+/// One literal substring hit produced by [`ObjectStore::grep_tree`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VirtualGrepMatch {
+    pub path: String,
+    pub line_number: usize,
+    pub line: String,
+}
+
+/// Bounds for one [`ObjectStore::grep_tree`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualGrepBudget {
+    pub max_matches: usize,
+    pub max_files: usize,
+    pub max_bytes_scanned: usize,
+}
+
+impl Default for VirtualGrepBudget {
+    fn default() -> Self {
+        Self {
+            max_matches: 100,
+            max_files: 500,
+            max_bytes_scanned: 16 * 1024 * 1024,
+        }
+    }
 }
 
 impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
@@ -78,6 +130,352 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     async fn get_tree_from(&self, id: &str, source: ObjectReadSource) -> Result<Tree> {
         Tree::from_canonical_bytes(&self.get_bytes_from(id, source).await?)
             .with_context(|| format!("decode tree object {id}"))
+    }
+
+    /// Resolves one relative path by reading only the tree objects on the way
+    /// to it (`O(depth)` object reads), never flattening the whole tree.
+    ///
+    /// An empty path, a missing component, or a path that traverses a file
+    /// resolves to `None`.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid root id or path, a cycle, or a corrupt
+    /// tree object.
+    pub async fn resolve_path(
+        &self,
+        root_tree_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<TreeEntry>> {
+        if !is_valid_hash(root_tree_id) {
+            bail!("invalid root tree id {root_tree_id:?}");
+        }
+        if rel_path.is_empty() {
+            return Ok(None);
+        }
+        if !is_safe_rel_path(rel_path) {
+            bail!("virtual path must be a safe relative workspace path");
+        }
+        let components = rel_path.split('/').collect::<Vec<_>>();
+        if components.len() > MAX_TREE_DEPTH {
+            bail!("virtual path exceeds the supported tree depth");
+        }
+        let mut tree_id = root_tree_id.to_string();
+        for (index, component) in components.iter().enumerate() {
+            let tree = self.get_tree(&tree_id).await?;
+            let Some(entry) = tree
+                .entries
+                .into_iter()
+                .find(|entry| entry.name == *component)
+            else {
+                return Ok(None);
+            };
+            if index + 1 == components.len() {
+                return Ok(Some(entry));
+            }
+            if !entry.is_dir() {
+                return Ok(None);
+            }
+            tree_id = entry.hash;
+        }
+        Ok(None)
+    }
+
+    /// Lists one directory without flattening its descendants (`O(depth)`).
+    ///
+    /// A missing prefix, or a prefix resolving to a file, lists nothing.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid root id or path, or corrupt objects.
+    pub async fn list_dir(&self, root_tree_id: &str, prefix: &str) -> Result<Vec<TreeEntry>> {
+        let Some(tree_id) = self.resolve_dir_tree_id(root_tree_id, prefix).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(self.get_tree(&tree_id).await?.entries)
+    }
+
+    async fn resolve_dir_tree_id(
+        &self,
+        root_tree_id: &str,
+        prefix: &str,
+    ) -> Result<Option<String>> {
+        let prefix = prefix.trim_end_matches('/');
+        if prefix.is_empty() {
+            if !is_valid_hash(root_tree_id) {
+                bail!("invalid root tree id {root_tree_id:?}");
+            }
+            return Ok(Some(root_tree_id.to_string()));
+        }
+        match self.resolve_path(root_tree_id, prefix).await? {
+            Some(entry) if entry.is_dir() => Ok(Some(entry.hash)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Bounded glob search over every file path in a tree.
+    ///
+    /// A pattern without `/` matches one path component (usually the file
+    /// name); otherwise it is anchored at the root, `*`/`?` stay inside a
+    /// component and `**` spans directories. Results are sorted and capped at
+    /// `limit`; peer-secret paths are skipped when `exclude_secrets` is set.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid root id, a malformed pattern, unsafe
+    /// tree paths, or traversal limits being exceeded.
+    pub async fn find_paths(
+        &self,
+        root_tree_id: &str,
+        glob_pattern: &str,
+        exclude_secrets: bool,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if !is_valid_hash(root_tree_id) {
+            bail!("invalid root tree id {root_tree_id:?}");
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let glob = PathGlob::new(glob_pattern)?;
+        let mut found = Vec::new();
+        let mut pending = vec![(root_tree_id.to_string(), String::new(), 0_usize)];
+        let mut visited = HashSet::new();
+        let mut objects = HashSet::new();
+        let mut work_items = 0_usize;
+        let mut path_bytes = 0_usize;
+        while let Some((tree_id, prefix, depth)) = pending.pop() {
+            // A shared subtree must be listed under every prefix that reaches
+            // it; only an exact repeat (a cycle) is skipped.
+            if !visited.insert((tree_id.clone(), prefix.clone())) {
+                continue;
+            }
+            objects.insert(tree_id.clone());
+            if objects.len() > MAX_TREE_OBJECTS {
+                bail!("virtual tree search exceeds the distinct-object limit");
+            }
+            let tree = self.get_tree(&tree_id).await?;
+            work_items = work_items.saturating_add(tree.entries.len().saturating_add(1));
+            if work_items > MAX_TREE_WORK_ITEMS {
+                bail!("virtual tree search exceeds the traversal work limit");
+            }
+            let mut children = Vec::new();
+            for entry in tree.entries {
+                let path = virtual_child_path(&prefix, &entry.name, depth + 1, &mut path_bytes)?;
+                if entry.is_dir() {
+                    children.push((entry.hash, path, depth + 1));
+                    continue;
+                }
+                if exclude_secrets && is_peer_secret_path(&path) {
+                    continue;
+                }
+                if glob.matches(&path) {
+                    found.push(path);
+                    if found.len() >= limit {
+                        found.sort();
+                        return Ok(found);
+                    }
+                }
+            }
+            pending.extend(children.into_iter().rev());
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// Authenticates, decrypts, and returns one file entry's bytes in memory.
+    ///
+    /// Regular and chunked files are both supported; conflict entries expose
+    /// their visible leg. A known stored size above `max_bytes` is refused
+    /// before any blob is fetched, and the decoded length is checked against
+    /// the same cap (the `0` size sentinel means "unknown", so those entries
+    /// are verified after the engine's bounded read).
+    ///
+    /// # Errors
+    /// Returns an error for directories, unsafe paths, oversized entries, or
+    /// failed authentication/integrity checks.
+    pub async fn read_entry_bytes(
+        &self,
+        entry: &TreeEntry,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        if entry.is_dir() {
+            bail!("cannot read directory entry {rel_path} as bytes");
+        }
+        if !is_safe_rel_path(rel_path) {
+            bail!("virtual path must be a safe relative workspace path");
+        }
+        if entry.size != 0 && entry.size > max_bytes as u64 {
+            bail!("entry {rel_path} exceeds the {max_bytes}-byte read limit");
+        }
+        let bytes =
+            crate::large_file::read_bytes(self.ctx, rel_path, &entry.hash, entry.size).await?;
+        if bytes.len() > max_bytes {
+            bail!("entry {rel_path} exceeds the {max_bytes}-byte read limit");
+        }
+        Ok(bytes)
+    }
+
+    /// Path-level diff that skips identical subtree hashes instead of
+    /// flattening both roots.
+    ///
+    /// # Errors
+    /// Returns an error for invalid ids, cycles, corrupt trees, or diff limits.
+    pub async fn diff_tree_roots(
+        &self,
+        before_root: &str,
+        after_root: &str,
+        exclude_secrets: bool,
+    ) -> Result<Vec<TreeChange>> {
+        let mut diff = AsyncTreeDiff::new(self);
+        diff.run(before_root, after_root).await?;
+        if exclude_secrets {
+            diff.changes
+                .retain(|change| !is_peer_secret_path(&change.path));
+        }
+        diff.changes
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(diff.changes)
+    }
+
+    /// Returns a unified diff for one path between two roots, or `None` when
+    /// both sides are missing or byte-identical.
+    ///
+    /// A missing side is treated as empty, so adds and deletes render as a
+    /// patch. Non-UTF-8 content is compared lossily.
+    ///
+    /// # Errors
+    /// Returns an error when either side is a directory, exceeds `max_bytes`,
+    /// or cannot be read.
+    pub async fn unified_diff_path(
+        &self,
+        before_root: &str,
+        after_root: &str,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let before = self
+            .read_optional_path(before_root, rel_path, max_bytes)
+            .await?;
+        let after = self
+            .read_optional_path(after_root, rel_path, max_bytes)
+            .await?;
+        if before == after {
+            return Ok(None);
+        }
+        let before_text = String::from_utf8_lossy(&before);
+        let after_text = String::from_utf8_lossy(&after);
+        Ok(Some(
+            diffy::create_patch(&before_text, &after_text).to_string(),
+        ))
+    }
+
+    async fn read_optional_path(
+        &self,
+        root: &str,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        match self.resolve_path(root, rel_path).await? {
+            Some(entry) if !entry.is_dir() => {
+                self.read_entry_bytes(&entry, rel_path, max_bytes).await
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Searches file contents for a literal substring under a bounded budget.
+    ///
+    /// Paths under `path_prefix` only, peer-secret paths skipped when
+    /// `exclude_secrets` is set. Files are scanned in tree order until the
+    /// match, file, or byte budgets are reached; files that are not valid
+    /// UTF-8 are skipped and contribute no matches.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid root id or empty pattern, unsafe tree
+    /// paths, traversal limits being exceeded, or unreadable content.
+    pub async fn grep_tree(
+        &self,
+        root_tree_id: &str,
+        pattern: &str,
+        path_prefix: Option<&str>,
+        exclude_secrets: bool,
+        budget: VirtualGrepBudget,
+    ) -> Result<Vec<VirtualGrepMatch>> {
+        if !is_valid_hash(root_tree_id) {
+            bail!("invalid root tree id {root_tree_id:?}");
+        }
+        if pattern.is_empty() {
+            bail!("grep pattern must not be empty");
+        }
+        let prefix = path_prefix.unwrap_or("").trim_end_matches('/');
+        let mut matches = Vec::new();
+        let mut files = 0_usize;
+        let mut bytes_scanned = 0_usize;
+        let mut pending = vec![(root_tree_id.to_string(), String::new(), 0_usize)];
+        let mut visited = HashSet::new();
+        let mut objects = HashSet::new();
+        let mut work_items = 0_usize;
+        let mut path_bytes = 0_usize;
+        while let Some((tree_id, dir_prefix, depth)) = pending.pop() {
+            // A shared subtree is scanned under every prefix that reaches it;
+            // only an exact repeat (a cycle) is skipped.
+            if !visited.insert((tree_id.clone(), dir_prefix.clone())) {
+                continue;
+            }
+            objects.insert(tree_id.clone());
+            if objects.len() > MAX_TREE_OBJECTS {
+                bail!("virtual grep exceeds the distinct-object limit");
+            }
+            let tree = self.get_tree(&tree_id).await?;
+            work_items = work_items.saturating_add(tree.entries.len().saturating_add(1));
+            if work_items > MAX_TREE_WORK_ITEMS {
+                bail!("virtual grep exceeds the traversal work limit");
+            }
+            let mut children = Vec::new();
+            for entry in tree.entries {
+                let path =
+                    virtual_child_path(&dir_prefix, &entry.name, depth + 1, &mut path_bytes)?;
+                if entry.is_dir() {
+                    children.push((entry.hash, path, depth + 1));
+                    continue;
+                }
+                if exclude_secrets && is_peer_secret_path(&path) {
+                    continue;
+                }
+                if !path_within_prefix(&path, prefix) {
+                    continue;
+                }
+                if files >= budget.max_files {
+                    return Ok(matches);
+                }
+                let remaining = budget.max_bytes_scanned.saturating_sub(bytes_scanned);
+                if remaining == 0 || entry.size > remaining as u64 {
+                    return Ok(matches);
+                }
+                let bytes = self.read_entry_bytes(&entry, &path, remaining).await?;
+                bytes_scanned = bytes_scanned.saturating_add(bytes.len());
+                if bytes_scanned > budget.max_bytes_scanned {
+                    return Ok(matches);
+                }
+                files += 1;
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if line.contains(pattern) {
+                        matches.push(VirtualGrepMatch {
+                            path: path.clone(),
+                            line_number: index + 1,
+                            line: line.to_string(),
+                        });
+                        if matches.len() >= budget.max_matches {
+                            return Ok(matches);
+                        }
+                    }
+                }
+            }
+            pending.extend(children.into_iter().rev());
+        }
+        Ok(matches)
     }
 
     /// Resolves an encrypted tree closure into its visible flat file view.
@@ -737,6 +1135,382 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         atomic_write_visible(&state, &format!("objects/{id}"), ciphertext)
             .await
             .with_context(|| format!("cache object {id}"))
+    }
+}
+
+/// Joins one child path and charges it against the aggregate path-byte budget.
+fn virtual_child_path(
+    prefix: &str,
+    name: &str,
+    depth: usize,
+    path_bytes: &mut usize,
+) -> Result<String> {
+    let path = if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    };
+    if depth > MAX_TREE_DEPTH || !is_safe_rel_path(&path) {
+        bail!("encrypted tree produced an unsafe or oversized path");
+    }
+    *path_bytes = path_bytes
+        .checked_add(path.len())
+        .context("virtual tree path counter overflow")?;
+    if *path_bytes > MAX_TREE_PATH_BYTES_TOTAL {
+        bail!("encrypted tree paths exceed the aggregate byte limit");
+    }
+    Ok(path)
+}
+
+/// Compiled [`ObjectStore::find_paths`] pattern.
+struct PathGlob {
+    components: Vec<String>,
+    basename_only: bool,
+}
+
+impl PathGlob {
+    fn new(pattern: &str) -> Result<Self> {
+        if pattern.is_empty() {
+            bail!("glob pattern must not be empty");
+        }
+        if pattern.len() > MAX_TREE_PATH_BYTES_TOTAL || pattern.contains('\0') {
+            bail!("glob pattern is not supported");
+        }
+        let components = pattern.split('/').map(str::to_string).collect::<Vec<_>>();
+        if components.len() > MAX_TREE_DEPTH + 1 {
+            bail!("glob pattern exceeds the supported tree depth");
+        }
+        Ok(Self {
+            basename_only: !pattern.contains('/'),
+            components,
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        let components = path.split('/').collect::<Vec<_>>();
+        if self.basename_only {
+            return components
+                .last()
+                .is_some_and(|name| wildcard_match(&self.components[0], name));
+        }
+        let pattern = self
+            .components
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        glob_components_match(&pattern, &components)
+    }
+}
+
+fn glob_components_match(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((first, rest)) if *first == "**" => {
+            (0..=path.len()).any(|skip| glob_components_match(rest, &path[skip..]))
+        }
+        Some((first, rest)) => match path.split_first() {
+            Some((name, tail)) => wildcard_match(first, name) && glob_components_match(rest, tail),
+            None => false,
+        },
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let (mut p, mut t) = (0_usize, 0_usize);
+    let (mut star, mut mark) = (usize::MAX, 0_usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = p;
+            mark = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p.min(pattern.len())..]
+        .iter()
+        .all(|byte| *byte == b'*')
+}
+
+fn path_within_prefix(path: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn tree_entries_by_name(tree: Tree) -> BTreeMap<String, TreeEntry> {
+    tree.entries
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect()
+}
+
+enum AsyncDiffWork {
+    Pair {
+        before: String,
+        after: String,
+        prefix: String,
+        depth: usize,
+    },
+    Collect {
+        tree: String,
+        path: String,
+        added: bool,
+        depth: usize,
+    },
+    Exit {
+        tree: String,
+        before: bool,
+    },
+}
+
+/// Iterative async tree diff that never descends into identical subtrees.
+struct AsyncTreeDiff<'s, 'ctx, 'a> {
+    store: &'s ObjectStore<'ctx, 'a>,
+    before_active: HashSet<String>,
+    after_active: HashSet<String>,
+    objects: HashSet<String>,
+    work_items: usize,
+    path_bytes: usize,
+    changes: Vec<TreeChange>,
+}
+
+impl<'s, 'ctx, 'a> AsyncTreeDiff<'s, 'ctx, 'a> {
+    fn new(store: &'s ObjectStore<'ctx, 'a>) -> Self {
+        Self {
+            store,
+            before_active: HashSet::new(),
+            after_active: HashSet::new(),
+            objects: HashSet::new(),
+            work_items: 0,
+            path_bytes: 0,
+            changes: Vec::new(),
+        }
+    }
+
+    async fn run(&mut self, before: &str, after: &str) -> Result<()> {
+        if before == after {
+            return Ok(());
+        }
+        let mut pending = vec![AsyncDiffWork::Pair {
+            before: before.to_string(),
+            after: after.to_string(),
+            prefix: String::new(),
+            depth: 0,
+        }];
+        while let Some(work) = pending.pop() {
+            match work {
+                AsyncDiffWork::Pair {
+                    before,
+                    after,
+                    prefix,
+                    depth,
+                } => {
+                    if before == after {
+                        continue;
+                    }
+                    self.enter(true, &before, depth)?;
+                    self.enter(false, &after, depth)?;
+                    let before_entries = tree_entries_by_name(self.fetch(&before, depth).await?);
+                    let after_entries = tree_entries_by_name(self.fetch(&after, depth).await?);
+                    let names = before_entries
+                        .keys()
+                        .chain(after_entries.keys())
+                        .cloned()
+                        .collect::<BTreeSet<_>>();
+                    let mut children = Vec::new();
+                    for name in names {
+                        let path =
+                            virtual_child_path(&prefix, &name, depth + 1, &mut self.path_bytes)?;
+                        match (before_entries.get(&name), after_entries.get(&name)) {
+                            (Some(left), Some(right)) if left == right => {}
+                            (Some(left), Some(right)) if left.is_dir() && right.is_dir() => {
+                                children.push(AsyncDiffWork::Pair {
+                                    before: left.hash.clone(),
+                                    after: right.hash.clone(),
+                                    prefix: path,
+                                    depth: depth + 1,
+                                });
+                            }
+                            (Some(left), Some(right)) if left.is_dir() || right.is_dir() => {
+                                self.collect_or_change(
+                                    &mut children,
+                                    left,
+                                    &path,
+                                    false,
+                                    depth + 1,
+                                )?;
+                                self.collect_or_change(
+                                    &mut children,
+                                    right,
+                                    &path,
+                                    true,
+                                    depth + 1,
+                                )?;
+                            }
+                            (Some(left), Some(right)) => self.push_change(TreeChange {
+                                path,
+                                kind: TreeChangeKind::Modified,
+                                before: Some(left.clone()),
+                                after: Some(right.clone()),
+                            })?,
+                            (Some(left), None) => {
+                                self.collect_or_change(
+                                    &mut children,
+                                    left,
+                                    &path,
+                                    false,
+                                    depth + 1,
+                                )?;
+                            }
+                            (None, Some(right)) => {
+                                self.collect_or_change(
+                                    &mut children,
+                                    right,
+                                    &path,
+                                    true,
+                                    depth + 1,
+                                )?;
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    pending.push(AsyncDiffWork::Exit {
+                        tree: before,
+                        before: true,
+                    });
+                    pending.push(AsyncDiffWork::Exit {
+                        tree: after,
+                        before: false,
+                    });
+                    pending.extend(children.into_iter().rev());
+                }
+                AsyncDiffWork::Collect {
+                    tree,
+                    path,
+                    added,
+                    depth,
+                } => {
+                    self.enter(!added, &tree, depth)?;
+                    let loaded = self.fetch(&tree, depth).await?;
+                    let mut children = Vec::new();
+                    for entry in loaded.entries {
+                        let child_path = virtual_child_path(
+                            &path,
+                            &entry.name,
+                            depth + 1,
+                            &mut self.path_bytes,
+                        )?;
+                        self.collect_or_change(
+                            &mut children,
+                            &entry,
+                            &child_path,
+                            added,
+                            depth + 1,
+                        )?;
+                    }
+                    pending.push(AsyncDiffWork::Exit {
+                        tree,
+                        before: !added,
+                    });
+                    pending.extend(children.into_iter().rev());
+                }
+                AsyncDiffWork::Exit { tree, before } => self.exit(before, &tree)?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch(&mut self, id: &str, depth: usize) -> Result<Tree> {
+        if self.objects.insert(id.to_string()) && self.objects.len() > MAX_TREE_OBJECTS {
+            bail!("virtual tree diff exceeds the distinct-object limit");
+        }
+        let tree = self.store.get_tree(id).await?;
+        if depth > 0 && tree.entries.is_empty() {
+            bail!("encrypted tree contains a non-root empty directory");
+        }
+        self.work_items = self
+            .work_items
+            .saturating_add(tree.entries.len().saturating_add(1));
+        if self.work_items > MAX_TREE_WORK_ITEMS {
+            bail!("virtual tree diff exceeds the traversal work limit");
+        }
+        Ok(tree)
+    }
+
+    fn enter(&mut self, before: bool, id: &str, depth: usize) -> Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            bail!("encrypted tree exceeds the supported depth");
+        }
+        let active = if before {
+            &mut self.before_active
+        } else {
+            &mut self.after_active
+        };
+        if !active.insert(id.to_string()) {
+            bail!("cycle in encrypted tree at {id}");
+        }
+        Ok(())
+    }
+
+    fn exit(&mut self, before: bool, id: &str) -> Result<()> {
+        let active = if before {
+            &mut self.before_active
+        } else {
+            &mut self.after_active
+        };
+        if !active.remove(id) {
+            bail!("encrypted tree diff lost active object {id}");
+        }
+        Ok(())
+    }
+
+    fn collect_or_change(
+        &mut self,
+        children: &mut Vec<AsyncDiffWork>,
+        entry: &TreeEntry,
+        path: &str,
+        added: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if entry.is_dir() {
+            children.push(AsyncDiffWork::Collect {
+                tree: entry.hash.clone(),
+                path: path.to_string(),
+                added,
+                depth,
+            });
+            return Ok(());
+        }
+        self.push_change(TreeChange {
+            path: path.to_string(),
+            kind: if added {
+                TreeChangeKind::Added
+            } else {
+                TreeChangeKind::Deleted
+            },
+            before: (!added).then(|| entry.clone()),
+            after: added.then(|| entry.clone()),
+        })
+    }
+
+    fn push_change(&mut self, change: TreeChange) -> Result<()> {
+        if self.changes.len() >= MAX_TREE_OUTPUT_PATHS {
+            bail!("virtual tree diff exceeds the output-path limit");
+        }
+        self.changes.push(change);
+        Ok(())
     }
 }
 
@@ -1678,5 +2452,463 @@ mod tests {
         std::fs::write(&path, b"damaged").unwrap();
         wide_commit(&ctx, &objects, 1, vec![]).await;
         assert_eq!(hash_bytes(&std::fs::read(&path).unwrap()), root);
+    }
+
+    async fn sealed_entry(ctx: &SyncCtx<'_>, path: &str, content: &[u8]) -> FileState {
+        let ciphertext = feanorfs_common::pack_bytes(content, ctx.password_str(), path).unwrap();
+        let hash = feanorfs_common::hash_bytes(&ciphertext);
+        ctx.api
+            .upload_object(ctx.workspace_id(), &hash, ciphertext)
+            .await
+            .unwrap();
+        FileState {
+            path: path.to_string(),
+            hash,
+            size: content.len() as u64,
+            mtime: 0,
+            deleted: false,
+            mode: 0,
+        }
+    }
+
+    async fn put_files(objects: &ObjectStore<'_, '_>, files: Vec<FileState>) -> String {
+        let files = files
+            .into_iter()
+            .map(|state| (state.path.clone(), state))
+            .collect::<HashMap<_, _>>();
+        let bundle = feanorfs_common::flat_to_tree_with_conflicts(&files, &[]).unwrap();
+        objects.put_bundle(&bundle).await.unwrap()
+    }
+
+    #[test]
+    fn peer_secret_paths_are_redacted_by_default() {
+        for secret in [
+            ".env",
+            ".env.local",
+            "config/.ENV",
+            "keys/server.pem",
+            "CERT.PEM",
+            "deploy/app.key",
+            "bundle.p12",
+            "cert.pfx",
+            "ssh/id_rsa",
+            "ID_ED25519",
+            "nested/.env.example",
+        ] {
+            assert!(is_peer_secret_path(secret), "{secret}");
+        }
+        for ordinary in [
+            "env.txt",
+            ".environment",
+            "id_rsa.pub",
+            "keyboard.rs",
+            "README.md",
+            "certs/cert.pem.bak",
+        ] {
+            assert!(!is_peer_secret_path(ordinary), "{ordinary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_list_and_find_walk_only_needed_subtrees() {
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+        let mut entries = Vec::new();
+        for (path, content) in [
+            ("a/b/c.txt", b"ccc".as_slice()),
+            ("a/d.txt", b"ddd"),
+            ("e.txt", b"eee"),
+            (".env", b"SECRET=1"),
+            ("keys/id_rsa", b"private"),
+            ("z.txt", b"zzz"),
+        ] {
+            entries.push(sealed_entry(&ctx, path, content).await);
+        }
+        let root = put_files(&objects, entries).await;
+
+        let resolved = objects
+            .resolve_path(&root, "a/b/c.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.name, "c.txt");
+        assert_eq!(resolved.size, 3);
+        assert!(objects
+            .resolve_path(&root, "a/missing")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(objects
+            .resolve_path(&root, "a/b/c.txt/deeper")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(objects.resolve_path(&root, "").await.unwrap().is_none());
+        assert!(objects.resolve_path(&root, "../escape").await.is_err());
+
+        let names = |entries: Vec<TreeEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(objects.list_dir(&root, "a").await.unwrap()),
+            vec!["b", "d.txt"]
+        );
+        assert_eq!(
+            names(objects.list_dir(&root, "a/b").await.unwrap()),
+            vec!["c.txt"]
+        );
+        assert_eq!(
+            names(objects.list_dir(&root, "").await.unwrap()),
+            vec![".env", "a", "e.txt", "keys", "z.txt"]
+        );
+        assert!(objects
+            .list_dir(&root, "a/missing")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(objects.list_dir(&root, "e.txt").await.unwrap().is_empty());
+
+        assert_eq!(
+            objects.find_paths(&root, "*.txt", false, 10).await.unwrap(),
+            vec!["a/b/c.txt", "a/d.txt", "e.txt", "z.txt"]
+        );
+        assert_eq!(
+            objects
+                .find_paths(&root, "a/**/*.txt", false, 10)
+                .await
+                .unwrap(),
+            vec!["a/b/c.txt", "a/d.txt"]
+        );
+        assert_eq!(
+            objects
+                .find_paths(&root, "*.txt", true, 2)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let visible = objects.find_paths(&root, "*", false, 20).await.unwrap();
+        assert!(visible.contains(&".env".to_string()));
+        assert!(visible.contains(&"keys/id_rsa".to_string()));
+        let redacted = objects.find_paths(&root, "*", true, 20).await.unwrap();
+        assert!(!redacted.contains(&".env".to_string()));
+        assert!(!redacted.contains(&"keys/id_rsa".to_string()));
+        assert!(objects
+            .find_paths(&root, "*.rs", false, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_entry_bytes_reads_verified_content_with_a_cap() {
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+        let entry = sealed_entry(&ctx, "docs/readme.md", b"hello world\n").await;
+        let root = put_files(&objects, vec![entry]).await;
+        let resolved = objects
+            .resolve_path(&root, "docs/readme.md")
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = objects
+            .read_entry_bytes(&resolved, "docs/readme.md", 12)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello world\n");
+        assert!(objects
+            .read_entry_bytes(&resolved, "docs/readme.md", 3)
+            .await
+            .is_err());
+        let dir = objects.resolve_path(&root, "docs").await.unwrap().unwrap();
+        assert!(objects.read_entry_bytes(&dir, "docs", 100).await.is_err());
+
+        // The blob is authenticated to its original path.
+        assert!(objects
+            .read_entry_bytes(&resolved, "docs/other.md", 12)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_entry_bytes_reads_chunked_files_with_a_hard_cap() {
+        const SIZE: u64 = 65 * 1024 * 1024 + 5;
+
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+        let path = harness.base.join("large.bin");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.set_len(SIZE).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(b"CHUNKED!").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let fingerprint =
+            crate::large_file::fingerprint(&harness.base, TEST_PASSWORD, "large.bin").unwrap();
+        crate::large_file::upload(&ctx, "large.bin", &fingerprint.encrypted_hash)
+            .await
+            .unwrap();
+        let root = put_files(
+            &objects,
+            vec![FileState {
+                path: "large.bin".into(),
+                hash: fingerprint.encrypted_hash,
+                size: SIZE,
+                mtime: 0,
+                deleted: false,
+                mode: 0,
+            }],
+        )
+        .await;
+        let resolved = objects
+            .resolve_path(&root, "large.bin")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A known size above the cap is refused before any download.
+        assert!(objects
+            .read_entry_bytes(&resolved, "large.bin", usize::try_from(SIZE).unwrap() - 1)
+            .await
+            .is_err());
+        let bytes = objects
+            .read_entry_bytes(&resolved, "large.bin", usize::try_from(SIZE).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bytes.len() as u64, SIZE);
+        assert_eq!(&bytes[..8], b"CHUNKED!");
+    }
+
+    #[tokio::test]
+    async fn diff_tree_roots_skips_unchanged_subtrees_and_filters_secrets() {
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+
+        let unchanged = sealed_entry(&ctx, "unchanged/a.txt", b"same").await;
+        let before_root = put_files(
+            &objects,
+            vec![
+                unchanged,
+                sealed_entry(&ctx, "changed/b.txt", b"one").await,
+                sealed_entry(&ctx, ".env", b"SECRET=1").await,
+            ],
+        )
+        .await;
+        let after_root = put_files(
+            &objects,
+            vec![
+                sealed_entry(&ctx, "unchanged/a.txt", b"same").await,
+                sealed_entry(&ctx, "changed/b.txt", b"two").await,
+                sealed_entry(&ctx, ".env", b"SECRET=2").await,
+                sealed_entry(&ctx, "new.txt", b"new").await,
+            ],
+        )
+        .await;
+
+        // The untouched folder keeps one id on both sides. Removing it proves
+        // the diff never descends into a subtree whose hashes already match.
+        let unchanged_dir = objects
+            .get_tree(&before_root)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == "unchanged")
+            .unwrap();
+        harness.forget(&ctx, &unchanged_dir.hash);
+
+        let changes = objects
+            .diff_tree_roots(&before_root, &after_root, false)
+            .await
+            .unwrap();
+        let paths = changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, vec![".env", "changed/b.txt", "new.txt"]);
+        assert_eq!(changes[0].kind, TreeChangeKind::Modified);
+        assert_eq!(changes[1].kind, TreeChangeKind::Modified);
+        assert_eq!(changes[2].kind, TreeChangeKind::Added);
+        assert!(changes[2].before.is_none());
+        assert!(changes[2].after.is_some());
+
+        let redacted = objects
+            .diff_tree_roots(&before_root, &after_root, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            redacted
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["changed/b.txt", "new.txt"]
+        );
+
+        assert!(objects
+            .diff_tree_roots(&before_root, &before_root, false)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn unified_diff_path_renders_patch_and_honors_cap() {
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+        let before = put_files(
+            &objects,
+            vec![sealed_entry(&ctx, "f.txt", b"one\ntwo\n").await],
+        )
+        .await;
+        let after = put_files(
+            &objects,
+            vec![sealed_entry(&ctx, "f.txt", b"one\nthree\n").await],
+        )
+        .await;
+        let empty = put_files(&objects, Vec::new()).await;
+
+        let patch = objects
+            .unified_diff_path(&before, &after, "f.txt", 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(patch.contains("-two"));
+        assert!(patch.contains("+three"));
+
+        assert!(objects
+            .unified_diff_path(&before, &before, "f.txt", 1024)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(objects
+            .unified_diff_path(&before, &after, "f.txt", 2)
+            .await
+            .is_err());
+
+        let added = objects
+            .unified_diff_path(&empty, &after, "f.txt", 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(added.contains("+one"));
+        let deleted = objects
+            .unified_diff_path(&before, &empty, "f.txt", 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(deleted.contains("-two"));
+        assert!(objects
+            .unified_diff_path(&empty, &after, "missing.txt", 1024)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn grep_tree_respects_budgets_and_secrets() {
+        let harness = PrunedHistory::new().await;
+        let ctx = harness.ctx();
+        let objects = ObjectStore::new(&ctx);
+        let root = put_files(
+            &objects,
+            vec![
+                sealed_entry(&ctx, "src/a.rs", b"fn main() {\n    let secret = 1;\n}\n").await,
+                sealed_entry(&ctx, "src/b.rs", b"no match here\n").await,
+                sealed_entry(&ctx, ".env", b"secret=1\n").await,
+                sealed_entry(&ctx, "docs/c.md", b"secret docs\n").await,
+            ],
+        )
+        .await;
+
+        let all = objects
+            .grep_tree(&root, "secret", None, true, VirtualGrepBudget::default())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].path, "docs/c.md");
+        assert_eq!(all[0].line_number, 1);
+        assert_eq!(all[0].line, "secret docs");
+        assert_eq!(all[1].path, "src/a.rs");
+        assert_eq!(all[1].line_number, 2);
+        assert_eq!(all[1].line.trim(), "let secret = 1;");
+
+        assert_eq!(
+            objects
+                .grep_tree(
+                    &root,
+                    "secret",
+                    Some("src"),
+                    true,
+                    VirtualGrepBudget::default()
+                )
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            objects
+                .grep_tree(
+                    &root,
+                    "secret",
+                    None,
+                    true,
+                    VirtualGrepBudget {
+                        max_matches: 1,
+                        ..VirtualGrepBudget::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            objects
+                .grep_tree(
+                    &root,
+                    "secret",
+                    None,
+                    true,
+                    VirtualGrepBudget {
+                        max_files: 1,
+                        ..VirtualGrepBudget::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(objects
+            .grep_tree(
+                &root,
+                "secret",
+                None,
+                true,
+                VirtualGrepBudget {
+                    max_bytes_scanned: 4,
+                    ..VirtualGrepBudget::default()
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            VirtualGrepBudget::default(),
+            VirtualGrepBudget {
+                max_matches: 100,
+                max_files: 500,
+                max_bytes_scanned: 16 * 1024 * 1024,
+            }
+        );
     }
 }

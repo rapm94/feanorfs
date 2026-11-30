@@ -254,8 +254,44 @@ pub async fn do_sync_guarded(
     lazy: bool,
     guard: &feanorfs_agent_core::lock::SyncLock,
 ) -> Result<SyncResult> {
-    let (outcome, blocked) =
-        sync_pass::do_sync_guarded(api, db, base_path, workspace_id, password, lazy, guard).await?;
+    do_sync_guarded_dirty(
+        api,
+        db,
+        base_path,
+        workspace_id,
+        password,
+        lazy,
+        None,
+        guard,
+    )
+    .await
+}
+
+/// Guarded sync that may re-scan only the watcher's dirty paths, falling back
+/// to a full scan when the burst cannot prove the local view.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn do_sync_guarded_dirty(
+    api: &ApiClient,
+    db: &ClientDb,
+    base_path: &Path,
+    workspace_id: &str,
+    password: Option<&str>,
+    lazy: bool,
+    dirty_paths: Option<&[String]>,
+    guard: &feanorfs_agent_core::lock::SyncLock,
+) -> Result<SyncResult> {
+    let (outcome, blocked) = sync_pass::do_sync_guarded_dirty(
+        api,
+        db,
+        base_path,
+        workspace_id,
+        password,
+        lazy,
+        dirty_paths,
+        guard,
+    )
+    .await?;
     Ok(SyncResult {
         mirror_state: mirror_state_after_apply(&blocked, false),
         uploads: outcome.uploads,
@@ -603,7 +639,7 @@ async fn prune_ignored_with_ctx(ctx: &SyncCtx<'_>, dry_run: bool) -> Result<Prun
     let mut pruned = Vec::new();
     for path in &to_prune {
         if ctx.format_version() < 3 {
-            let mtime = chrono::Utc::now().timestamp_millis();
+            let mtime = feanorfs_common::now_unix_ms();
             let hash = feanorfs_common::hash_bytes(b"");
             ctx.api
                 .upload_tombstone(ctx.workspace_id(), path, &hash, mtime)

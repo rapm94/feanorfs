@@ -12,7 +12,7 @@ pub async fn log(current_dir: &Path, limit: usize, json: bool) -> anyhow::Result
         output_json(&result)?;
         return Ok(());
     }
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = feanorfs_common::now_unix_ms();
     for entry in result.entries {
         let id = &entry.snapshot_id[..8];
         let age = relative_age(now.saturating_sub(entry.created_at_ms));

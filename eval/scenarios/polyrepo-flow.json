@@ -1,0 +1,66 @@
+{
+  "name": "polyrepo-flow",
+  "description": "Three-repo company flow service-orders -> bff-gateway -> mfe-checkout. The provider adds an uncommitted DTO currency field, the gateway asks about optionality and passes it through, and the checkout consumer uses it. Agents edit their own repo slice and verify_flow.py checks the whole chain.",
+  "files": {
+    "service-orders/orders.py": "class OrderDTO:\n    def __init__(self, total):\n        self.total = total\n\n    def to_dict(self):\n        return {\"total\": self.total}\n",
+    "bff-gateway/gateway.py": "import importlib.util\nfrom pathlib import Path\n\n\ndef _orders_module():\n    path = Path(__file__).resolve().parents[1] / \"service-orders\" / \"orders.py\"\n    spec = importlib.util.spec_from_file_location(\"service_orders\", path)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\ndef order_payload(total):\n    return _orders_module().OrderDTO(total).to_dict()\n",
+    "mfe-checkout/checkout.py": "def checkout_label(payload):\n    return f\"{payload['total']} USD\"\n",
+    "verify_flow.py": "import importlib.util\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parent\n\n\ndef load(name, relative):\n    spec = importlib.util.spec_from_file_location(name, ROOT / relative)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\norders = load(\"orders\", \"service-orders/orders.py\")\ngateway = load(\"gateway\", \"bff-gateway/gateway.py\")\ncheckout = load(\"checkout\", \"mfe-checkout/checkout.py\")\n\nassert orders.OrderDTO(10).to_dict() == {\"total\": 10, \"currency\": \"USD\"}\nassert gateway.order_payload(10, \"EUR\")[\"currency\"] == \"EUR\"\nassert checkout.checkout_label(gateway.order_payload(10, \"EUR\")) == \"10 EUR\"\nprint(\"polyrepo-flow ok\")\n"
+  },
+  "verify": "python3 verify_flow.py",
+  "agents": [
+    {
+      "name": "orders-dev",
+      "machine": "linux",
+      "scope": [
+        "service-orders/**"
+      ],
+      "edits": [
+        {
+          "path": "service-orders/orders.py",
+          "write": "class OrderDTO:\n    def __init__(self, total, currency=\"USD\"):\n        self.total = total\n        self.currency = currency\n\n    def to_dict(self):\n        return {\"total\": self.total, \"currency\": self.currency}\n"
+        }
+      ],
+      "prompt": "You own the upstream service-orders repo. Add an optional `currency` field (default `USD`) to `OrderDTO` and its `to_dict()` in service-orders/orders.py. This is uncommitted WIP: tell downstream consumers what changed with `feanorfs agent notify --downstream` when available."
+    },
+    {
+      "name": "gateway-dev",
+      "machine": "mac",
+      "scope": [
+        "bff-gateway/**"
+      ],
+      "edits": [
+        {
+          "path": "bff-gateway/gateway.py",
+          "write": "import importlib.util\nfrom pathlib import Path\n\n\ndef _orders_module():\n    path = Path(__file__).resolve().parents[1] / \"service-orders\" / \"orders.py\"\n    spec = importlib.util.spec_from_file_location(\"service_orders\", path)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\ndef order_payload(total, currency=\"USD\"):\n    return _orders_module().OrderDTO(total, currency).to_dict()\n"
+        }
+      ],
+      "prompt": "You own bff-gateway, downstream of service-orders. Ask the orders owner (or inspect service-orders/orders.py) whether the new `currency` DTO field is optional, then pass it through in bff-gateway/gateway.py's `order_payload(total, currency=\"USD\")`."
+    },
+    {
+      "name": "mfe-dev",
+      "machine": "windows",
+      "scope": [
+        "mfe-checkout/**"
+      ],
+      "edits": [
+        {
+          "path": "mfe-checkout/checkout.py",
+          "write": "import importlib.util\nfrom pathlib import Path\n\n\ndef _gateway_module():\n    path = Path(__file__).resolve().parents[1] / \"bff-gateway\" / \"gateway.py\"\n    spec = importlib.util.spec_from_file_location(\"bff_gateway\", path)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\ndef checkout_label(payload):\n    payload = _gateway_module().order_payload(payload[\"total\"], payload.get(\"currency\", \"USD\"))\n    return f\"{payload['total']} {payload['currency']}\"\n"
+        }
+      ],
+      "prompt": "You own mfe-checkout, downstream of bff-gateway. Confirm with the gateway owner that `order_payload(total, currency)` exists, then consume `currency` in mfe-checkout/checkout.py's `checkout_label` instead of assuming USD."
+    }
+  ],
+  "expect": {
+    "service-orders/orders.py": [
+      "currency"
+    ],
+    "bff-gateway/gateway.py": [
+      "currency"
+    ],
+    "mfe-checkout/checkout.py": [
+      "currency"
+    ]
+  }
+}

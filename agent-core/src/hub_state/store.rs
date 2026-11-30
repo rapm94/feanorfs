@@ -220,7 +220,7 @@ impl HubDb {
                 snapshot_id,
                 ManifestV1 {
                     hashes,
-                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    created_at_ms: feanorfs_common::now_unix_ms(),
                 },
             );
             Ok(ManifestWriteOutcome::Stored)
@@ -248,7 +248,7 @@ impl HubDb {
                 Some(_) => Ok(MigrationWriteOutcome::LockedByOther),
                 None => {
                     workspace.migration_fence = Some(token);
-                    workspace.fence_locked_at = chrono::Utc::now().timestamp_millis();
+                    workspace.fence_locked_at = feanorfs_common::now_unix_ms();
                     Ok(MigrationWriteOutcome::Acquired)
                 }
             }

@@ -12,9 +12,10 @@ use feanorfs_common::git_baseline::GitBaseline;
 use feanorfs_common::resolution_contract::resolution_fixtures;
 use feanorfs_common::work_contract::work_fixtures;
 use feanorfs_common::{
-    encode_agent_message, encode_capability_announcement, encode_hub_invite,
+    encode_agent_message, encode_capability_announcement, encode_flow_signal, encode_hub_invite,
     encode_integrator_profile, encode_invite, encode_resolution_profile, flat_to_tree, pack_bytes,
-    AgentMessageKind, AgentMessagePayload, FileState, HubInvite, IntegratorProfile,
+    parse_flow_signal, validate_fleet_manifest, AgentMessageKind, AgentMessagePayload, FileState,
+    FleetManifest, FleetService, FlowSignalKind, FlowSignalProfile, HubInvite, IntegratorProfile,
     ResolutionProfile, Snapshot, WorkspaceInvite,
 };
 use std::collections::HashMap;
@@ -93,6 +94,7 @@ fn signal_seeds() -> Vec<Vec<u8>> {
         body: "Run iOS simulator tests".into(),
         about_snapshot: "a".repeat(64),
         reply_to: None,
+        about_workspace: None,
     })
     .unwrap();
     let assignment = encode_integrator_profile(&IntegratorProfile::Accepted {
@@ -119,6 +121,103 @@ fn signal_seeds() -> Vec<Vec<u8>> {
 
 fn aead_seeds() -> Vec<Vec<u8>> {
     vec![pack_bytes(b"fn main() {}", &"0".repeat(64), "src/main.rs").unwrap()]
+}
+
+/// Canonical `fflow1` profiles for every flow-signal kind.
+fn flow_signal_seeds() -> Vec<Vec<u8>> {
+    let profile =
+        |kind, alias: &str, topic: Option<&str>, detail: Option<&str>, ttl| FlowSignalProfile {
+            kind,
+            alias: alias.into(),
+            workspace: format!("fsw1-{alias}"),
+            topic: topic.map(Into::into),
+            about_snapshot: None,
+            detail: detail.map(Into::into),
+            ttl_ms: ttl,
+        };
+    [
+        profile(
+            FlowSignalKind::Notify,
+            "service-orders",
+            Some("dto"),
+            Some("OrderDTO exposes currency"),
+            None,
+        ),
+        profile(
+            FlowSignalKind::Ask,
+            "bff-gateway",
+            Some("dto"),
+            Some("is OrderDTO.currency optional?"),
+            None,
+        ),
+        profile(
+            FlowSignalKind::Answer,
+            "service-orders",
+            Some("dto"),
+            Some("optional, defaults to USD"),
+            None,
+        ),
+        profile(
+            FlowSignalKind::Presence,
+            "mfe-checkout",
+            None,
+            None,
+            Some(feanorfs_common::FLEET_DEFAULT_PRESENCE_TTL_MS),
+        ),
+    ]
+    .into_iter()
+    .map(|profile| encode_flow_signal(&profile).unwrap().into_bytes())
+    .collect()
+}
+
+/// One valid directed three-service fleet manifest.
+fn fleet_manifest_seed() -> Vec<u8> {
+    let service = |alias: &str, peers: &[&str]| FleetService {
+        alias: alias.into(),
+        workspace: format!("fsw1-{alias}"),
+        capabilities: vec!["rust".into()],
+        scope: vec!["Cargo.toml".into(), "src/**".into()],
+        peers: peers.iter().map(|peer| (*peer).into()).collect(),
+    };
+    let manifest = FleetManifest {
+        services: vec![
+            service("service-orders", &["bff-gateway"]),
+            service("bff-gateway", &["mfe-checkout"]),
+            service("mfe-checkout", &[]),
+        ],
+    };
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// `fflow1` must never panic, and any accepted profile must re-encode to the
+/// exact same bytes.
+fn flow_signal_property(data: &[u8]) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Some(profile) = parse_flow_signal(text) {
+        assert_eq!(
+            encode_flow_signal(&profile).ok().as_deref(),
+            Some(text),
+            "fflow1 profile does not roundtrip"
+        );
+    }
+}
+
+/// `validate_fleet_manifest` must never panic on attacker-shaped JSON; an
+/// accepted manifest must survive a JSON roundtrip unchanged.
+fn fleet_manifest_property(data: &[u8]) {
+    let Ok(manifest) = serde_json::from_slice::<FleetManifest>(data) else {
+        return;
+    };
+    if validate_fleet_manifest(&manifest).is_ok() {
+        let encoded =
+            serde_json::to_vec(&manifest).expect("validated fleet manifest must serialize");
+        let reparsed: FleetManifest =
+            serde_json::from_slice(&encoded).expect("serialized fleet manifest must parse");
+        assert_eq!(reparsed, manifest, "fleet manifest does not roundtrip");
+        assert!(validate_fleet_manifest(&reparsed).is_ok());
+    }
 }
 
 /// Deterministic mutation stream: Blake3 XOF keyed by seed and round.
@@ -185,4 +284,33 @@ fn signal_profiles_survive_mutation() {
 #[test]
 fn aead_rejects_mutated_ciphertext_without_panicking() {
     exercise(aead_seeds(), properties::aead);
+}
+
+#[test]
+fn flow_signals_survive_mutation() {
+    exercise(flow_signal_seeds(), flow_signal_property);
+}
+
+#[test]
+fn flow_signals_roundtrip_valid_seeds() {
+    for seed in flow_signal_seeds() {
+        let text = std::str::from_utf8(&seed).unwrap();
+        let profile = parse_flow_signal(text).expect("valid fflow1 seed must parse");
+        assert_eq!(encode_flow_signal(&profile).unwrap(), text);
+    }
+}
+
+#[test]
+fn fleet_manifests_survive_mutation() {
+    exercise(vec![fleet_manifest_seed()], fleet_manifest_property);
+}
+
+#[test]
+fn fleet_manifests_roundtrip_valid_seed() {
+    let manifest: FleetManifest = serde_json::from_slice(&fleet_manifest_seed()).unwrap();
+    assert!(validate_fleet_manifest(&manifest).is_ok());
+    let encoded = serde_json::to_vec(&manifest).unwrap();
+    let reparsed: FleetManifest = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(reparsed, manifest);
+    assert!(validate_fleet_manifest(&reparsed).is_ok());
 }
