@@ -20,6 +20,7 @@ const DEFAULT_PORT: u16 = 3030;
 const FALLBACK_PORT_SPAN: u16 = 100;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAPPING_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_CONFIG_FILE: &str = "relay.json";
 const LISTEN_PORT_FILE: &str = "listen-port";
 
@@ -486,21 +487,88 @@ pub(crate) async fn run_supervised(data_dir: PathBuf) -> anyhow::Result<()> {
         }
     });
 
-    let Some(relay) = relay else {
-        return server.await;
+    let tunnel = async move {
+        let Some(relay) = relay else {
+            return std::future::pending::<anyhow::Result<()>>().await;
+        };
+        feanorfs_agent_core::tunnel::run_host(
+            relay,
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        )
+        .await
     };
-    let tunnel = feanorfs_agent_core::tunnel::run_host(
-        relay,
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
-    );
     tokio::pin!(tunnel);
-    tokio::select! {
-        result = &mut server => result,
-        result = &mut tunnel => {
-            if let Err(error) = result {
-                tracing::warn!("opaque relay tunnel stopped; private hub remains available on LAN: {error:#}");
+
+    // A clean stop (SIGTERM/SIGINT) releases the UPnP mapping before exit;
+    // otherwise the gateway keeps the advertised port open for its full lease.
+    let shutdown = hub_shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut tunnel_ran = false;
+    let result: anyhow::Result<()> = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break Ok(()),
+            result = &mut server => break result,
+            result = &mut tunnel, if !tunnel_ran => {
+                tunnel_ran = true;
+                if let Err(error) = result {
+                    tracing::warn!("opaque relay tunnel stopped; private hub remains available on LAN: {error:#}");
+                }
             }
-            server.await
+        }
+    };
+    if let Some(external) = advertised_mapped_port() {
+        release_mapping_bounded(
+            external,
+            MAPPING_RELEASE_TIMEOUT,
+            feanorfs_agent_core::mesh::release_tcp_port(external),
+        )
+        .await;
+    }
+    result
+}
+
+async fn hub_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut terminate), Ok(mut interrupt)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Removes the advertised UPnP mapping within a bounded wait so shutdown never
+/// hangs on an unreachable gateway.
+async fn release_mapping_bounded(
+    external_port: u16,
+    timeout: Duration,
+    release: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> bool {
+    match tokio::time::timeout(timeout, release).await {
+        Ok(Ok(())) => {
+            tracing::info!("released UPnP hub TCP mapping on port {external_port}");
+            true
+        }
+        Ok(Err(error)) => {
+            tracing::debug!("could not release UPnP hub mapping: {error:#}");
+            false
+        }
+        Err(_) => {
+            tracing::debug!("timed out releasing UPnP hub mapping on port {external_port}");
+            false
         }
     }
 }
@@ -849,6 +917,39 @@ mod tests {
         assert!(!action.contains("token"));
         assert!(!action.contains("key"));
         assert!(!action.contains("invite"));
+    }
+
+    #[tokio::test]
+    async fn mapping_release_is_bounded_and_optional() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = released.clone();
+        assert!(
+            release_mapping_bounded(3030, Duration::from_secs(1), async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        );
+        assert!(released.load(Ordering::SeqCst));
+
+        assert!(
+            !release_mapping_bounded(
+                3030,
+                Duration::from_millis(20),
+                std::future::pending::<anyhow::Result<()>>(),
+            )
+            .await
+        );
+        assert!(
+            !release_mapping_bounded(
+                3030,
+                Duration::from_secs(1),
+                std::future::ready(Err(anyhow::anyhow!("no gateway"))),
+            )
+            .await
+        );
     }
 
     #[test]

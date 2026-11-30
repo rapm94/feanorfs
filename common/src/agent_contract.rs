@@ -215,6 +215,10 @@ pub struct AgentMessagePayload {
     pub body: String,
     pub about_snapshot: String,
     pub reply_to: Option<String>,
+    /// Foreign peer workspace the referenced snapshot belongs to. `None`
+    /// means the snapshot is local to the sending workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about_workspace: Option<String>,
 }
 
 /// Sender-side input for `Workspace::send_message`.
@@ -230,6 +234,10 @@ pub struct AgentMessageInput {
     pub about_snapshot: Option<String>,
     pub reply_to: Option<String>,
     pub from: Option<String>,
+    /// Foreign peer workspace the referenced snapshot belongs to. Existing
+    /// senders omit it; local messages keep `None` and unchanged validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about_workspace: Option<String>,
 }
 
 /// Result of publishing one agent signal.
@@ -253,6 +261,10 @@ pub struct AgentMessage {
     pub about_snapshot: String,
     pub reply_to: Option<String>,
     pub created_at_ms: i64,
+    /// Foreign peer workspace the referenced snapshot belongs to. Absent on
+    /// every message written before this additive field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about_workspace: Option<String>,
 }
 
 /// Inbox read query.
@@ -302,6 +314,12 @@ pub fn encode_agent_message(payload: &AgentMessagePayload) -> anyhow::Result<Str
         anyhow::ensure!(
             crate::is_valid_hash(reply_to),
             "signal reply_to must be a full snapshot id"
+        );
+    }
+    if let Some(workspace) = &payload.about_workspace {
+        anyhow::ensure!(
+            crate::fleet_contract::is_valid_workspace_ref(workspace),
+            "signal about_workspace must be a bounded opaque workspace reference"
         );
     }
     let encoded = format!(
@@ -531,6 +549,7 @@ pub mod fixtures {
                 .to_string(),
             reply_to: None,
             created_at_ms: 1_785_852_000_000,
+            about_workspace: None,
         }
     }
 
@@ -688,6 +707,7 @@ mod tests {
             about_snapshot: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                 .to_string(),
             reply_to: None,
+            about_workspace: None,
         }
     }
 
@@ -711,6 +731,48 @@ mod tests {
                 "\"reply_to\":null}"
             )
         );
+    }
+
+    #[test]
+    fn about_workspace_is_optional_and_roundtrips() {
+        let plain = encode_agent_message(&payload("hello")).unwrap();
+        assert!(!plain.contains("about_workspace"));
+
+        let mut foreign = payload("hello");
+        foreign.about_workspace = Some("fsw1-peer".to_string());
+        let encoded = encode_agent_message(&foreign).unwrap();
+        let parsed = parse_agent_message(&encoded).unwrap();
+        assert_eq!(parsed.about_workspace.as_deref(), Some("fsw1-peer"));
+
+        let mut invalid = payload("hello");
+        invalid.about_workspace = Some("../escape".to_string());
+        assert!(encode_agent_message(&invalid).is_err());
+    }
+
+    #[test]
+    fn existing_messages_without_about_workspace_deserialize() {
+        let json = concat!(
+            r#"{"to":"mac-test","kind":"request","body":"hello","#,
+            r#""about_snapshot":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","#,
+            r#""reply_to":null}"#
+        );
+        let payload: AgentMessagePayload = serde_json::from_str(json).unwrap();
+        assert_eq!(payload.about_workspace, None);
+
+        let message: AgentMessage = serde_json::from_str(concat!(
+            r#"{"message_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","#,
+            r#""from":"linux-dev","to":"mac-test","kind":"request","body":"hello","#,
+            r#""about_snapshot":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","#,
+            r#""reply_to":null,"created_at_ms":1785852000000}"#
+        ))
+        .unwrap();
+        assert_eq!(message.about_workspace, None);
+
+        let input: AgentMessageInput = serde_json::from_str(
+            r#"{"to":"a","kind":"request","body":"x","about_snapshot":null,"reply_to":null,"from":null}"#,
+        )
+        .unwrap();
+        assert_eq!(input.about_workspace, None);
     }
 
     #[test]

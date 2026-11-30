@@ -1020,6 +1020,7 @@ pub async fn capabilities(
                     about_snapshot: None,
                     reply_to: None,
                     from: Some(agent.to_string()),
+                    about_workspace: None,
                 },
             )
             .await?

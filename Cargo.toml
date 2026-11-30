@@ -44,7 +44,6 @@ futures-util = "0.3"
 # 0.29. Keep one WebSocket protocol stack until Axum advances its dependency.
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3.10"
 ctor = "1"
 dtor = "1"

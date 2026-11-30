@@ -48,10 +48,6 @@ ignore = [
     # local_cache.db. The fix (libsqlite3-sys >= 0.39) needs SQLx 0.9, held for
     # the Rust 1.88 MSRV. Remove when SQLx 0.9 is adopted.
     "RUSTSEC-2026-0459",
-    # chrono is unmaintained with no fixed release. FeanorFS uses it almost
-    # only for Utc::now(); remove when the TODO.md replacement with std::time
-    # lands.
-    "RUSTSEC-2026-0543",
 ]
 
 [sources]

@@ -92,7 +92,7 @@ pub async fn publish_worker_status(
                 choices: conflict_choices(r.kind),
             })
             .collect(),
-        published_at_ms: chrono::Utc::now().timestamp_millis(),
+        published_at_ms: feanorfs_common::now_unix_ms(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         continuous,
         resolution,
@@ -119,7 +119,7 @@ fn mesh_reachability_projection() -> Option<String> {
         .ok()
         .and_then(|root| feanorfs_agent_core::mesh::MeshStateStore::open(&root).ok())
         .and_then(|store| store.snapshot().ok())?;
-    mesh_reachability_from_state(&state, chrono::Utc::now().timestamp_millis())
+    mesh_reachability_from_state(&state, feanorfs_common::now_unix_ms())
 }
 
 fn mesh_reachability_from_state(
@@ -222,7 +222,7 @@ fn load_worker_status_at_state(state: &Path) -> Option<WorkerStatusSnapshot> {
 
 fn cache_agents(current_dir: &Path, summary: &TrayAgentsSummary) {
     let entry = CachedAgents {
-        cached_at_ms: chrono::Utc::now().timestamp_millis(),
+        cached_at_ms: feanorfs_common::now_unix_ms(),
         summary: summary.clone(),
     };
     if let Ok(json) = serde_json::to_vec(&entry) {
@@ -246,9 +246,7 @@ fn cached_agents_at_state(state: &Path) -> Option<TrayAgentsSummary> {
     let content = read_bounded(agent_cache_path_at_state(state).as_path())?;
     let mut entry: CachedAgents = serde_json::from_slice(&content).ok()?;
     entry.summary.entries.truncate(MAX_TRAY_AGENT_ENTRIES);
-    let age_ms = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_sub(entry.cached_at_ms);
+    let age_ms = feanorfs_common::now_unix_ms().saturating_sub(entry.cached_at_ms);
     if age_ms < i64::try_from(AGENT_CACHE_TTL.as_millis()).unwrap_or(i64::MAX) {
         Some(entry.summary)
     } else {

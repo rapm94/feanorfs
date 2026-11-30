@@ -86,6 +86,7 @@ export interface AgentMessageInput {
   kind: AgentMessageKind
   body: string
   about_snapshot?: string | null
+  about_workspace?: string
   reply_to?: string | null
   from?: string | null
 }
@@ -102,6 +103,7 @@ export interface AgentMessage {
   kind: AgentMessageKind
   body: string
   about_snapshot: string
+  about_workspace?: string
   reply_to: string | null
   created_at_ms: number
 }

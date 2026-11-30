@@ -689,7 +689,7 @@ async fn import_resolution_job(ctx: &SyncCtx<'_>, job: &ResolutionJob) -> Result
             schema_version: feanorfs_common::RESOLUTION_SCHEMA_VERSION,
             job: job.clone(),
             assignment_state: crate::resolution::ResolutionAssignmentState::Active,
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms: feanorfs_common::now_unix_ms(),
             verified_at_ms: None,
             result: None,
             question_generation: 0,
@@ -771,6 +771,7 @@ async fn send_profile(
             about_snapshot: None,
             reply_to: None,
             from: from.map(str::to_string),
+            about_workspace: None,
         },
     )
     .await?;
@@ -893,6 +894,7 @@ mod tests {
             about_snapshot: hex('a'),
             reply_to: None,
             created_at_ms: 0,
+            about_workspace: None,
         }
     }
 

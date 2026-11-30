@@ -2,13 +2,13 @@
 
 ## Purpose
 
-`feanorfs-common`: shared wire models, canonical Merkle trees and snapshots, sync delta and three-way classification, AEAD/legacy crypto, invites, and every protocol contract (`ffmsg1`, `ffint1`, `ffwork1`, `ffres1`, `ffcap1`, `ffbase1`, coordination, tray, mesh). Pure: no filesystem, network, or SQLite.
+`feanorfs-common`: shared wire models, canonical Merkle trees and snapshots, sync delta and three-way classification, AEAD/legacy crypto, invites, and every protocol contract (`ffmsg1`, `ffint1`, `ffwork1`, `ffres1`, `ffcap1`, `ffbase1`, `fflow1`, coordination, fleet, tray, mesh). Pure: no filesystem, network, or SQLite.
 
 ## Ownership
 
-- `lib.rs` — `FileState`, sync models, crypto (`pack_bytes`/`unpack_bytes`/legacy `crypt_bytes`), path and hash validation, re-exports. Every `pub` item is a cross-crate contract; wire changes need server and client releases in lockstep.
+- `lib.rs` — `FileState`, sync models, crypto (`pack_bytes`/`unpack_bytes`/legacy `crypt_bytes`), wall-clock epoch helpers (`now_unix_ms`, `now_unix_secs`, replacing `chrono`), path and hash validation, re-exports. Every `pub` item is a cross-crate contract; wire changes need server and client releases in lockstep.
 - `tree.rs`, `tree_codec.rs`, `tree_convert.rs`, `tree_diff.rs` — public snapshot types, versioned canonical bytes, flat conversion, hash-pruned diff.
-- `agent_contract.rs`, `work_contract.rs`, `integrator_contract.rs`, `resolution_contract.rs` — signal envelopes and protocol profiles, reducers' input/output types, canonical fixtures.
+- `agent_contract.rs`, `work_contract.rs`, `integrator_contract.rs`, `resolution_contract.rs`, `fleet_contract.rs` — signal envelopes (including optional `about_workspace`) and protocol profiles (`fflow1`), reducers' input/output types, fleet/peer/presence types and validators, canonical fixtures.
 - `coordination_contract.rs` — unified lifecycle (`CoordinationStatus`, `LifecycleStage`, `NextAction`), guard types, typed integrator replies, `ffcap1` announcements and the capability roster.
 - `git_baseline.rs` — `GitBaseline` and the `ffbase1:<commit>:<branch>` label codec.
 - `invite.rs`, `mesh_contract.rs`, `hub_contract.rs`, `sealed_envelope.rs`, `tray_contract.rs`, `sync_delta.rs`, `three_way.rs`.
@@ -22,7 +22,7 @@
 - **Trees:** canonical ids hash sorted, length-prefixed bytes; snapshot identity excludes mtimes; decoders reject non-canonical bytes (`decode → encode` reproduces input). Non-root empty directories are invalid. `FileState.mode` is portable executable intent; FTR1 stays byte-exact and FTR2 appears only when conflict legs need distinct modes; the visible leg is `theirs`, then `ours`, then `base`. Budgets: 16 MiB object, 256 depth, 250 000 objects/outputs, two million work items, 64 MiB aggregate paths; traversal is iterative.
 - **Manifests:** every manifest contains its own snapshot root; raw entries are capped before allocation.
 - **Sync delta and conflicts:** `compute_sync_delta` is a read-only LWW hint (client wins mtime ties); conflict identity is hash/deletion/executable intent; converged sides never conflict; a missing local entry present in base is a deletion.
-- **Signals:** agent names ≤255 bytes; bodies ≤8 KiB; envelopes ≤64 KiB checked before JSON allocation. Every profile parser (`ffmsg1`, `ffint1`, `ffwork1`, `ffres1`, `ffcap1`) accepts only canonical JSON and returns `None` otherwise, so unknown or malformed profiles stay ordinary text.
+- **Signals & fleet:** agent names ≤255 bytes; bodies ≤8 KiB; envelopes ≤64 KiB checked before JSON allocation. Optional `about_workspace` accepts bounded opaque workspace identifiers (`is_valid_workspace_ref`). Every profile parser (`ffmsg1`, `ffint1`, `ffwork1`, `ffres1`, `ffcap1`, `fflow1`) accepts only canonical JSON and returns `None` otherwise, so unknown or malformed profiles stay ordinary text. Fleet collections are bounded (`peers` ≤64, `services` ≤64, `peer_events` ≤64, `presence` ≤256; TTL 1 s–1 h) and reject control characters or whitespace endpoints.
 - **Integrator:** capabilities arrive canonical; completed digests need passed verification, zero remaining conflicts, and no question; `requires_human` needs exactly one bounded question.
 - **Coordination:** lifecycle ordering puts `awaiting_human` first and terminal stages last; text is bounded at 512 bytes. `IntegratorReplyInput` and `GuardInput` deny unknown fields. Capabilities follow the integrator identifier rules (lowercase, ≤32 bytes, ≤64 entries, sorted, unique).
 - **Git baseline:** commits are 40 or 64 lowercase hex; branches are non-empty, ≤255 bytes, without `:` or control characters; anything else parses to `None`.

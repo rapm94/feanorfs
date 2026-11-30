@@ -263,8 +263,7 @@ impl<'a> HeadObserver<'a> {
         let half = base / 2;
         let jittered = half
             + std::time::Duration::from_millis(
-                chrono::Utc::now().timestamp_millis().rem_euclid(1000) as u64
-                    * base.as_millis() as u64
+                feanorfs_common::now_unix_ms().rem_euclid(1000) as u64 * base.as_millis() as u64
                     / 2000,
             );
         jittered.min(MAX_FALLBACK_POLL)

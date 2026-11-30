@@ -395,7 +395,7 @@ live in `contract.d.ts`; shapes match this document and
 
 ## MCP
 
-`feanorfs mcp` lists nine compact tools. Multi-operation tools take a
+`feanorfs mcp` lists 17 compact tools. Multi-operation tools take a
 required `op`; after `op` is removed, each call is parsed by the same strict
 per-operation contract (unknown fields → JSON-RPC `-32602`).
 
@@ -404,12 +404,20 @@ per-operation contract (unknown fields → JSON-RPC `-32602`).
 | `status` | — | sync status + `CoordinationStatus` (`{sync, coordination}`) |
 | `send` | — | `agent_send` |
 | `inbox` | — | `agent_inbox` |
-| `agent` | `spawn`, `status`, `refresh`, `land` | `agent_spawn`, `agent_check`, `agent_refresh`, `agent_land` |
-| `work` | `propose`, `decide`, `amend`, `yield`, `settle`, `complete`, `block`, `status`, `guard` | `work_*`, guard |
+| `agent` | `spawn`, `status`, `refresh`, `land`, `capabilities` | `agent_spawn`, `agent_check`, `agent_refresh`, `agent_land`, `agent_capabilities` |
+| `work` | `propose`, `decide`, `amend`, `yield`, `settle`, `complete`, `block`, `status`, `guard`, `claim`, `done` | `work_*`, `work_guard`, `work_claim`, `work_done` |
 | `conflicts` | `list`, `keep`, `materialize` | `conflicts_list`, `conflicts_keep`, `conflict_materialize` |
 | `resolve` | `prepare`, `status`, `materialize`, `put`, `submit`, `apply`, `answer`, `defer`, `assign`, `reply`, `revoke`, `publish_answer`, `protocol_status` | `resolution_*` |
 | `integrator` | `assign`, `status`, `revoke`, `resume`, `reply` | `integrator_*` |
 | `history` | `log`, `undo` | `workspace_log`, `workspace_undo` |
+| `peer_status` | — | local peer registry and recent peer events |
+| `peer_ls` | — | checkout-free peer directory listing (redacts secret paths) |
+| `peer_find` | — | checkout-free peer path glob search (redacts secret paths) |
+| `peer_grep` | — | checkout-free bounded peer content search (redacts secret paths) |
+| `peer_cat` | — | checkout-free peer file read (secret paths need `allow_secrets`) |
+| `peer_diff` | — | peer changed paths or unified diff (`--since` / `--wip`) |
+| `flow` | — | deterministic fleet flow graph from local manifest and peers |
+| `disk` | — | local storage breakdown across worktrees, cache, and hub blobs |
 
 Every `next_actions` entry in `status` is a ready `tools/call`: pass its
 `tool` and `args` (after replacing `<placeholders>`). `work` `decide` accepts
@@ -420,7 +428,7 @@ compact tools (for clients whose permissions name them).
 
 `send` and `inbox` (legacy `agent_send` / `agent_inbox`) delegate to agent-core:
 
-- `agent_send(from?, to, kind, body, about_snapshot?, reply_to?)` with
+- `agent_send(from?, to, kind, body, about_snapshot?, about_workspace?, reply_to?)` with
   `kind` restricted to `request | status | result | blocked` and `body`
   bounded at 8192 UTF-8 bytes (the JSON schema's `maxLength` is an additional
   character-count preflight; agent-core enforces the byte limit).

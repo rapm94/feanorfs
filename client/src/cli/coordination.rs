@@ -217,6 +217,15 @@ pub struct GuardArgs {
 pub async fn run_guard(current_dir: &Path, args: GuardArgs, json: bool) -> anyhow::Result<()> {
     let hook = args.hook;
     let outcome = guard(current_dir, args).await;
+    if hook {
+        if let Ok(root) = control_workspace_root(current_dir) {
+            if let Some(context) =
+                super::integrate::format_fleet_hook_context(&root, feanorfs_common::now_unix_ms())
+            {
+                eprintln!("{context}");
+            }
+        }
+    }
     let result = match outcome {
         Ok(Some(result)) => result,
         Ok(None) => return Ok(()),

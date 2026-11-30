@@ -188,6 +188,7 @@ where
         about_snapshot: Some(about),
         reply_to: Some(request.message_id.clone()),
         from: Some(agent.to_string()),
+        about_workspace: None,
     };
     let mut expected_head = terminal_read.cursor;
     for attempt in 1..=FALLBACK_CAS_ATTEMPTS {
@@ -205,7 +206,8 @@ where
                     body,
                     about_snapshot: sent.about_snapshot,
                     reply_to: Some(request.message_id.clone()),
-                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    created_at_ms: feanorfs_common::now_unix_ms(),
+                    about_workspace: None,
                 };
                 return match session.observe_terminals_at_snapshot(
                     request,

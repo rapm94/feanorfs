@@ -26,6 +26,7 @@ fn send_input(to: &str, kind: AgentMessageKind, body: &str, from: &str) -> Agent
         about_snapshot: None,
         reply_to: None,
         from: Some(from.to_string()),
+        about_workspace: None,
     }
 }
 
@@ -158,6 +159,7 @@ async fn signal_roundtrip_and_cursor_delta_over_http_hub() {
             about_snapshot: None,
             reply_to: Some(first.message_id.clone()),
             from: Some("mac-test".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -299,6 +301,7 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
             about_snapshot: Some(landed_id.clone()),
             reply_to: None,
             from: Some("linux-dev".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -339,6 +342,7 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
             about_snapshot: Some(landed_id),
             reply_to: Some(request.message_id),
             from: Some("mac-test".into()),
+            about_workspace: None,
         },
     )
     .await
@@ -543,6 +547,7 @@ async fn send_validation_failures_leak_no_body_plaintext() {
         ),
         reply_to: None,
         from: Some("linux-dev".into()),
+        about_workspace: None,
     };
     let error = feanorfs_agent_core::send_message(&ctx, bad_about)
         .await

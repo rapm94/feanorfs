@@ -492,7 +492,7 @@ impl Db {
         .bind(workspace_id)
         .bind(snapshot_id)
         .bind(&canonical)
-        .bind(chrono::Utc::now().timestamp_millis())
+        .bind(feanorfs_common::now_unix_ms())
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

@@ -426,7 +426,7 @@ fn job_dir(base: &Path, job_id: &str) -> Result<PathBuf> {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    feanorfs_common::now_unix_ms()
 }
 
 /// Outcome of one guarded apply pass.

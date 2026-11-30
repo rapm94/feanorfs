@@ -24,7 +24,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 semver = { workspace = true }
-chrono = { workspace = true }
 axum = { workspace = true }
 http = { workspace = true }
 urlencoding = { workspace = true }

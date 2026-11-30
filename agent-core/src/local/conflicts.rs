@@ -187,7 +187,7 @@ impl ClientDb {
     ) -> Result<()> {
         let paths = paths.to_vec();
         let resolver = resolver.to_string();
-        let resolved_at = chrono::Utc::now().timestamp_millis();
+        let resolved_at = feanorfs_common::now_unix_ms();
         self.state.with_write(|state| {
             for path in paths {
                 state.conflict_registry.remove(&path);
@@ -225,7 +225,7 @@ impl ClientDb {
             path: path.to_string(),
             method,
             source_file_hash: source_file_hash.map(String::from),
-            resolved_at: chrono::Utc::now().timestamp_millis(),
+            resolved_at: feanorfs_common::now_unix_ms(),
             resolver: resolver.to_string(),
         };
         self.state.with_write(|state| {

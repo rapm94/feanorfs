@@ -237,6 +237,7 @@ async fn runner_exit_cleanup_waits_for_the_exact_session_then_checkpoints() {
                 about_snapshot: id('a'),
                 reply_to: None,
                 created_at_ms: 1,
+                about_workspace: None,
             }],
         })
         .unwrap();
@@ -544,6 +545,7 @@ async fn desired_runner_spec_is_exact_redacted_and_state_gated() {
                 about_snapshot: id('a'),
                 reply_to: None,
                 created_at_ms: 1,
+                about_workspace: None,
             }],
         })
         .unwrap();

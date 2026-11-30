@@ -14,7 +14,9 @@ pub mod conflicts;
 pub mod coordination;
 pub mod crypto;
 pub mod ctx;
+pub mod disk;
 mod durable;
+pub mod fleet;
 pub mod fs_util;
 pub mod git_baseline;
 pub mod head;
@@ -47,15 +49,16 @@ pub mod workspace_read;
 pub mod workspace_state_registry;
 
 pub use agent::{
-    build_status, check_agent, classify_continuous_error, clean_agent, commit_agent, land_agent,
-    land_agent_continuous, land_agent_continuous_scoped, land_agent_guarded,
-    land_agent_guarded_scoped, land_agent_runner_owned, land_agent_runner_owned_scoped,
-    list_agents, live_continuous_status, live_reconciliation_health, partition_agent_scope,
-    probe_agent_state, read_continuous_status, refresh_agent, refresh_agent_continuous,
-    refresh_agent_guarded, refresh_agent_runner_owned, refresh_agent_with_options,
-    remove_configured, resolve_request_admission, runner_process_metadata, runner_status,
-    spawn_agent, verify_agent_worktree, write_continuous_status, AcceptedWorkDescriptor,
-    ContinuousErrorClass, ContinuousOwnerLock, ContinuousProbe, LiveReconciliationHealth,
+    build_status, check_agent, classify_continuous_error, clean_agent, commit_agent,
+    hibernate_agent, land_agent, land_agent_continuous, land_agent_continuous_scoped,
+    land_agent_guarded, land_agent_guarded_scoped, land_agent_runner_owned,
+    land_agent_runner_owned_scoped, list_agents, live_continuous_status,
+    live_reconciliation_health, partition_agent_scope, probe_agent_state, prune_idle_agents,
+    read_continuous_status, refresh_agent, refresh_agent_continuous, refresh_agent_guarded,
+    refresh_agent_runner_owned, refresh_agent_with_options, remove_configured,
+    resolve_request_admission, runner_process_metadata, runner_status, spawn_agent,
+    verify_agent_worktree, write_continuous_status, AcceptedWorkDescriptor, ContinuousErrorClass,
+    ContinuousOwnerLock, ContinuousProbe, HibernateResult, LiveReconciliationHealth,
     RefreshOptions, RunnerAdmission, RunnerAdmissionReject, RunnerAttention, RunnerConfig,
     RunnerExecutionMode, RunnerExecutionSession, RunnerInvocation, RunnerLaunch, RunnerOwnership,
     RunnerPhase, RunnerProcessMetadata, RunnerScopeMode, RunnerStatus, RunnerStore, RunnerWorkWait,
@@ -71,11 +74,19 @@ pub use coordination::{
     guard_paths,
 };
 pub use ctx::SyncCtx;
+pub use disk::{
+    deduplicate_local_blobs, measure_disk_usage, DeduplicateResult, WorkspaceDiskUsage,
+};
 pub use feanorfs_common::{
     decode_invite, encode_invite, looks_like_invite, AgentCheckResult, AgentCleanResult,
     AgentCommitResult, AgentLandResult, AgentListEntry, AgentListOfflineResult, AgentListResult,
     AgentRefreshResult, ConcurrentEdit, ConflictKind, ConflictRecord, FileState, RelayConfig,
     SpawnResult, WorkspaceInvite, INVITE_PREFIX,
+};
+pub use fleet::{
+    active_presence, add_peer, build_flow_view, check_presence_overlap, list_peers,
+    load_fleet_manifest, load_peer_secret, read_peer_events, record_peer_event, remove_peer,
+    save_fleet_manifest, set_peer_secret, update_presence,
 };
 pub use head::{
     wait_for_head_change, HeadObservation, HeadObserver, HeadWaitOutcome, SwapHeadResult,
@@ -99,7 +110,7 @@ pub use local::{
     Config, CredentialProtection, GlobalConfig, LOCAL_HUB_URL,
 };
 pub use messages::{inbox, send_message, signals_since};
-pub use objects::ObjectStore;
+pub use objects::{is_peer_secret_path, ObjectStore, VirtualGrepBudget, VirtualGrepMatch};
 pub use paths::legacy_policy_for_config;
 pub use paths::{agent_dir, agent_runner_dir, agents_dir, conflicts_dir, validate_name};
 pub use resolution::{

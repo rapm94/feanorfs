@@ -98,3 +98,8 @@ each one fast enough for CI.
 - `disjoint`: two machines edit different directories.
 - `overlap`: two machines insert at the same place in one file. Parallel
   branches conflict and lose an edit; scoped turns keep both.
+- `polyrepo-flow`: a three-repo company chain `service-orders` →
+  `bff-gateway` → `mfe-checkout`. The provider adds an uncommitted DTO
+  `currency` field, the gateway asks about optionality and passes it through,
+  and checkout consumes it. Each agent owns one repo slice; `verify_flow.py`
+  proves the field survives the whole chain.

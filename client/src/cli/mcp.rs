@@ -124,6 +124,9 @@ struct AgentSendParams {
     body: String,
     #[serde(default)]
     about_snapshot: Option<String>,
+    /// Foreign peer workspace the referenced snapshot belongs to.
+    #[serde(default)]
+    about_workspace: Option<String>,
     #[serde(default)]
     reply_to: Option<String>,
 }
@@ -137,6 +140,63 @@ struct AgentInboxParams {
     after: Option<String>,
     #[serde(default)]
     limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerLsParams {
+    alias: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerFindParams {
+    alias: String,
+    glob: String,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerGrepParams {
+    alias: String,
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerCatParams {
+    alias: String,
+    path: String,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    allow_secrets: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerDiffParams {
+    alias: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    wip: bool,
 }
 
 #[derive(Deserialize)]
@@ -413,6 +473,7 @@ fn legacy_tool_list() -> Value {
                     "kind": { "type": "string", "enum": ["request", "status", "result", "blocked"] },
                     "body": { "type": "string", "minLength": 1, "maxLength": 8192 },
                     "about_snapshot": { "type": "string", "description": "Snapshot this signal concerns; defaults to the current workspace head" },
+                    "about_workspace": { "type": "string", "description": "Peer workspace the referenced snapshot belongs to" },
                     "reply_to": { "type": "string", "description": "Signal snapshot being answered" }
                 },
                 "required": ["to", "kind", "body"]
@@ -862,6 +923,7 @@ fn compact_tool_list() -> Value {
                     "kind": { "type": "string", "enum": ["request", "status", "result", "blocked"] },
                     "body": { "type": "string", "minLength": 1, "maxLength": 8192 },
                     "about_snapshot": { "type": "string" },
+                    "about_workspace": { "type": "string", "description": "Peer workspace the referenced snapshot belongs to" },
                     "reply_to": { "type": "string" }
                 },
                 "required": ["to", "kind", "body"]
@@ -990,6 +1052,68 @@ fn compact_tool_list() -> Value {
                 "limit": { "type": "integer", "minimum": 0, "maximum": 1000 },
                 "snapshot_id": { "type": "string", "minLength": 8 }
             }), &[]),
+            tool("peer_status", "Linked peer workspaces and recent peer events. Local-only: never contacts a peer. Credential-looking paths are redacted from peer views by default; this is a client-side default, not a key boundary.", json!({
+                "type": "object",
+                "properties": {}
+            })),
+            tool("peer_ls", "List one directory in a linked peer workspace without a checkout. Redacts credential-looking paths.", json!({
+                "type": "object",
+                "properties": {
+                    "alias": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "at": { "type": "string", "description": "Snapshot id; defaults to the peer head" }
+                },
+                "required": ["alias"]
+            })),
+            tool("peer_find", "Glob-search paths in a linked peer workspace without a checkout. `*`/`?` stay in one component; `**` spans directories. Redacts credential-looking paths.", json!({
+                "type": "object",
+                "properties": {
+                    "alias": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "at": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                },
+                "required": ["alias", "glob"]
+            })),
+            tool("peer_grep", "Search file contents in a linked peer workspace without a checkout. Literal substring, bounded by matches/files/bytes. Redacts credential-looking paths.", json!({
+                "type": "object",
+                "properties": {
+                    "alias": { "type": "string" },
+                    "pattern": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "description": "Only paths under this prefix" },
+                    "at": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                },
+                "required": ["alias", "pattern"]
+            })),
+            tool("peer_cat", "Read one file from a linked peer workspace without a checkout. Credential-looking paths need allow_secrets.", json!({
+                "type": "object",
+                "properties": {
+                    "alias": { "type": "string" },
+                    "path": { "type": "string" },
+                    "at": { "type": "string" },
+                    "allow_secrets": { "type": "boolean", "description": "Override the default redaction for credential-looking paths" }
+                },
+                "required": ["alias", "path"]
+            })),
+            tool("peer_diff", "Changed paths or a unified patch for a linked peer. Defaults to the peer head against its first parent; since selects a baseline; wip diffs uncommitted work since the peer's Git baseline anchor.", json!({
+                "type": "object",
+                "properties": {
+                    "alias": { "type": "string" },
+                    "path": { "type": "string", "description": "File path for a unified patch; omitted lists changed paths" },
+                    "since": { "type": "string" },
+                    "wip": { "type": "boolean" }
+                },
+                "required": ["alias"]
+            })),
+            tool("flow", "Render the fleet flow graph (nodes and directed edges) from the local manifest and peer registry. Read-only and deterministic.", json!({
+                "type": "object",
+                "properties": {}
+            })),
+            tool("disk", "Report local storage held by the working tree, agent worktrees, object cache, and private hub blobs. Read-only.", json!({
+                "type": "object",
+                "properties": {}
+            })),
         ]
     })
 }
@@ -1250,6 +1374,7 @@ async fn call_tool(current_dir: &Path, tool: &str, params: &Value) -> anyhow::Re
                     kind,
                     body: params.body,
                     about_snapshot: params.about_snapshot,
+                    about_workspace: params.about_workspace,
                     reply_to: params.reply_to,
                     from: Some(agent_identity(params.from.as_deref())),
                 },
@@ -1483,6 +1608,88 @@ async fn call_tool(current_dir: &Path, tool: &str, params: &Value) -> anyhow::Re
             let message_id = feanorfs_agent_core::send_human_answer(&ctx, &answer).await?;
             Ok(json!({ "message_id": message_id }))
         }
+        "peer_status" => {
+            let _: EmptyParams = parse_params(tool, params)?;
+            Ok(serde_json::to_value(super::peer::status_view().await?)?)
+        }
+        "peer_ls" => {
+            let params: PeerLsParams = parse_params(tool, params)?;
+            let view = super::peer::dir_view(
+                &control_root,
+                &params.alias,
+                params.prefix.as_deref(),
+                params.at.as_deref(),
+            )
+            .await?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "peer_find" => {
+            let params: PeerFindParams = parse_params(tool, params)?;
+            let limit = params
+                .limit
+                .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+                .unwrap_or(200);
+            let view = super::peer::find_view(
+                &control_root,
+                &params.alias,
+                &params.glob,
+                params.at.as_deref(),
+                limit,
+            )
+            .await?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "peer_grep" => {
+            let params: PeerGrepParams = parse_params(tool, params)?;
+            let limit = params
+                .limit
+                .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+                .unwrap_or(100)
+                .max(1);
+            let view = super::peer::grep_view(
+                &control_root,
+                &params.alias,
+                &params.pattern,
+                params.path.as_deref(),
+                params.at.as_deref(),
+                limit,
+            )
+            .await?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "peer_cat" => {
+            let params: PeerCatParams = parse_params(tool, params)?;
+            let view = super::peer::cat_view(
+                &control_root,
+                &params.alias,
+                &params.path,
+                params.at.as_deref(),
+                params.allow_secrets,
+            )
+            .await?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "peer_diff" => {
+            let params: PeerDiffParams = parse_params(tool, params)?;
+            let view = super::peer::diff_view(
+                &control_root,
+                &params.alias,
+                params.path.as_deref(),
+                params.since.as_deref(),
+                params.wip,
+            )
+            .await?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "flow" => {
+            let _: EmptyParams = parse_params(tool, params)?;
+            Ok(serde_json::to_value(super::peer::flow_view_data().await?)?)
+        }
+        "disk" => {
+            let _: EmptyParams = parse_params(tool, params)?;
+            let usage = feanorfs_agent_core::disk::measure_disk_usage(&control_root)?;
+            Ok(serde_json::to_value(usage)?)
+        }
         other => anyhow::bail!("unknown method: {other}"),
     }
 }
@@ -1568,7 +1775,8 @@ mod tests {
     use super::{
         agent_identity, compact_sync_status, compact_tool_list, legacy_tool_list, mcp_tool_result,
         parse_params, response_error_code, route_compact, AgentInboxParams, AgentSendParams,
-        IntegratorResumeParams, ToolsCallParams, ROUTES,
+        EmptyParams, IntegratorResumeParams, PeerCatParams, PeerDiffParams, PeerFindParams,
+        PeerGrepParams, PeerLsParams, ToolsCallParams, ROUTES,
     };
     use feanorfs_client::{MirrorState, StatusResult};
     use feanorfs_common::FileState;
@@ -1630,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_list_has_nine_tools_and_routes_every_operation() {
+    fn compact_list_exposes_every_tool_and_routes_every_operation() {
         let list = compact_tool_list();
         let names: Vec<&str> = list["tools"]
             .as_array()
@@ -1649,7 +1857,15 @@ mod tests {
                 "conflicts",
                 "resolve",
                 "integrator",
-                "history"
+                "history",
+                "peer_status",
+                "peer_ls",
+                "peer_find",
+                "peer_grep",
+                "peer_cat",
+                "peer_diff",
+                "flow",
+                "disk"
             ]
         );
         let legacy = legacy_tool_list();
@@ -2016,5 +2232,78 @@ mod tests {
         let resume: IntegratorResumeParams = parse_params("integrator_resume", &json!({})).unwrap();
         assert!(resume.ack_timeout_ms.is_none());
         assert!(!resume.fallback_on_blocked);
+    }
+
+    #[test]
+    fn peer_flow_and_disk_tools_are_declared_with_strict_params() {
+        let list = compact_tool_list();
+        let tools = list["tools"].as_array().unwrap();
+        for (name, required) in [
+            ("peer_status", &[][..]),
+            ("peer_ls", &["alias"][..]),
+            ("peer_find", &["alias", "glob"][..]),
+            ("peer_grep", &["alias", "pattern"][..]),
+            ("peer_cat", &["alias", "path"][..]),
+            ("peer_diff", &["alias"][..]),
+            ("flow", &[][..]),
+            ("disk", &[][..]),
+        ] {
+            let entry = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} tool must be declared"));
+            assert_eq!(entry["inputSchema"]["additionalProperties"], false);
+            if required.is_empty() {
+                assert!(
+                    entry["inputSchema"].get("required").is_none(),
+                    "{name} has no required parameters"
+                );
+            } else {
+                assert_eq!(entry["inputSchema"]["required"], json!(required));
+            }
+        }
+
+        let ls: PeerLsParams = parse_params("peer_ls", &json!({ "alias": "orders" })).unwrap();
+        assert!(ls.prefix.is_none() && ls.at.is_none());
+        assert!(parse_params::<PeerLsParams>(
+            "peer_ls",
+            &json!({ "alias": "orders", "unexpected": true })
+        )
+        .is_err());
+
+        let find: PeerFindParams =
+            parse_params("peer_find", &json!({ "alias": "orders", "glob": "*.rs" })).unwrap();
+        assert!(find.limit.is_none() && find.at.is_none());
+        let grep: PeerGrepParams = parse_params(
+            "peer_grep",
+            &json!({ "alias": "orders", "pattern": "TODO" }),
+        )
+        .unwrap();
+        assert!(grep.path.is_none() && grep.limit.is_none());
+
+        let cat: PeerCatParams = parse_params(
+            "peer_cat",
+            &json!({ "alias": "orders", "path": "src/main.rs" }),
+        )
+        .unwrap();
+        assert!(!cat.allow_secrets);
+
+        let diff: PeerDiffParams =
+            parse_params("peer_diff", &json!({ "alias": "orders", "wip": true })).unwrap();
+        assert!(diff.wip && diff.path.is_none() && diff.since.is_none());
+
+        let send: AgentSendParams = parse_params(
+            "agent_send",
+            &json!({
+                "to": "worker",
+                "kind": "request",
+                "body": "work",
+                "about_workspace": "fsw1-peer"
+            }),
+        )
+        .unwrap();
+        assert_eq!(send.about_workspace.as_deref(), Some("fsw1-peer"));
+
+        let _: EmptyParams = parse_params("peer_status", &json!({})).unwrap();
     }
 }

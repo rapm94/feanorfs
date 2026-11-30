@@ -818,6 +818,7 @@ mod tests {
                 .into(),
             reply_to: None,
             created_at_ms: 1_785_852_000_000,
+            about_workspace: None,
         };
         let line = serde_json::to_string(&agent_message_event(&message)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -993,6 +994,7 @@ mod tests {
             about_snapshot: "b".repeat(64),
             reply_to: None,
             created_at_ms: 1,
+            about_workspace: None,
         };
         let mut seen = HashSet::new();
         let mut order = VecDeque::new();
@@ -1054,6 +1056,7 @@ mod tests {
                 .into(),
             reply_to: None,
             created_at_ms: 1_785_852_000_000,
+            about_workspace: None,
         };
         let event = integrator_event(&message).expect("ffint1 assignment must produce an event");
         let value = serde_json::to_value(event).unwrap();
@@ -1106,6 +1109,7 @@ mod tests {
                 .into(),
             reply_to: None,
             created_at_ms: 1_785_852_000_000,
+            about_workspace: None,
         };
         let event = work_event(&message).expect("ffwork1 intent must produce an event");
         let value = serde_json::to_value(event).unwrap();

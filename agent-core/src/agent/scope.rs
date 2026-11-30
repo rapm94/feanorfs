@@ -564,6 +564,7 @@ mod tests {
             about_snapshot: hex('f'),
             reply_to: None,
             created_at_ms: 1,
+            about_workspace: None,
         }
     }
 

@@ -605,7 +605,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
                         path: plan.identity.path.clone(),
                         hash,
                         size: bytes.len() as u64,
-                        mtime: chrono::Utc::now().timestamp_millis(),
+                        mtime: feanorfs_common::now_unix_ms(),
                         deleted: false,
                         mode: candidate.mode,
                     });
@@ -646,6 +646,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
                 ),
                 about_snapshot: head.clone(),
                 reply_to: None,
+                about_workspace: None,
             },
         )?;
         let candidate_id = self
@@ -737,7 +738,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
                 root,
                 parents: input.parents,
                 author: input.author.to_string(),
-                created_at_ms: chrono::Utc::now().timestamp_millis(),
+                created_at_ms: feanorfs_common::now_unix_ms(),
                 message: input.message,
             })
             .await?;

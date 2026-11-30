@@ -160,8 +160,28 @@ async fn prepare_message(
         !body.is_empty() && body.len() <= AGENT_MESSAGE_MAX_BODY_BYTES,
         "signal body must be non-empty UTF-8 of at most 8 KiB"
     );
-    let about_snapshot = match input.about_snapshot {
-        Some(id) => {
+    let about_workspace = input.about_workspace.clone();
+    if let Some(workspace) = about_workspace.as_deref() {
+        ensure!(
+            feanorfs_common::fleet_contract::is_valid_workspace_ref(workspace),
+            "about_workspace must be a bounded opaque workspace reference"
+        );
+    }
+    let about_snapshot = match (about_workspace.as_deref(), input.about_snapshot) {
+        (Some(_), Some(id)) => {
+            // A foreign peer workspace does not share this workspace's snapshot
+            // graph, so the id is validated by shape only, never by walking the
+            // local history.
+            ensure!(
+                is_valid_hash(&id),
+                "about_snapshot must be a full snapshot id"
+            );
+            id
+        }
+        (Some(_), None) => {
+            bail!("about_snapshot is required when about_workspace names a foreign workspace")
+        }
+        (None, Some(id)) => {
             ensure!(
                 is_valid_hash(&id),
                 "about_snapshot must be a full snapshot id"
@@ -169,7 +189,7 @@ async fn prepare_message(
             ensure_reachable(ctx, observed_head, &id).await?;
             id
         }
-        None => observed_head
+        (None, None) => observed_head
             .map(str::to_string)
             .context("workspace has no snapshot to attach a signal to")?,
     };
@@ -186,6 +206,7 @@ async fn prepare_message(
         body: body.to_string(),
         about_snapshot: about_snapshot.clone(),
         reply_to: input.reply_to,
+        about_workspace,
     })?;
     Ok(PreparedMessage {
         from,
@@ -363,6 +384,7 @@ async fn collect_signals(
                         about_snapshot: payload.about_snapshot,
                         reply_to: payload.reply_to,
                         created_at_ms: snapshot.created_at_ms,
+                        about_workspace: payload.about_workspace,
                     });
                 }
             }
@@ -429,7 +451,7 @@ async fn write_message_snapshot(
             root: parent.root.clone(),
             parents: vec![parent_id.to_string()],
             author: author.to_string(),
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms: feanorfs_common::now_unix_ms(),
             message: Some(message.to_string()),
         })
         .await?;

@@ -473,6 +473,7 @@ async fn signal_only_head_produces_zero_file_work() {
             about_snapshot: Some(before_head.clone()),
             reply_to: None,
             from: Some("human".to_string()),
+            about_workspace: None,
         },
     )
     .await
@@ -977,6 +978,7 @@ async fn two_active_agents_resume_after_resolution_and_continue_work() {
             body: "Verify the recovered workspace".into(),
             about_snapshot: Some(tested.clone()),
             reply_to: None,
+            about_workspace: None,
         },
     )
     .await
@@ -1006,6 +1008,7 @@ async fn two_active_agents_resume_after_resolution_and_continue_work() {
             body: report.to_string(),
             about_snapshot: Some(tested.clone()),
             reply_to: Some(request.message_id.clone()),
+            about_workspace: None,
         },
     )
     .await
@@ -1509,6 +1512,7 @@ async fn events_loop_wakes_on_signals_and_projects_reconcile_events() {
                 about_snapshot: None,
                 reply_to: None,
                 from: Some("human".to_string()),
+                about_workspace: None,
             },
         )
     };

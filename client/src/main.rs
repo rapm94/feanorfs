@@ -5,8 +5,8 @@ mod cli;
 
 use clap::{Parser, Subcommand};
 use cli::{
-    setup_logging, AgentAction, ConflictsAction, HydrateAction, LoggingMode, SyncAction,
-    WorkspaceAction,
+    setup_logging, AgentAction, ConflictsAction, FleetAction, HydrateAction, LoggingMode,
+    PeerAction, SyncAction, WorkspaceAction,
 };
 
 #[derive(Parser)]
@@ -57,6 +57,25 @@ enum Commands {
         /// Apply the available stable release after verifying its checksum.
         #[arg(long)]
         apply: bool,
+    },
+    /// Report local storage held by the workspace, agents, cache, and hubs.
+    Disk,
+    /// Deduplicate local hub blobs and hibernate agents idle for N minutes.
+    Gc {
+        #[arg(long, default_value_t = 30)]
+        idle_minutes: u64,
+    },
+    /// Linked peer workspaces: read, search, and watch without a checkout.
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
+    /// Render the fleet flow graph from the manifest and peer registry.
+    Flow,
+    /// Initialize, join, or report a cross-workspace fleet manifest.
+    Fleet {
+        #[command(subcommand)]
+        action: FleetAction,
     },
 }
 
@@ -117,6 +136,13 @@ async fn main() -> anyhow::Result<()> {
                 cli::update::run(cli.json, periodic).await?;
             }
         }
+        Commands::Disk => cli::disk::run_disk(&current_dir, cli.json).await?,
+        Commands::Gc { idle_minutes } => {
+            cli::disk::run_gc(&current_dir, idle_minutes, cli.json).await?
+        }
+        Commands::Peer { action } => cli::peer::run(&current_dir, action, cli.json).await?,
+        Commands::Flow => cli::peer::run_flow(&current_dir, cli.json).await?,
+        Commands::Fleet { action } => cli::peer::run_fleet(&current_dir, action, cli.json).await?,
     }
 
     Ok(())
@@ -158,6 +184,15 @@ mod cli_tests {
             parsed_logging_mode(&["feanorfs", "update", "--periodic"]),
             LoggingMode::Standard
         );
+        for args in [
+            &["feanorfs", "disk"][..],
+            &["feanorfs", "gc"][..],
+            &["feanorfs", "peer", "status"][..],
+            &["feanorfs", "flow"][..],
+            &["feanorfs", "fleet", "status"][..],
+        ] {
+            assert_eq!(parsed_logging_mode(args), LoggingMode::Standard);
+        }
     }
 
     #[test]
@@ -383,6 +418,47 @@ mod cli_tests {
         Cli::try_parse_from(["feanorfs", "--json", "doctor", "--migration-report"]).unwrap();
         Cli::try_parse_from(["feanorfs", "setup", "--workspace", "w"]).unwrap();
         Cli::try_parse_from(["feanorfs", "init", "127.0.0.1:3030", "--workspace", "w"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "disk"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "gc", "--idle-minutes", "5"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "add", "orders", "/tmp/orders"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "peer",
+            "add",
+            "orders",
+            "fnr1-deadbeef",
+            "--direction",
+            "upstream",
+            "--watch",
+            "src/**",
+            "--expose",
+            "api/**",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "status"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "ls", "orders", "src"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "find", "orders", "*.rs", "--limit", "5"])
+            .unwrap();
+        Cli::try_parse_from([
+            "feanorfs", "peer", "grep", "orders", "TODO", "--path", "src",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "cat", "orders", "src/main.rs"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "diff", "orders", "--wip"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "peer", "watch", "orders", "--timeout-secs", "5"])
+            .unwrap();
+        Cli::try_parse_from(["feanorfs", "flow"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "fleet", "init", "team"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "fleet",
+            "join",
+            "/tmp/manifest.json",
+            "--materialize",
+            "alpha",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["feanorfs", "fleet", "status"]).unwrap();
     }
 
     /// The tray app shells these exact argument shapes (`--` before untrusted values).

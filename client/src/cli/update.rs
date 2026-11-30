@@ -112,9 +112,7 @@ fn cached_within_throttle_at(path: &Path, current_version: &str) -> Option<Updat
     if state.current_version != current_version {
         return None;
     }
-    let age_ms = chrono::Utc::now()
-        .timestamp_millis()
-        .checked_sub(state.last_check_ms)?;
+    let age_ms = feanorfs_common::now_unix_ms().checked_sub(state.last_check_ms)?;
     if age_ms < 0
         || age_ms >= i64::try_from(PERIODIC_CHECK_INTERVAL.as_millis()).unwrap_or(i64::MAX)
     {
@@ -148,7 +146,7 @@ fn cached_within_throttle() -> Option<UpdateCheckResult> {
 /// throttled answer.
 fn record_periodic_state(result: &UpdateCheckResult) {
     save_update_state(&UpdateState {
-        last_check_ms: chrono::Utc::now().timestamp_millis(),
+        last_check_ms: feanorfs_common::now_unix_ms(),
         status: result.status,
         current_version: result.current_version.clone(),
         latest_version: result.latest_version.clone(),
@@ -539,7 +537,7 @@ pub(crate) async fn run_apply(json: bool) -> anyhow::Result<()> {
             },
         )?;
         save_update_state(&UpdateState {
-            last_check_ms: chrono::Utc::now().timestamp_millis(),
+            last_check_ms: feanorfs_common::now_unix_ms(),
             status: refreshed.status,
             current_version: refreshed.current_version.clone(),
             latest_version: refreshed.latest_version.clone(),
@@ -946,7 +944,7 @@ mod tests {
             save_update_state_at(
                 &path,
                 &UpdateState {
-                    last_check_ms: chrono::Utc::now().timestamp_millis(),
+                    last_check_ms: feanorfs_common::now_unix_ms(),
                     status: result.status,
                     current_version: result.current_version.clone(),
                     latest_version: result.latest_version.clone(),
@@ -976,7 +974,7 @@ mod tests {
         let state_dir = home.path().join("new-state-directory");
         let path = state_dir.join("update-state.json");
         let mut state = UpdateState {
-            last_check_ms: chrono::Utc::now().timestamp_millis(),
+            last_check_ms: feanorfs_common::now_unix_ms(),
             status: UpdateStatus::UpToDate,
             current_version: "0.7.11".into(),
             latest_version: "0.7.11".into(),
@@ -1008,7 +1006,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("update-state.json");
         let state = UpdateState {
-            last_check_ms: chrono::Utc::now().timestamp_millis(),
+            last_check_ms: feanorfs_common::now_unix_ms(),
             status: UpdateStatus::DevelopmentBuild,
             current_version: "x".repeat(MAX_UPDATE_STATE_BYTES),
             latest_version: "0.7.11".into(),
@@ -1027,7 +1025,7 @@ mod tests {
         assert!(cached_within_throttle_at(&home.path().join("missing.json"), "0.7.11").is_none());
 
         let invalid = UpdateState {
-            last_check_ms: chrono::Utc::now().timestamp_millis(),
+            last_check_ms: feanorfs_common::now_unix_ms(),
             status: UpdateStatus::UpToDate,
             current_version: "0.7.11".into(),
             latest_version: "0.7.11".into(),
