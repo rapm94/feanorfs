@@ -491,7 +491,7 @@ pub(crate) async fn windows_backup_exists_for_download(
         let backup = stage.join("backup").join(original);
         match fs::symlink_metadata(&backup).await {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                return Ok(true)
+                return Ok(true);
             }
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 // A directory is only the container for descendant backups;
@@ -630,7 +630,7 @@ fn restore_windows_backup_blocking(
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "materialization backup changed type",
-            ))
+            ));
         }
         Err(error)
             if matches!(
@@ -638,7 +638,7 @@ fn restore_windows_backup_blocking(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(error),
     }
@@ -736,7 +736,7 @@ fn cleanup_materialization_directories_windows_blocking(
                         | std::io::ErrorKind::InvalidInput
                 ) =>
             {
-                continue
+                continue;
             }
             Err(error) => return Err(error),
         };
@@ -752,7 +752,7 @@ fn cleanup_materialization_directories_windows_blocking(
                         | std::io::ErrorKind::InvalidInput
                 ) =>
             {
-                continue
+                continue;
             }
             Err(error) => return Err(error),
         };
@@ -774,7 +774,7 @@ fn cleanup_materialization_directories_windows_blocking(
                     std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                continue
+                continue;
             }
             Err(error) => return Err(error),
         }

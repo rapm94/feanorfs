@@ -112,13 +112,12 @@ fn migration_report_json_contains_aggregate_evidence_only() {
     let json = serde_json::to_string(&value).unwrap();
 
     assert!(report.legacy_xor_retirement_ready);
+    let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+    // Workspace feature unification (`psychoscript`) enables `serde_json/preserve_order`,
+    // so compare the exact allowed key set independent of map iteration order.
+    keys.sort();
     assert_eq!(
-        value
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
+        keys,
         [
             "format_v1",
             "format_v2",

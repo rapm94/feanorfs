@@ -95,7 +95,7 @@ pub async fn resolve_conflict(
         Ok(None) => {
             return Err(crate::agent::continuous::conflict_failure(format!(
                 "no pending conflict for {path}"
-            )))
+            )));
         }
         Err(error) => return Err(error),
     };

@@ -6,7 +6,7 @@ Own CI, security analysis, fuzzing, the multi-agent eval gate, dependency update
 
 ## Ownership
 
-- `workflows/ci.yml` — fast Linux PR gates; on `main`: MSRV, cross-platform tests, upgrade/source smokes, `agent-eval` (scripted `eval/` scenarios; any FeanorFS conflict or lost edit fails), docs, builds, SDK, tray, relay container, dependency and workflow lint.
+- `workflows/ci.yml` — fast Linux PR gates (fmt, Clippy, tests including explicit `agent_jail` and `--no-default-features` feature checks, dependency policy, workflow lint); on `main`: MSRV, cross-platform tests (including macOS Seatbelt `agent_jail`), upgrade/source smokes, `agent-eval` (scripted `eval/` scenarios; any FeanorFS conflict or lost edit fails), docs, builds, SDK, tray, relay container, dependency and workflow lint.
 - `workflows/security.yml` — CodeQL, zizmor, scheduled `cargo deny`, and `fuzz` (each cargo-fuzz target in `/fuzz` for two minutes outside PRs; crashing inputs uploaded).
 - `workflows/release-plz.yml` — post-CI version PRs and tags.
 - `workflows/release.yml` — cargo-dist generated; configure via `dist-workspace.toml`.

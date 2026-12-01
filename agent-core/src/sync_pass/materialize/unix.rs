@@ -312,7 +312,7 @@ fn inspect_backup_recovery_blocking(
     let backup_root = match open_directory_at(&stage, &backup_name, false) {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BackupRecoveryState::Missing)
+            return Ok(BackupRecoveryState::Missing);
         }
         Err(error) => return Err(error),
     };
@@ -324,14 +324,14 @@ fn inspect_backup_recovery_blocking(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(BackupRecoveryState::Missing)
+            return Ok(BackupRecoveryState::Missing);
         }
         Err(error) => return Err(error),
     };
     let source = match open_regular_at(&backup.parent, &backup.final_name, false) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BackupRecoveryState::Missing)
+            return Ok(BackupRecoveryState::Missing);
         }
         Err(error) => return Err(error),
     };
@@ -343,7 +343,7 @@ fn inspect_backup_recovery_blocking(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(BackupRecoveryState::DestinationMissing)
+            return Ok(BackupRecoveryState::DestinationMissing);
         }
         Err(error) => return Err(error),
     };
@@ -470,7 +470,7 @@ fn remove_recovered_publication_no_follow_blocking(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
@@ -482,7 +482,7 @@ fn remove_recovered_publication_no_follow_blocking(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
@@ -527,7 +527,7 @@ fn remove_empty_relative_directory_at(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
@@ -539,7 +539,7 @@ fn remove_empty_relative_directory_at(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };

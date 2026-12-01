@@ -40,7 +40,10 @@ impl std::fmt::Display for ResolutionOpError {
                 "resolution job {job_id} is not active (state {state:?}); operation refused"
             ),
             Self::ResultAlreadySubmitted(job_id) => {
-                write!(formatter, "resolution job {job_id} already has a submitted result")
+                write!(
+                    formatter,
+                    "resolution job {job_id} already has a submitted result"
+                )
             }
             Self::CandidateAlreadyExists(path) => write!(
                 formatter,
@@ -61,7 +64,10 @@ impl std::fmt::Display for ResolutionOpError {
                 "resolution store holds {RESOLUTION_MAX_JOBS} non-terminal jobs; preparation refused"
             ),
             Self::NoOutstandingQuestion(job_id) => {
-                write!(formatter, "resolution job {job_id} has no outstanding human question")
+                write!(
+                    formatter,
+                    "resolution job {job_id} has no outstanding human question"
+                )
             }
             Self::StaleQuestionGeneration {
                 job_id,
@@ -73,7 +79,10 @@ impl std::fmt::Display for ResolutionOpError {
                  (current {expected}); the escalation was superseded"
             ),
             Self::AnswerBindingMismatch { job_id, detail } => {
-                write!(formatter, "answer for {job_id} does not bind the stored assignment: {detail}")
+                write!(
+                    formatter,
+                    "answer for {job_id} does not bind the stored assignment: {detail}"
+                )
             }
             Self::NotSubmittedWithoutCandidate(job_id) => write!(
                 formatter,

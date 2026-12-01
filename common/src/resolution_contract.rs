@@ -905,13 +905,10 @@ pub fn validate_resolution_result(result: &ResolutionResult) -> Result<()> {
             );
             ensure!(
                 result.safe_options.len() <= 4
-                    && result
-                        .safe_options
-                        .iter()
-                        .any(|option| matches!(
-                            option,
-                            HumanResolutionOption::Defer | HumanResolutionOption::KeepUnresolved
-                        )),
+                    && result.safe_options.iter().any(|option| matches!(
+                        option,
+                        HumanResolutionOption::Defer | HumanResolutionOption::KeepUnresolved
+                    )),
                 "requires_human result must offer a bounded typed safe option (defer or keep_unresolved)"
             );
         }

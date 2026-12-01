@@ -952,9 +952,11 @@ pub(super) fn validate_state(state: &RunnerState) -> Result<()> {
             state.runtime.work_wait.as_ref().is_some_and(|wait| {
                 wait.kind == RunnerWorkWaitKind::ScopeAmendmentRequested
                     && wait.message_id == record.intent_message_id
-            }) || state.runtime.active.as_ref().is_some_and(|active| {
-                active.message_id == record.intent_message_id
-            }),
+            }) || state
+                .runtime
+                .active
+                .as_ref()
+                .is_some_and(|active| { active.message_id == record.intent_message_id }),
             "runner scope-change request requires a matching scope-amendment wait or active request"
         );
     }

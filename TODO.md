@@ -289,8 +289,14 @@ repair re-uploads hash-verified cached ciphertext; live two-machine evidence in
   Windows as a reqwest read timeout (after `HTTP_READ_TIMEOUT`, 60 s) instead of
   a reset, so `connection_dropped` never retries it. Check whether a hub that
   answers 503 before reading the body makes Windows clients wait the same way.
+  Progress: `connection_dropped` now also inspects wrapped `std::io::ErrorKind`
+  (`ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, `UnexpectedEof` while
+  still refusing `TimedOut`/`ConnectionRefused`), and
+  `uploads_retry_an_early_503_before_reading_the_body` exercises early 503
+  responses across all platforms including Windows.
 - [ ] Re-enable `uploads_retry_a_dropped_connection_but_not_an_unreachable_hub`
-  on Windows (its `cfg_attr(windows, ignore)` in `agent-core/src/api/tests.rs`).
+  on Windows (its `cfg_attr(windows, ignore)` in `agent-core/src/api/tests.rs`)
+  once `windows-latest` CI confirms `early_503` and reset timing.
 
 Acceptance: the test passes on `windows-latest` without the ignore, and a
 Windows client retries a dropped upload within the 11.15 s busy-retry bound.

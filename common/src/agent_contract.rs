@@ -604,6 +604,7 @@ pub mod fixtures {
 }
 
 /// Canonical integrator-assignment fixture types (SDK-1 additive).
+#[cfg(feature = "coordination")]
 pub mod integrator_fixtures {
     use crate::{
         IntegratorAssignResult, IntegratorAssignmentState, IntegratorAttemptState,

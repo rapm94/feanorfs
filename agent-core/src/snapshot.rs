@@ -65,7 +65,7 @@ pub fn inject_lost_cas(times: u32, replacement_head: Option<String>) {
 /// Test-only crash points inside the guarded-publication flow. Injecting one
 /// simulates process death at that exact boundary (the preceding write has
 /// already committed), so recovery converges on the next store load.
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestPublishCrashPoint {
     /// After the journal + `PublicationUncertain` record, before the CAS.
@@ -80,25 +80,25 @@ pub(crate) enum TestPublishCrashPoint {
     AfterCompleted,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 thread_local! {
     static INJECT_PUBLISH_CRASH: std::cell::RefCell<Option<TestPublishCrashPoint>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 /// Injects one simulated crash at `point` into the next guarded publication.
 pub(crate) fn inject_publish_crash(point: TestPublishCrashPoint) {
     INJECT_PUBLISH_CRASH.with(|cell| *cell.borrow_mut() = Some(point));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 /// Clears any injected publish crash (call in test teardown).
 pub(crate) fn clear_publish_crash() {
     INJECT_PUBLISH_CRASH.with(|cell| *cell.borrow_mut() = None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 /// Consumes the injected crash at `point`: returns `true` (and clears it)
 /// exactly when a crash was injected there — the caller then stops as if the
 /// process died.
@@ -857,7 +857,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
             Ok(value) => value,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(error).with_context(|| format!("read ref {}", path.display()))
+                return Err(error).with_context(|| format!("read ref {}", path.display()));
             }
         };
         let id = value.trim();

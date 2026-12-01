@@ -110,6 +110,13 @@ jobs:
         run: >-
           cargo test --workspace --exclude feanorfs-tray
           --all-features --locked
+      - name: Test agent jail (Linux Landlock)
+        run: cargo test -p feanorfs-client --test agent_jail --locked
+      - name: Check core without default features
+        run: |
+          cargo check -p feanorfs-common --no-default-features --locked
+          cargo check -p feanorfs-agent-core --lib --no-default-features --locked
+          cargo check -p feanorfs-client --lib --no-default-features --locked
 
   cross-platform:
     name: Test (${{ matrix.os }})
@@ -139,6 +146,9 @@ jobs:
         run: >-
           cargo test --workspace --exclude feanorfs-tray
           --all-features --locked
+      - name: Test agent jail (macOS Seatbelt)
+        if: runner.os == 'macOS'
+        run: cargo test -p feanorfs-client --test agent_jail --locked
 
   upgrade-smoke:
     name: Upgrade state smoke (previous release -> current bytes)

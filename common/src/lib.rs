@@ -23,13 +23,16 @@
 //! existed in the workspace.
 
 pub mod agent_contract;
+#[cfg(feature = "coordination")]
 pub mod coordination_contract;
 pub mod fleet_contract;
 pub mod git_baseline;
 pub mod hub_contract;
+#[cfg(feature = "coordination")]
 pub mod integrator_contract;
 pub mod invite;
 pub mod mesh_contract;
+#[cfg(feature = "coordination")]
 pub mod resolution_contract;
 pub mod sealed_envelope;
 pub mod sync_delta;
@@ -39,6 +42,7 @@ pub mod tree;
 mod tree_codec;
 mod tree_convert;
 mod tree_diff;
+#[cfg(feature = "coordination")]
 pub mod work_contract;
 
 pub use agent_contract::{
@@ -50,13 +54,13 @@ pub use agent_contract::{
     AGENT_MESSAGE_MAX_BODY_BYTES, AGENT_MESSAGE_MAX_ENCODED_BYTES, AGENT_NAME_MAX_BYTES,
     CONTINUOUS_STATUS_SCHEMA_VERSION,
 };
+#[cfg(feature = "coordination")]
 pub use coordination_contract::{
     encode_capability_announcement, parse_capability_announcement, CapabilitiesInput,
     CapabilityRoster, ClaimInput, ClaimOutcome, ClaimResult, CoordinatePass, CoordinationStatus,
     DoneInput, DoneResult, GuardFinding, GuardInput, GuardResult, GuardVerdict, IntegratorOffer,
     IntegratorReplyInput, IntegratorReplyKind, IntegratorReplyResult, LifecycleItem, LifecycleKind,
-    LifecycleStage, NextAction, RosterEntry, CAPABILITY_RECIPIENT_PREFIX,
-    COORDINATION_SCHEMA_VERSION,
+    LifecycleStage, NextAction, RosterEntry, COORDINATION_SCHEMA_VERSION,
 };
 pub use fleet_contract::{
     encode_flow_signal, is_valid_credential_ref, is_valid_workspace_ref, parse_flow_signal,
@@ -87,27 +91,28 @@ pub use tray_contract::{
     TrayOverviewResult, TrayPauseResult, TrayStatusResult, WorkerStatusSnapshot,
 };
 
+#[cfg(feature = "coordination")]
 pub use integrator_contract::{
     encode_integrator_profile, filter_eligible, generate_assignment_id, generate_selection_nonce,
-    is_valid_agent_name, is_valid_hex_id, normalize_capabilities, normalize_capability,
-    parse_integrator_profile, rank_candidates, roster_fingerprint, validate_integrator_digest,
-    validate_path_list, ConflictMaterializeEntry, ConflictMaterializeInput,
-    ConflictMaterializeResult, EligibilityResult, IntegratorAssignInput, IntegratorAssignResult,
-    IntegratorAssignmentState, IntegratorAttempt, IntegratorAttemptState, IntegratorAttemptStatus,
-    IntegratorCandidate, IntegratorDigest, IntegratorDraw, IntegratorObserveInput,
-    IntegratorObserveResult, IntegratorOutcomeState, IntegratorProfile, IntegratorStatusResult,
-    VerificationStatus, VerificationSummary, INTEGRATOR_ALGORITHM_VERSION,
-    INTEGRATOR_CAPABILITY_MAX_BYTES, INTEGRATOR_DEFAULT_ACK_TIMEOUT_MS,
-    INTEGRATOR_DIGEST_FIELD_BYTES, INTEGRATOR_MAX_AUTHORS, INTEGRATOR_MAX_CANDIDATES,
-    INTEGRATOR_MAX_CAPABILITIES, INTEGRATOR_MAX_HISTORY, INTEGRATOR_MAX_PATHS,
-    INTEGRATOR_MAX_PATH_BYTES, INTEGRATOR_MAX_RISKS, INTEGRATOR_MAX_TASK_SUMMARY_BYTES,
-    INTEGRATOR_PROFILE_DISCRIMINATOR, INTEGRATOR_RISK_BYTES,
+    is_valid_hex_id, normalize_capabilities, normalize_capability, parse_integrator_profile,
+    rank_candidates, roster_fingerprint, validate_integrator_digest, validate_path_list,
+    ConflictMaterializeEntry, ConflictMaterializeInput, ConflictMaterializeResult,
+    EligibilityResult, IntegratorAssignInput, IntegratorAssignResult, IntegratorAssignmentState,
+    IntegratorAttempt, IntegratorAttemptState, IntegratorAttemptStatus, IntegratorCandidate,
+    IntegratorDigest, IntegratorDraw, IntegratorObserveInput, IntegratorObserveResult,
+    IntegratorOutcomeState, IntegratorProfile, IntegratorStatusResult, VerificationStatus,
+    VerificationSummary, INTEGRATOR_ALGORITHM_VERSION, INTEGRATOR_CAPABILITY_MAX_BYTES,
+    INTEGRATOR_DEFAULT_ACK_TIMEOUT_MS, INTEGRATOR_DIGEST_FIELD_BYTES, INTEGRATOR_MAX_AUTHORS,
+    INTEGRATOR_MAX_CANDIDATES, INTEGRATOR_MAX_CAPABILITIES, INTEGRATOR_MAX_HISTORY,
+    INTEGRATOR_MAX_PATHS, INTEGRATOR_MAX_PATH_BYTES, INTEGRATOR_MAX_RISKS,
+    INTEGRATOR_MAX_TASK_SUMMARY_BYTES, INTEGRATOR_PROFILE_DISCRIMINATOR, INTEGRATOR_RISK_BYTES,
 };
 
 pub use hub_contract::{
     is_supported_format_version, parse_migration_token, validate_manifest_hashes,
     ManifestWriteOutcome, MigrationTokenError, MigrationWriteOutcome, SUPPORTED_FORMAT_VERSION,
 };
+#[cfg(feature = "coordination")]
 pub use resolution_contract::{
     compute_conflict_identity_fingerprint, derive_conflict_kind, encode_resolution_profile,
     parse_resolution_profile, validate_candidate_descriptor, validate_conflict_identity,
@@ -127,6 +132,7 @@ pub use resolution_contract::{
     RESOLUTION_MAX_VERIFICATION_SUMMARY_BYTES, RESOLUTION_SCHEMA_VERSION,
     RESOLUTION_VERIFICATION_CONFIG_REF, RESOLUTION_VERIFICATION_POLICY_ID,
 };
+#[cfg(feature = "coordination")]
 pub use resolution_contract::{ResolutionAssignmentProfile, ResolutionRevokeProfile};
 pub use sync_delta::compute_sync_delta;
 pub use three_way::{classify_conflict_kind, conflict_candidate_paths, detect_concurrent_edits};
@@ -139,10 +145,10 @@ pub use tree::{
 };
 pub use tree_convert::{flat_to_tree, flat_to_tree_with_conflicts, tree_to_flat};
 pub use tree_diff::diff_trees;
+#[cfg(feature = "coordination")]
 pub use work_contract::{
-    encode_work_profile, evaluate_scope_overlap, is_directory_glob, is_valid_capability,
-    is_valid_scope_entry, is_valid_task_id, parse_work_profile, transition_rejection,
-    validate_work_amendment, validate_work_blocked, validate_work_completed,
+    encode_work_profile, evaluate_scope_overlap, is_valid_task_id, parse_work_profile,
+    transition_rejection, validate_work_amendment, validate_work_blocked, validate_work_completed,
     validate_work_decision, validate_work_intent, validate_work_profile, validate_work_scope,
     validate_work_settled, validate_work_superseded, validate_work_yield, WorkAmendInput,
     WorkAmendmentProfile, WorkAmendmentStatus, WorkBlockInput, WorkBlockedProfile,
@@ -165,6 +171,55 @@ pub use work_contract::{
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization as _;
+
+/// Recipient prefix that routes one signal to the newest agent advertising a
+/// capability (`cap:<capability>`). Available without the `coordination`
+/// feature because message envelopes are parsed unconditionally.
+pub const CAPABILITY_RECIPIENT_PREFIX: &str = "cap:";
+
+/// Maximum byte length of one capability token (`[a-z0-9-]`).
+pub const MAX_CAPABILITY_BYTES: usize = 32;
+
+/// Whether `value` is one canonical lowercase capability token.
+#[must_use]
+pub fn is_valid_capability(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CAPABILITY_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `entry` is the supported directory-containment glob `<path>/**`.
+#[must_use]
+pub fn is_directory_glob(entry: &str) -> bool {
+    let Some(root) = entry.strip_suffix("/**") else {
+        return false;
+    };
+    !root.is_empty() && is_safe_rel_path(root)
+}
+
+/// Whether `entry` is an exact canonical path or the supported `/**` glob.
+#[must_use]
+pub fn is_valid_scope_entry(entry: &str) -> bool {
+    is_safe_rel_path(entry) || is_directory_glob(entry)
+}
+
+/// Whether `name` is one canonical, portable agent name. Available without
+/// the `coordination` feature because signal envelopes validate recipients.
+#[must_use]
+pub fn is_valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= agent_contract::AGENT_NAME_MAX_BYTES
+        && name.nfc().eq(name.chars())
+        && !name.starts_with([' ', '.'])
+        && !name.ends_with([' ', '.'])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"|?*"#.contains(c))
+        && !name.contains(['/', '\\'])
+        && !is_windows_reserved_component(name)
+}
 
 /// Insecure legacy default password used when no E2EE password is configured.
 /// Kept as a single constant so all call sites share the same fallback.

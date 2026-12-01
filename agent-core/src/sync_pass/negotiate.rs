@@ -218,7 +218,7 @@ async fn ensure_destination_replaceable(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(())
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     };

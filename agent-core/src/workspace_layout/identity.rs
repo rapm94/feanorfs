@@ -81,7 +81,9 @@ pub(super) fn revalidate_workspace_identity(
         _ => false,
     };
     if !unchanged {
-        bail!("workspace path changed while workspace state was being prepared; refusing to reuse state");
+        bail!(
+            "workspace path changed while workspace state was being prepared; refusing to reuse state"
+        );
     }
     Ok(())
 }

@@ -40,6 +40,7 @@ struct MigrationPublication {
 
 /// Migrates one legacy workspace to encrypted format-v3 snapshots.
 pub async fn migrate_workspace(base: &Path, rekey: bool) -> Result<()> {
+    #[cfg(feature = "serve")]
     crate::migrate_sqlite::migrate_workspace_stores(base).await?;
 
     let mut config = load_config(base)?;

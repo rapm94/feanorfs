@@ -138,7 +138,7 @@ async fn read_registry_file(path: &Path) -> Result<HashSet<String>> {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(error) => {
-            return Err(error).with_context(|| format!("read upload registry {}", path.display()))
+            return Err(error).with_context(|| format!("read upload registry {}", path.display()));
         }
     };
     anyhow::ensure!(

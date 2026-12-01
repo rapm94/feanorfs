@@ -16,6 +16,7 @@ pub mod join_preflight;
 pub mod local;
 pub mod lock;
 pub mod migrate;
+#[cfg(feature = "serve")]
 pub mod migrate_sqlite;
 pub mod predictive;
 pub mod recent;
@@ -117,6 +118,7 @@ use anyhow::Result;
 use std::path::Path;
 
 pub async fn open_client_db(workspace_root: &Path) -> Result<feanorfs_agent_core::ClientDb> {
+    #[cfg(feature = "serve")]
     crate::migrate_sqlite::migrate_workspace_stores(workspace_root).await?;
     let state = feanorfs_agent_core::ensure_workspace_state(workspace_root)?;
     feanorfs_agent_core::ClientDb::new(state).await
@@ -126,6 +128,7 @@ pub async fn open_api_client(
     workspace_root: &Path,
     config: &crate::local::Config,
 ) -> Result<feanorfs_agent_core::ApiClient> {
+    #[cfg(feature = "serve")]
     crate::migrate_sqlite::migrate_workspace_stores(workspace_root).await?;
     let api = crate::endpoint::open(workspace_root, config).await?;
     api.ensure_server_compatible().await?;
@@ -142,6 +145,7 @@ pub async fn open_relay_api_client(
     if config.relay.is_none() {
         anyhow::bail!("workspace has no opaque relay configured");
     }
+    #[cfg(feature = "serve")]
     crate::migrate_sqlite::migrate_workspace_stores(workspace_root).await?;
     let api = feanorfs_agent_core::ApiClient::from_config(workspace_root, config).await?;
     api.ensure_server_compatible().await?;

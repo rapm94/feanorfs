@@ -153,6 +153,73 @@ mod version_tests {
         assert!(!super::super::connection_dropped(&error), "{error:#}");
     }
 
+    #[test]
+    fn connection_dropped_classifies_wrapped_io_errors() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+        ] {
+            let error = anyhow::Error::new(Error::from(kind)).context("wrapped transport failure");
+            assert!(
+                super::super::connection_dropped(&error),
+                "{kind:?} must be retryable"
+            );
+        }
+
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused] {
+            let error = anyhow::Error::new(Error::from(kind)).context("wrapped transport failure");
+            assert!(
+                !super::super::connection_dropped(&error),
+                "{kind:?} must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_retry_an_early_503_before_reading_the_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const BODY: usize = 4 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = tokio::spawn(async move {
+            // Rejects the first upload with an early 503, then closes without
+            // draining the rest of the 4 MiB request body.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.read_exact(&mut [0_u8; 16]).await.unwrap();
+            first
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut received = 0;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            while received < BODY {
+                received += second.read(&mut buffer).await.unwrap();
+            }
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let hash = "a".repeat(64);
+        let client = ApiClient::new(&format!("http://{address}"), None);
+        client
+            .upload_object("workspace", &hash, vec![1; BODY])
+            .await
+            .unwrap();
+        hub.await.unwrap();
+    }
+
     #[tokio::test]
     async fn busy_hub_retries_are_bounded_and_limited_to_idempotent_publication() {
         let hash = "a".repeat(64);

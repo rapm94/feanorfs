@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "Shared wire models, encrypted snapshot types, and AEAD primitives for FeanorFS"
 
+[features]
+default = ["coordination"]
+coordination = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

@@ -14,25 +14,27 @@ description = "Developer-focused zero-knowledge filesystem sync CLI"
 [[bin]]
 name = "feanorfs"
 path = "src/main.rs"
+required-features = ["serve"]
 
 [lib]
 name = "feanorfs_client"
 path = "src/lib.rs"
 
 [features]
-default = ["code-mode"]
+default = ["serve", "code-mode"]
+serve = ["dep:feanorfs-server", "dep:sqlx"]
 code-mode = ["dep:psychoscript"]
 
 [dependencies]
 feanorfs-common = { workspace = true }
-feanorfs-server = { workspace = true }
+feanorfs-server = { workspace = true, optional = true }
 feanorfs-agent-core = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 clap = { workspace = true }
 notify = { workspace = true }
 ignore = { workspace = true }
-sqlx = { workspace = true }
+sqlx = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }

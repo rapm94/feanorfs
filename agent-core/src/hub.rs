@@ -221,7 +221,7 @@ impl LocalHub {
                 return Ok(response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from(error.to_string()),
-                ))
+                ));
             }
         };
         if current.as_deref() != Some(after) {

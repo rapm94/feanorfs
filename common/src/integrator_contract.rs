@@ -956,8 +956,7 @@ pub fn validate_integrator_digest(digest: &IntegratorDigest) -> Result<()> {
     }
     if let Some(question) = &digest.decision_required {
         ensure!(
-            !question.trim().is_empty()
-                && question.len() <= INTEGRATOR_DIGEST_FIELD_BYTES,
+            !question.trim().is_empty() && question.len() <= INTEGRATOR_DIGEST_FIELD_BYTES,
             "digest decision question must be non-empty and at most {INTEGRATOR_DIGEST_FIELD_BYTES} bytes"
         );
     }

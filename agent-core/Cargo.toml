@@ -15,6 +15,10 @@ description = "Embeddable agent workspace isolation for FeanorFS (spawn, land, c
 name = "feanorfs_agent_core"
 path = "src/lib.rs"
 
+[features]
+default = ["coordination"]
+coordination = ["feanorfs-common/coordination"]
+
 [dependencies]
 feanorfs-common = { workspace = true }
 tokio = { workspace = true }

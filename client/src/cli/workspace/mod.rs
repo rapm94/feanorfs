@@ -133,7 +133,11 @@ pub enum WorkspaceAction {
     Events,
     /// Stdio MCP tool server for orchestrators
     #[command(hide = true)]
-    Mcp,
+    Mcp {
+        /// Expose a single sandboxed `run_script` JS meta-tool instead of the full compact schema list
+        #[arg(long)]
+        code_mode: bool,
+    },
     /// Retire the global workspace state registered for a folder (explicit
     /// tombstone with grace, quarantine, and verified deletion).
     #[command(hide = true)]
@@ -287,7 +291,7 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
             run_retire(path.as_deref(), grace, sweep, json)
         }
         WorkspaceAction::Events => super::events::run_events(current_dir).await,
-        WorkspaceAction::Mcp => super::mcp::run_mcp(current_dir).await,
+        WorkspaceAction::Mcp { code_mode } => super::mcp::run_mcp(current_dir, code_mode).await,
         WorkspaceAction::Tray { action } => super::tray::run(current_dir, action, json).await,
         WorkspaceAction::Integrate(cli) => super::integrate::run(current_dir, cli, json).await,
     }

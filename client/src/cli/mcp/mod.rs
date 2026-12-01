@@ -4,13 +4,15 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+#[cfg(feature = "code-mode")]
+mod code_mode;
 mod dispatch;
 mod schemas;
 #[cfg(test)]
 mod tests;
 
 use dispatch::{call_tool, mcp_tool_result};
-use schemas::compact_tool_list;
+use schemas::{code_mode_tool_list, compact_tool_list};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -58,7 +60,14 @@ fn empty_object() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
-pub async fn run_mcp(current_dir: &Path) -> anyhow::Result<()> {
+pub async fn run_mcp(current_dir: &Path, code_mode: bool) -> anyhow::Result<()> {
+    #[cfg(not(feature = "code-mode"))]
+    if code_mode {
+        anyhow::bail!(
+            "`feanorfs mcp --code-mode` requires the `code-mode` build feature; \
+             rebuild feanorfs with default features"
+        );
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -81,7 +90,7 @@ pub async fn run_mcp(current_dir: &Path) -> anyhow::Result<()> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
-        let result = dispatch(current_dir, method, &params).await;
+        let result = dispatch(current_dir, method, &params, code_mode).await;
         write_response(&mut stdout, id, result)?;
     }
     Ok(())
@@ -104,20 +113,74 @@ fn write_response(
     stdout.flush()?;
     Ok(())
 }
-async fn dispatch(current_dir: &Path, method: &str, params: &Value) -> anyhow::Result<Value> {
+async fn dispatch(
+    current_dir: &Path,
+    method: &str,
+    params: &Value,
+    code_mode: bool,
+) -> anyhow::Result<Value> {
     match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "feanorfs", "version": env!("CARGO_PKG_VERSION") }
         })),
+        "tools/list" if code_mode => Ok(code_mode_tool_list()),
         "tools/list" => Ok(compact_tool_list()),
         "tools/call" => {
             let params: ToolsCallParams = parse_params("tools/call", params)?;
-            let result = call_tool(current_dir, &params.name, &params.arguments).await?;
-            Ok(mcp_tool_result(result)?)
+            tools_call(current_dir, params, code_mode).await
         }
         // Legacy direct RPC (MCP-1 compat)
         other => call_tool(current_dir, other, params).await,
+    }
+}
+
+async fn tools_call(
+    current_dir: &Path,
+    params: ToolsCallParams,
+    code_mode: bool,
+) -> anyhow::Result<Value> {
+    if !code_mode {
+        // `run_script` and `describe_tools` only exist behind `--code-mode`;
+        // the default surface stays the 17 compact tools.
+        if matches!(params.name.as_str(), "run_script" | "describe_tools") {
+            return Err(anyhow::Error::new(InvalidParams(format!(
+                "tools/call: unknown tool `{}`",
+                params.name
+            ))));
+        }
+        let result = call_tool(current_dir, &params.name, &params.arguments).await?;
+        return mcp_tool_result(result);
+    }
+    match params.name.as_str() {
+        "run_script" => {
+            #[cfg(feature = "code-mode")]
+            {
+                let result = self::code_mode::run_script(current_dir, &params.arguments).await?;
+                let failed = result.get("ok").and_then(Value::as_bool) == Some(false);
+                let mut envelope = mcp_tool_result(result)?;
+                if failed {
+                    envelope["isError"] = Value::Bool(true);
+                }
+                Ok(envelope)
+            }
+            #[cfg(not(feature = "code-mode"))]
+            {
+                anyhow::bail!(
+                    "`run_script` requires the `code-mode` build feature; \
+                     rebuild feanorfs with default features"
+                )
+            }
+        }
+        "describe_tools" => {
+            let _: EmptyParams = parse_params("describe_tools", &params.arguments)?;
+            mcp_tool_result(compact_tool_list())
+        }
+        // The compact tools stay directly callable next to `run_script`.
+        _ => {
+            let result = call_tool(current_dir, &params.name, &params.arguments).await?;
+            mcp_tool_result(result)
+        }
     }
 }

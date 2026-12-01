@@ -65,16 +65,16 @@ scripts/       installers, packaging, smoke tests
 | Task | Location |
 | :--- | :--- |
 | Wire types, crypto, invites | [common/src/](common/src/) (`lib.rs`, `invite.rs`, `*_contract.rs`, `git_baseline.rs`) |
-| Objects, snapshots, refs, history | [objects/](agent-core/src/objects/), [snapshot.rs](agent-core/src/snapshot.rs), [history.rs](agent-core/src/history.rs) |
+| Objects, snapshots, refs, history, dispatch | [objects/](agent-core/src/objects/), [snapshot.rs](agent-core/src/snapshot.rs), [history.rs](agent-core/src/history.rs), [dispatch.rs](agent-core/src/dispatch.rs) |
 | Sync pass and materialization | [sync_pass/](agent-core/src/sync_pass/), [commands.rs](client/src/commands.rs), [watch/](client/src/watch/) |
 | Local state, scanning, disk accounting | [local/](agent-core/src/local/), [state/](agent-core/src/state/), [disk.rs](agent-core/src/disk.rs), [workspace_read.rs](agent-core/src/workspace_read.rs) |
-| Workspace-state identity and retirement | [workspace_state_registry.rs](agent-core/src/workspace_state_registry.rs), [workspace_layout/](agent-core/src/workspace_layout/) |
+| Workspace-state identity and retirement | [workspace_state_registry/](agent-core/src/workspace_state_registry/), [workspace_layout/](agent-core/src/workspace_layout/) |
 | Agents and continuous reconciliation | [agent/](agent-core/src/agent/), [agent_live/](client/src/cli/agent_live/) |
 | Signals, fleet, and coordination | [messages.rs](agent-core/src/messages.rs), [fleet.rs](agent-core/src/fleet.rs), [work/](agent-core/src/work/), [integrator/](agent-core/src/integrator/), [resolution/](agent-core/src/resolution/), [resolution_protocol.rs](agent-core/src/resolution_protocol.rs), [coordination.rs](agent-core/src/coordination.rs) |
 | Conflicts | [conflicts/](agent-core/src/conflicts/), [conflict_artifacts.rs](agent-core/src/conflict_artifacts.rs), [tree_reconcile.rs](agent-core/src/tree_reconcile.rs) |
 | Transport, TLS, mesh, relay | [api/](agent-core/src/api/), [mesh/](agent-core/src/mesh/), [tunnel.rs](agent-core/src/tunnel.rs), [tls.rs](server/src/tls.rs), [endpoint.rs](client/src/endpoint.rs) |
 | Lifecycle, pairing, recovery | [supervisor/](client/src/cli/supervisor/), [start.rs](client/src/cli/start.rs), [pair.rs](client/src/cli/pair.rs), [recovery.rs](client/src/recovery.rs), [server/src/recovery.rs](server/src/recovery.rs) |
-| MCP, events, agent CLI | [mcp/](client/src/cli/mcp/), [events.rs](client/src/cli/events.rs), [cli/](client/src/cli/) |
+| MCP, events, agent/peer CLI | [mcp/](client/src/cli/mcp/), [events.rs](client/src/cli/events.rs), [cli/](client/src/cli/) ([agent/](client/src/cli/agent/), [peer/](client/src/cli/peer/)) |
 | Agent JSON contract and docs | [docs/agent-api.md](docs/agent-api.md), [docs/agent-communication.md](docs/agent-communication.md), [skills/feanorfs-collaboration/](skills/feanorfs-collaboration/SKILL.md) |
 | Sync scope rationale | [docs/sync-scope.md](docs/sync-scope.md) |
 | Threat model | [docs/threat-model.md](docs/threat-model.md) |
@@ -117,7 +117,7 @@ python3 eval/run.py eval/scenarios/overlap.json        # multi-agent eval (needs
 cargo run --bin feanorfs -- start ~/projects/app        # create/resume + background sync
 cargo run --bin feanorfs -- serve --allow-http --port 3030 --data-dir server-data --token dev  # dev hub
 cargo run --bin feanorfs -- --json agent next           # coordination lifecycle
-cargo run --bin feanorfs -- mcp                         # MCP server (compact tools)
+cargo run --bin feanorfs -- mcp                         # MCP server (compact tools; add --code-mode for bounded JS meta-tool)
 ```
 
 Full CLI reference: [docs/usage.md](docs/usage.md).

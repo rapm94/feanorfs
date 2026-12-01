@@ -6,7 +6,7 @@
 
 ## Ownership
 
-- `lib.rs` — `FileState`, sync models, crypto (`pack_bytes`/`unpack_bytes`/legacy `crypt_bytes`), wall-clock epoch helpers (`now_unix_ms`, `now_unix_secs`, replacing `chrono`), path and hash validation, re-exports. Every `pub` item is a cross-crate contract; wire changes need server and client releases in lockstep.
+- `lib.rs` — `FileState`, sync models, crypto (`pack_bytes`/`unpack_bytes`/legacy `crypt_bytes`), wall-clock epoch helpers (`now_unix_ms`, `now_unix_secs`, replacing `chrono`), path/hash/agent/capability/scope validators, `CAPABILITY_RECIPIENT_PREFIX`, re-exports. Every `pub` item is a cross-crate contract; wire changes need server and client releases in lockstep. Default-on `coordination` feature gates `coordination_contract`, `work_contract`, `integrator_contract`, and `resolution_contract` (`--no-default-features` compiles core sync/crypto wire contracts cleanly).
 - `tree.rs`, `tree_codec.rs`, `tree_convert.rs`, `tree_diff.rs` — public snapshot types, versioned canonical bytes, flat conversion, hash-pruned diff.
 - `agent_contract.rs`, `work_contract.rs`, `integrator_contract.rs`, `resolution_contract.rs`, `fleet_contract.rs` — signal envelopes (including optional `about_workspace`) and protocol profiles (`fflow1`), reducers' input/output types, fleet/peer/presence types and validators, canonical fixtures.
 - `coordination_contract.rs` — unified lifecycle (`CoordinationStatus`, `LifecycleStage`, `NextAction`), guard types, typed integrator replies, `ffcap1` announcements and the capability roster.
