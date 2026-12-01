@@ -15,6 +15,7 @@ pub mod coordination;
 pub mod crypto;
 pub mod ctx;
 pub mod disk;
+pub mod dispatch;
 mod durable;
 pub mod fleet;
 pub mod fs_util;
