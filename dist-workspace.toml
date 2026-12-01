@@ -22,8 +22,8 @@ precise-builds = true
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.32.0"
 # Build every release product with the same exact compiler as the relay image.
-# This is the product toolchain, distinct from the supported Rust 1.88 MSRV.
-rust-toolchain-version = "1.88.0"
+# This is the product toolchain, distinct from the supported Rust 1.100 MSRV.
+rust-toolchain-version = "1.100.1"
 # CI backends to support
 ci = "github"
 # Build desktop products as first-class dependencies of cargo-dist, validate

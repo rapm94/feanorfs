@@ -42,12 +42,13 @@ highlight = "all"
 unmaintained = "workspace"
 yanked = "deny"
 ignore = [
-    # Bundled SQLite in libsqlite3-sys 0.30 (via sqlx 0.8). Exposure needs a
-    # process to open a database file and its -wal that a less trusted party
-    # wrote; FeanorFS opens only its own hub db.sqlite and the user's legacy
-    # local_cache.db. The fix (libsqlite3-sys >= 0.39) needs SQLx 0.9, held for
-    # the Rust 1.88 MSRV. Remove when SQLx 0.9 is adopted.
-    "RUSTSEC-2026-0459",
+    # `curve25519-dalek` 5.x (`ed25519-dalek`) is upgraded to patched 5.1.0.
+    # `spake2` 0.4.0 still selects `curve25519-dalek` 4.1.3 (`spake2` 0.5 is
+    # prerelease-only), and per RUSTSEC-2026-0620 versions 4.0.0–4.1.3 only
+    # enable the affected AVX-512 backend on nightly compilers; FeanorFS
+    # compiles all releases and CI on stable Rust 1.100.1. Remove once
+    # `spake2` 0.5 is stable.
+    "RUSTSEC-2026-0620",
 ]
 
 [sources]

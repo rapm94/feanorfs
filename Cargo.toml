@@ -5,11 +5,10 @@ resolver = "2"
 [workspace.package]
 version = "0.12.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "MIT"
 authors = ["Raul Puigbó <raulapuigbo@gmail.com>"]
 repository = "https://github.com/rapm94/feanorfs"
-homepage = "https://github.com/rapm94/feanorfs"
 readme = "README.md"
 keywords = ["sync", "filesystem", "e2ee", "blake3", "sqlite"]
 categories = ["command-line-utilities", "filesystem"]
@@ -28,8 +27,7 @@ sha2 = "0.10"
 semver = "1.0.28"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
-# SQLx 0.9 requires Rust 1.94; 0.8 is the newest line compatible with MSRV 1.88.
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 clap = { version = "4.4", features = ["derive", "env"] }
 reqwest = { version = "0.13.4", features = ["json", "multipart", "stream"] }
 ignore = "0.4"
@@ -56,8 +54,7 @@ zbus = "5"
 getrandom = "0.4"
 which = "8"
 rpassword = "7"
-# constant_time_eq 0.5 requires Rust 1.95.
-constant_time_eq = "0.4"
+constant_time_eq = "0.6"
 chacha20poly1305 = "0.11"
 # Latest stable line; 0.6 is pre-release. Direct KDF use does not need password-hash/rand.
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }

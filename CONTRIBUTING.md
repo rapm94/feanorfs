@@ -6,7 +6,7 @@ Thank you for your interest in improving FeanorFS. This document describes the d
 
 ### Prerequisites
 
-- Rust 1.88 or later (`rustup default stable`)
+- Rust 1.100 or later (`rustup default stable`)
 - No system SQLite install; the server and one-time legacy importer use bundled SQLx SQLite while the embeddable agent SDK uses JSON state.
 - `cargo-deny` (optional, for license/advisory audits): `cargo install cargo-deny`
 - [Kache](https://github.com/kunobi-ninja/kache) (optional compiler cache, the one CI uses): `cargo install kache --locked` (Rust 1.95+; [prebuilt packages](https://ninja.kunobi.com/docs/kache/getting-started/installation)), then `kache init`. It edits your global Cargo config, so preview first with `kache init --check`.
@@ -38,7 +38,7 @@ cargo run --bin feanorfs -- sync --no-watch
 ### Formatting and linting
 
 - **Formatting**: `cargo fmt` (configured via `rustfmt.toml` — edition 2021, 100-char max width, module-granular imports).
-- **Linting**: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` (configured via `clippy.toml` — MSRV 1.88). CI enforces both. Clippy warnings are treated as errors.
+- **Linting**: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` (configured via `clippy.toml` — MSRV 1.100). CI enforces both. Clippy warnings are treated as errors.
 
 ### Conventions
 

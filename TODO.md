@@ -130,7 +130,7 @@ before editing; false positives and compatibility constraints need evidence.
   `.github/workflows/desktop-release.yml` asserts `git rev-parse HEAD` in both
   Windows jobs and runs `Smoke signed Windows installer` before finalizing and
   attesting `FeanorFS-windows-x86_64.verification.txt`; `.github/workflows/unsigned-desktop-release.yml`
-  pins Rust `1.88.0`, runs `upload-guard/check-unsigned-release.sh` in both
+  pins Rust `1.100.1`, runs `upload-guard/check-unsigned-release.sh` in both
   publish jobs, checks `HEAD`, and drops `--clobber`. `test-release-workflow-policy.sh`,
   `actionlint`, and `shellcheck` pass locally; live Inno Setup / Windows execution
   still waits on Windows CI.

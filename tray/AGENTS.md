@@ -55,7 +55,7 @@
 ## Verification
 
 - `cargo build -p feanorfs-tray`; `cargo test -p feanorfs-tray`.
-- CI `tray` and `desktop-tray` jobs run Rust 1.88, Clippy, tests, native release builds, and payload checks on macOS, Linux, and Windows; product smokes are listed in [scripts/AGENTS.md](../scripts/AGENTS.md).
+- CI `tray` and `desktop-tray` jobs run Rust 1.100, Clippy, tests, native release builds, and payload checks on macOS, Linux, and Windows; product smokes are listed in [scripts/AGENTS.md](../scripts/AGENTS.md).
 
 ## Child DOX Index
 

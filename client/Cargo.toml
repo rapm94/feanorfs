@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -46,7 +45,6 @@ tracing-subscriber = { workspace = true }
 mdns-sd = { workspace = true }
 which = { workspace = true }
 rpassword = { workspace = true }
-reflink = { workspace = true }
 unicode-normalization = { workspace = true }
 diffy = { workspace = true }
 libc = "0.2"

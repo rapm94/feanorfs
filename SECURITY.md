@@ -214,7 +214,7 @@ must have status `Accepted`.
 - CI tests the core workspace on Linux, macOS, and Windows. The cross-platform
   tray has native build, Clippy, test, and product/payload gates on all three;
   Linux also builds verified `.deb`, `.rpm`, and `.pkg.tar.zst` packages.
-- Rust 1.88 is the declared and continuously tested minimum supported version.
+- Rust 1.100 is the declared and continuously tested minimum supported version.
 - `cargo-deny` blocks known advisories, yanked crates, unapproved licenses, and
   untrusted dependency sources. A scheduled run catches newly published
   advisories even when the repository is idle.

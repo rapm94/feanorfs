@@ -147,7 +147,7 @@ Do **not** invest in these until Stages 1–4 run cleanly in daily multi-repo, m
 - **Cross-repo atomic checkpoints (`feanorfs fleet checkpoint`):** Saving/restoring synchronized multi-repo snapshot trios across `orders + bff + mfe`.
 - **On-demand headless Q&A responder daemon:** Auto-waking a stateless agent specifically to answer `agent ask` on idle repos when normal fallback to `peer find`/`grep`/`cat`/`diff` isn't enough.
 - **Multi-team company security hardening:** Per-workspace hub RBAC, separate peer-export encryption keys, and Ed25519-signed author verification ([agent-core/src/mesh/identity.rs](../agent-core/src/mesh/identity.rs)) when moving from personal devices to shared coworker/multi-team hubs.
-- **Sandboxed Code Mode (`feanorfs mcp --code-mode`):** 1–2 tools over a zero-FS / zero-net embedded JavaScript or Wasm sandbox so a single LLM turn can collapse multi-repo `peer` read/grep/diff fan-outs into one scripted call. Build only after Track 3 settles and the verb surface stops moving (also kept deferred until `psychoscript` / Rust MSRV `>= 1.99.1` aligns or an explicit temporary JS engine is wanted).
+- **Sandboxed Code Mode (`feanorfs mcp --code-mode`):** 1–2 tools over a zero-FS / zero-net embedded JavaScript or Wasm sandbox so a single LLM turn can collapse multi-repo `peer` read/grep/diff fan-outs into one scripted call. Build only after Track 3 settles and daily multi-repo usage proves the 17 compact MCP tools need batched scripting.
 
 ---
 
