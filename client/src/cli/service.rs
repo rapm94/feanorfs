@@ -64,6 +64,9 @@ pub enum ServiceAction {
     /// Run the single background supervisor job that owns every worker
     #[command(hide = true)]
     Supervise,
+    /// Run every registered workspace watcher from one process
+    #[command(hide = true)]
+    WatchAll,
     /// Refresh managed jobs after replacing the installed executables
     #[command(hide = true)]
     RefreshInstallation,
@@ -135,6 +138,20 @@ pub async fn run(current_dir: &Path, action: ServiceAction, json: bool) -> anyho
             .await
         }
         ServiceAction::Supervise => supervisor::run_supervisor().await,
+        ServiceAction::WatchAll => {
+            feanorfs_client::watch::run_multiplexed_watch(|| {
+                let workspaces = supervisor::registered_workspaces()?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .filter(|workspace| {
+                        workspace.is_dir()
+                            && feanorfs_agent_core::workspace_is_configured(workspace)
+                    })
+                    .collect();
+                Ok(Some(workspaces))
+            })
+            .await
+        }
         ServiceAction::Install { folder } => {
             let result = install_result(&folder.unwrap_or_else(|| current_dir.to_path_buf()))?;
             print_result(&result, json)
@@ -657,6 +674,10 @@ mod tests {
         assert!(
             names.contains(&"supervise"),
             "hidden `supervise` action missing"
+        );
+        assert!(
+            names.contains(&"watch-all"),
+            "hidden `watch-all` action missing"
         );
         #[cfg(unix)]
         assert!(

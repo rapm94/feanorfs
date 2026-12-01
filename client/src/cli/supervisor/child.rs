@@ -47,6 +47,39 @@ pub(super) fn runner_child_key(workspace: &str) -> String {
     format!("{RUNNER_CHILD_PREFIX}{workspace}")
 }
 
+/// One shared multiplexed watcher replaces every per-workspace child when
+/// `FEANORFS_MULTIPLEX_WATCHER` is affirmative.
+pub(super) const WATCH_ALL_CHILD_KEY: &str = "component:watch-all";
+/// Synthetic exact identity for the shared watcher child. The supervisor's
+/// status projection keys workspace children by this path; it never names a
+/// real workspace, so the default per-workspace projection stays unchanged.
+pub(super) const WATCH_ALL_PLACEHOLDER: &str = "feanorfs:watch-all";
+
+pub(super) fn multiplex_watcher_enabled_from(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn multiplex_watcher_enabled() -> bool {
+    multiplex_watcher_enabled_from(std::env::var("FEANORFS_MULTIPLEX_WATCHER").ok().as_deref())
+}
+
+fn watch_all_spec(program: &Path) -> ChildSpec {
+    ChildSpec {
+        kind: ChildKind::Workspace(CanonicalWorkspacePath::from_exact_string(
+            WATCH_ALL_PLACEHOLDER.to_string(),
+        )),
+        program: program.to_path_buf(),
+        args: vec![OsString::from("service"), OsString::from("watch-all")],
+        env: Vec::new(),
+        restart_on_zero_exit: true,
+    }
+}
+
 pub(super) fn managed_tray_args() -> Vec<OsString> {
     vec![OsString::from(
         feanorfs_common::tray_contract::MANAGED_TRAY_ARG,
@@ -166,6 +199,17 @@ pub(super) fn desired_specs(
     registry: &SupervisorRegistry,
     tray_program: &Option<PathBuf>,
 ) -> anyhow::Result<BTreeMap<String, ChildSpec>> {
+    desired_specs_with_multiplex(registry, tray_program, multiplex_watcher_enabled())
+}
+
+/// Builds the desired child set for an explicit watcher mode. Kept pure so
+/// tests can prove default per-workspace children and the opt-in shared
+/// `service watch-all` child without mutating the process environment.
+pub(super) fn desired_specs_with_multiplex(
+    registry: &SupervisorRegistry,
+    tray_program: &Option<PathBuf>,
+    multiplex_watcher: bool,
+) -> anyhow::Result<BTreeMap<String, ChildSpec>> {
     let mut desired = BTreeMap::new();
     let program = std::env::current_exe().context("locate the feanorfs executable")?;
 
@@ -206,25 +250,36 @@ pub(super) fn desired_specs(
             },
         );
     }
-    for path in &registry.workspaces {
-        let workspace = path.as_path();
-        if !workspace.is_dir() || !feanorfs_agent_core::workspace_is_configured(workspace) {
-            continue;
+    let active_workspaces = registry
+        .workspaces
+        .iter()
+        .filter(|path| {
+            let workspace = path.as_path();
+            workspace.is_dir() && feanorfs_agent_core::workspace_is_configured(workspace)
+        })
+        .collect::<Vec<_>>();
+    if multiplex_watcher {
+        if !active_workspaces.is_empty() {
+            desired.insert(WATCH_ALL_CHILD_KEY.into(), watch_all_spec(&program));
         }
-        desired.insert(
-            workspace_child_key(path.as_str()),
-            ChildSpec {
-                kind: ChildKind::Workspace(path.clone()),
-                program: program.clone(),
-                args: vec![
-                    OsString::from("service"),
-                    OsString::from("run"),
-                    workspace.as_os_str().to_owned(),
-                ],
-                env: Vec::new(),
-                restart_on_zero_exit: true,
-            },
-        );
+    } else {
+        for path in active_workspaces {
+            let workspace = path.as_path();
+            desired.insert(
+                workspace_child_key(path.as_str()),
+                ChildSpec {
+                    kind: ChildKind::Workspace(path.clone()),
+                    program: program.clone(),
+                    args: vec![
+                        OsString::from("service"),
+                        OsString::from("run"),
+                        workspace.as_os_str().to_owned(),
+                    ],
+                    env: Vec::new(),
+                    restart_on_zero_exit: true,
+                },
+            );
+        }
     }
     for path in &registry.runners {
         let workspace = path.as_path();
@@ -786,6 +841,9 @@ fn process_command_ownership_matches_with_identity(
 }
 
 pub(super) fn managed_command_line(program: &Path, subcommand: &str, operand: &str) -> String {
+    if subcommand == "watch-all" {
+        return format!("{} service watch-all", program.display());
+    }
     format!("{} service {subcommand} {operand}", program.display())
 }
 

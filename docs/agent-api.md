@@ -423,8 +423,8 @@ Every `next_actions` entry in `status` is a ready `tools/call`: pass its
 `tool` and `args` (after replacing `<placeholders>`). `work` `decide` accepts
 the flat form `{"kind":"accept","reason":…}` as well as the nested
 `WorkDecisionKind` object. The original per-operation tool names stay
-callable; set `FEANORFS_MCP_LEGACY_TOOLS=1` to list them instead of the
-compact tools (for clients whose permissions name them).
+callable through `tools/call`; `tools/list` always exposes the 17 compact
+tools.
 
 `send` and `inbox` (legacy `agent_send` / `agent_inbox`) delegate to agent-core:
 
@@ -469,7 +469,7 @@ Generated header: `feanorfs-ffi/feanorfs.h` (regenerated on build when signature
 
 Canonical types and logic live in `common/src/integrator_contract.rs`
 (selection, ranking, `ffint1` profiles, digest bounds) and
-`agent-core/src/integrator.rs` (state machine, persistence, materialization).
+`agent-core/src/integrator/` (state machine, persistence, materialization).
 Adapters (CLI, FFI, TypeScript, MCP) are thin wrappers over the same
 canonical implementation.
 
@@ -872,7 +872,7 @@ the recovery backstop.
 
 Canonical types and logic live in `common/src/work_contract.rs` (`ffwork1`
 profiles, bounds, canonical encode/parse, pure overlap evaluation, typed
-transition rejection) and `agent-core/src/work.rs` (deterministic reducer,
+transition rejection) and `agent-core/src/work/` (deterministic reducer,
 private `work-state.json` projection). Adapters (CLI, FFI, TypeScript, MCP)
 are thin wrappers over the same canonical implementation. The hub never
 decides; there is no server route, relay metadata, or plaintext index.
@@ -1000,7 +1000,7 @@ Canonical types and logic live in `common/src/resolution_contract.rs`
 (versioned canonical `ConflictIdentity`, the byte-exact domain-separated
 Blake3 fingerprint, the bounded `ResolutionJob`, the closed
 `ResolutionResult` outcomes, the bounded human escalation reasons, and the
-bounded verification policy reference) and `agent-core/src/resolution.rs`
+bounded verification policy reference) and `agent-core/src/resolution/`
 (prepare/submit/apply engine operations under the protected orchestrator
 boundary). Adapters must never reimplement identity canonicalization,
 fingerprinting, or result validation. The hub never merges file content; a

@@ -135,8 +135,9 @@ read-only peer, fleet, and disk visibility (`peer_status`, `peer_ls`,
 - `send(from?, to, kind, body, about_snapshot?, about_workspace?, reply_to?)`
 - `inbox(for?, after?, limit?)`
 
-The legacy per-operation names (`agent_send`, `agent_inbox`, …) stay callable;
-`FEANORFS_MCP_LEGACY_TOOLS=1` lists them instead. Tool descriptions explain
+The legacy per-operation names (`agent_send`, `agent_inbox`, …) stay callable
+through `tools/call`; `tools/list` always exposes the 17 compact tools. Tool
+descriptions explain
 that all workspace participants can read messages, identity is advisory, and
 requests/results should carry exact snapshot context.
 

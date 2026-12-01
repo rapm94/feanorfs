@@ -10,7 +10,7 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 - `spawn.rs` — synchronized workspace copy with cleanup guard.
 - `land.rs` + `land/` — conflict-gated land orchestration, head publication, and guarded materialization.
 - `refresh.rs` — preserve/replace refresh semantics.
-- `runner.rs` — durable body-free runner admission/execution state, generation-bound stores, lease-owning execution sessions, a read-only spawned-process identity for exact local orphan cleanup, configured-runner removal, and mutation guards.
+- `runner/` (`mod.rs`, `contract.rs`, `store.rs`, `admission.rs`, `ownership.rs`, `session.rs`, `test_hooks.rs`, `tests.rs`) — durable body-free runner admission/execution state, generation-bound stores, lease-owning execution sessions, a read-only spawned-process identity for exact local orphan cleanup, configured-runner removal, and mutation guards.
 - `runtime.rs` — agent-owned cache state and non-destructive legacy auxiliary-state adoption.
 - `proposal.rs` — optional textual conflict proposals.
 - `check.rs` and `tests.rs` — preview surface and name validation tests.

@@ -1171,8 +1171,8 @@ feanorfs events    # NDJSON: sync_state, folder_changed, conflict_risk, conflict
                    #        agent_message, agent_message_cursor_reset,
                    #        integrator_assigned/accepted/completed/blocked/requires_human, …
 feanorfs mcp       # MCP: status, send, inbox, and op-routed agent, work, conflicts,
-                   #      resolve, integrator, history (FEANORFS_MCP_LEGACY_TOOLS=1 lists
-                   #      the original per-operation tools; both names stay callable)
+                   #      resolve, integrator, history (tools/list always lists these
+                   #      17 compact tools; legacy names stay callable via tools/call)
 ```
 
 File contents never leave the machine on either surface. MCP `status`

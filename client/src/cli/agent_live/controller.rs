@@ -1,22 +1,4 @@
-//! Continuous reconciliation controller for one active agent worktree.
-//!
-//! One controller owns one `(workspace, agent)` pair for a process lifetime.
-//! It watches the agent worktree with the same bounded/debounced discipline
-//! as the normal workspace watcher, waits on the opaque workspace head, and
-//! drives the existing land/refresh machinery automatically:
-//!
-//! ```text
-//! fs burst (500 ms quiet) -> bounded dirty generation -> automatic land
-//! head change (tree root differs) -> shared sync -> automatic refresh
-//! signal-only head (same tree root)  -> wakeup only, zero file work
-//! ```
-//!
-//! The controller never merges content, never chooses conflict winners, and
-//! never activates a dormant agent: only `agent run` (interactive) or an
-//! enabled configured runner (worker-owned) start it.
-
 use anyhow::{ensure, Context as _, Result};
-pub use feanorfs_agent_core::live_reconciliation_health;
 use feanorfs_agent_core::{
     build_status, classify_continuous_error, land_agent_continuous, land_agent_continuous_scoped,
     land_agent_runner_owned, land_agent_runner_owned_scoped, partition_agent_scope,
@@ -33,18 +15,17 @@ use feanorfs_common::{
     WORK_MAX_PATHS,
 };
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::process_tree;
+use super::interactive::{await_child, exit_status_code, InteractiveChild};
+use crate::cli::process_tree;
 use feanorfs_client::backoff::{BackoffGrowth, BackoffReset, ExponentialBackoff};
 use feanorfs_client::watch::event_can_change_scan;
 use notify::Watcher;
 
-/// Quiet period after the last filesystem event before reconciliation starts.
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
 /// Bounded event channel; saturation keeps a dirty bit instead of growing.
 const EVENT_CHANNEL_BOUND: usize = 100;
@@ -80,41 +61,41 @@ pub struct LiveFinalOutcome {
     pub child_exit: Option<i32>,
 }
 
-enum Owner {
+pub(super) enum Owner {
     Interactive(ContinuousOwnerLock),
     Runner(RunnerOwnership),
 }
 
-struct ControllerCore {
-    base: PathBuf,
-    agent: String,
-    owner: Owner,
-    api: Arc<feanorfs_agent_core::ApiClient>,
-    db: feanorfs_agent_core::ClientDb,
-    workspace_id: String,
-    format_version: u32,
-    password: Option<String>,
-    observer: HeadObserver<'static>,
-    phase: ContinuousPhase,
-    observed_head: Option<String>,
-    observed_tree: Option<String>,
-    settled_snapshot: Option<String>,
-    pending_local: bool,
-    pending_remote: bool,
-    deferred_count: u32,
-    attention: Option<ContinuousAttention>,
-    offline_failures: u32,
-    retry_at: Option<tokio::time::Instant>,
-    owner_pid: u32,
-    owner_start_id: Option<String>,
-    active: bool,
+pub(super) struct ControllerCore {
+    pub(super) base: PathBuf,
+    pub(super) agent: String,
+    pub(super) owner: Owner,
+    pub(super) api: Arc<feanorfs_agent_core::ApiClient>,
+    pub(super) db: feanorfs_agent_core::ClientDb,
+    pub(super) workspace_id: String,
+    pub(super) format_version: u32,
+    pub(super) password: Option<String>,
+    pub(super) observer: HeadObserver<'static>,
+    pub(super) phase: ContinuousPhase,
+    pub(super) observed_head: Option<String>,
+    pub(super) observed_tree: Option<String>,
+    pub(super) settled_snapshot: Option<String>,
+    pub(super) pending_local: bool,
+    pub(super) pending_remote: bool,
+    pub(super) deferred_count: u32,
+    pub(super) attention: Option<ContinuousAttention>,
+    pub(super) offline_failures: u32,
+    pub(super) retry_at: Option<tokio::time::Instant>,
+    pub(super) owner_pid: u32,
+    pub(super) owner_start_id: Option<String>,
+    pub(super) active: bool,
     /// Agent base snapshot of the most recent authoritative probe; the
     /// scope-change operation derivation compares the worktree against it.
-    probe_agent_base: Option<String>,
+    pub(super) probe_agent_base: Option<String>,
     /// Dedup key of the last published scope-change request. Interactive
     /// controllers persist it durably (surviving `agent run` restarts);
     /// runner-owned controllers persist the record in runner state instead.
-    published_scope_change: Option<PublishedScopeChange>,
+    pub(super) published_scope_change: Option<PublishedScopeChange>,
 }
 
 /// One deduplicated scope-change request key. The pre-publish gate compares
@@ -123,7 +104,7 @@ struct ControllerCore {
 /// operation set is not deduped.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublishedScopeChange {
+pub(super) struct PublishedScopeChange {
     task_id: String,
     intent_message_id: String,
     fingerprint: String,
@@ -154,7 +135,7 @@ enum LandGuard {
 }
 
 /// Typed reason a runner-owned land is refused before any mutation.
-enum LandRefusal {
+pub(super) enum LandRefusal {
     /// The reducer projection is incomplete; acceptance cannot be proven.
     ProjectionIncomplete,
     /// The pinned generation is absent from the projection.
@@ -200,7 +181,7 @@ impl LandRefusal {
 /// must still be the current accepted generation: an incomplete projection,
 /// a missing task or proposal, a terminal state, or a newer accepted
 /// generation for the same (task, agent) refuses the land fail-closed.
-fn revalidate_pinned_generation(
+pub(super) fn revalidate_pinned_generation(
     projection: &feanorfs_common::WorkStatusResult,
     descriptor: &AcceptedWorkDescriptor,
 ) -> std::result::Result<(), LandRefusal> {
@@ -655,7 +636,7 @@ impl ControllerCore {
         )
     }
 
-    fn publish_status(&self) {
+    pub(super) fn publish_status(&self) {
         let status = self.current_status();
         if let Err(error) = write_continuous_status(&self.base, &self.agent, &status) {
             tracing::warn!(
@@ -1016,7 +997,7 @@ impl ControllerCore {
     }
 
     /// Inbound: bring the shared worktree and the agent worktree current.
-    async fn do_refresh(&mut self) {
+    pub(super) async fn do_refresh(&mut self) {
         if self.attention.is_some() {
             return;
         }
@@ -1250,7 +1231,7 @@ fn bounded_detail(error: &anyhow::Error) -> String {
 }
 
 /// Control messages sent to a spawned controller task.
-enum Control {
+pub(super) enum Control {
     /// Drain the current burst and attempt one bounded reconciliation.
     FlushFinal(oneshot::Sender<LiveFinalOutcome>),
 }
@@ -1289,7 +1270,7 @@ impl RunnerControllerHandle {
         }
     }
 
-    pub(super) fn stopped_error(&self, fallback: &str) -> anyhow::Error {
+    pub(in crate::cli) fn stopped_error(&self, fallback: &str) -> anyhow::Error {
         let state = self.terminal.borrow().clone();
         anyhow::anyhow!(state.error.unwrap_or_else(|| {
             if state.finished {
@@ -1309,7 +1290,7 @@ impl RunnerControllerHandle {
     }
 
     #[cfg(test)]
-    pub(super) fn stopped_for_test(error: &str) -> Self {
+    pub(in crate::cli) fn stopped_for_test(error: &str) -> Self {
         let (generation_tx, generation_rx) = watch::channel(0u64);
         drop(generation_tx);
         let (control, control_rx) = mpsc::channel(1);
@@ -1373,275 +1354,14 @@ pub async fn spawn_runner_controller(
 }
 
 /// Affirmative `FEANORFS_SHARED_BUILD_CACHE` values (`1`, `true`, `yes`).
-fn shared_build_cache_enabled(value: Option<&str>) -> bool {
-    matches!(
-        value
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1" | "true" | "yes")
-    )
-}
-
-/// Opt-in shared `CARGO_TARGET_DIR` for the interactive child.
-///
-/// The default leaves every agent worktree isolated. Only an affirmative
-/// `FEANORFS_SHARED_BUILD_CACHE`, a Cargo workspace root, and no explicit
-/// `CARGO_TARGET_DIR` share the main checkout's target directory.
-fn shared_build_cache_target_dir(
-    value: Option<&str>,
-    workspace_root: &Path,
-    has_workspace_manifest: bool,
-    existing_target_dir: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    if !shared_build_cache_enabled(value)
-        || existing_target_dir.is_some()
-        || !has_workspace_manifest
-    {
-        return None;
-    }
-    Some(workspace_root.join("target"))
-}
-
-/// Interactive lifecycle for `agent run`: acquire the lease, launch the child,
-/// reconcile continuously, flush on exit, and optionally clean an ephemeral
-/// worktree after a clean settled run.
-pub async fn run_agent_interactive_with_options(
-    workspace_root: &Path,
-    name: &str,
-    command: &[String],
-    ephemeral: bool,
-) -> Result<LiveFinalOutcome> {
-    let config = feanorfs_client::load_config(workspace_root)?;
-    ensure!(
-        config.format_version >= 3,
-        "continuous agent reconciliation requires a format-v3 workspace; run `feanorfs migrate` first"
-    );
-    ensure!(!command.is_empty(), "agent run requires a command");
-    let owner = Owner::Interactive(ContinuousOwnerLock::acquire_interactive(
-        workspace_root,
-        name,
-    )?);
-    // Complete controller setup before child code can execute. This closes
-    // the startup window where an immediate edit-and-exit could be missed and
-    // ensures setup failures never leave an unowned child behind.
-    let mut runtime =
-        prepare_controller(workspace_root.to_path_buf(), name.to_string(), owner).await?;
-    let agent_path = feanorfs_agent_core::agent_dir(workspace_root, name)?;
-    let agent_dir_abs = agent_path
-        .canonicalize()
-        .unwrap_or_else(|_| agent_path.clone());
-    let workspace_abs = workspace_root
-        .canonicalize()
-        .context("resolve shared workspace root")?;
-    let shared_cache = std::env::var_os("FEANORFS_SHARED_BUILD_CACHE");
-    let existing_target_dir = std::env::var_os("CARGO_TARGET_DIR");
-    let shared_target_dir = shared_build_cache_target_dir(
-        shared_cache.as_deref().and_then(|value| value.to_str()),
-        &workspace_abs,
-        workspace_abs.join("Cargo.toml").is_file(),
-        existing_target_dir.as_deref(),
-    );
-    let mut command_line = tokio::process::Command::new(&command[0]);
-    command_line
-        .args(&command[1..])
-        .current_dir(&agent_path)
-        .env("FEANORFS_AGENT", name)
-        .env("FEANORFS_AGENT_DIR", agent_dir_abs)
-        .env("FEANORFS_WORKSPACE_ROOT", workspace_abs)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    if let Some(target_dir) = &shared_target_dir {
-        command_line.env("CARGO_TARGET_DIR", target_dir);
-    }
-    let mut child = match InteractiveChild::spawn(&mut command_line) {
-        Ok(child) => child,
-        Err(error) => {
-            runtime.core.active = false;
-            runtime.core.publish_status();
-            return Err(error).with_context(|| format!("launch agent command '{}'", command[0]));
-        }
-    };
-
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (_control_tx, control_rx) = mpsc::channel::<Control>(4);
-    let (generation_tx, _generation_rx) = watch::channel(1u64);
-    match run_controller_loop(
-        runtime,
-        shutdown_rx,
-        control_rx,
-        generation_tx,
-        Some(&mut child),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            if ephemeral {
-                match maybe_clean_ephemeral_worktree(workspace_root, name, &outcome).await {
-                    Ok(()) => {}
-                    Err(error) => tracing::warn!(
-                        ?error,
-                        agent = name,
-                        "ephemeral agent cleanup failed; worktree retained"
-                    ),
-                }
-            }
-            Ok(outcome)
-        }
-        Err(error) => {
-            child.terminate().await;
-            Err(error)
-        }
-    }
-}
-
-/// Whether an ephemeral run may remove its worktree.
-///
-/// A conflict or attention state, offline/unsettled reconciliation, deferred
-/// paths, or an unsuccessful child exit all retain the worktree so nothing
-/// that still needs review is destroyed.
-fn ephemeral_cleanup_gate(outcome: &LiveFinalOutcome) -> std::result::Result<(), &'static str> {
-    if outcome.attention.is_some() {
-        return Err("conflicts or attention need review");
-    }
-    if outcome.offline || !outcome.settled {
-        return Err("unlanded edits remain");
-    }
-    if outcome.deferred_count > 0 {
-        return Err("deferred paths remain");
-    }
-    if outcome.child_exit != Some(0) {
-        return Err("the agent command did not exit cleanly");
-    }
-    Ok(())
-}
-
-async fn maybe_clean_ephemeral_worktree(
-    workspace_root: &Path,
-    name: &str,
-    outcome: &LiveFinalOutcome,
-) -> Result<()> {
-    match ephemeral_cleanup_gate(outcome) {
-        Ok(()) => {
-            let db = feanorfs_client::open_client_db(workspace_root).await?;
-            feanorfs_agent_core::clean_agent(workspace_root, &db, name).await
-        }
-        Err(reason) => {
-            tracing::info!(agent = name, reason, "retaining ephemeral agent worktree");
-            Ok(())
-        }
-    }
-}
-
-/// An interactive child plus an OS-owned process tree. Dropping this value is
-/// fail-closed: the direct child and every admitted descendant are signalled.
-struct InteractiveChild {
-    child: Option<tokio::process::Child>,
-    process_tree: Option<process_tree::ProcessTree>,
-}
-
-impl InteractiveChild {
-    fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
-        process_tree::configure_process_group(command)?;
-        let mut child = command.spawn()?;
-        let tree = match process_tree::ProcessTree::adopt_child(&child) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let _ = child.start_kill();
-                return Err(error);
-            }
-        };
-        #[cfg(windows)]
-        if let Err(error) = tree.release_child(&child) {
-            let _ = tree.force_termination();
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        Ok(Self {
-            child: Some(child),
-            process_tree: Some(tree),
-        })
-    }
-
-    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        let result = self
-            .child
-            .as_mut()
-            .expect("interactive child is present")
-            .wait()
-            .await;
-        self.child.take();
-        self.terminate_descendants();
-        result
-    }
-
-    async fn terminate(&mut self) {
-        if let Some(tree) = self.process_tree.as_ref() {
-            let _ = tree.request_termination();
-        }
-        if let Some(child) = self.child.as_mut() {
-            if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_err()
-            {
-                if let Some(tree) = self.process_tree.as_ref() {
-                    let _ = tree.force_termination();
-                }
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            }
-        }
-        self.child.take();
-        self.terminate_descendants();
-    }
-
-    fn terminate_descendants(&mut self) {
-        if let Some(tree) = self.process_tree.take() {
-            let _ = tree.force_termination();
-        }
-    }
-}
-
-impl Drop for InteractiveChild {
-    fn drop(&mut self) {
-        self.terminate_descendants();
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-}
-
-/// Waits for the interactive child; returns `None` when no child is owned.
-async fn await_child(
-    child: &mut Option<&mut InteractiveChild>,
-) -> Option<std::io::Result<ExitStatus>> {
-    match child.as_deref_mut() {
-        Some(child) => Some(child.wait().await),
-        None => None,
-    }
-}
-
-fn exit_status_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        status.signal().map_or(1, |signal| 128 + signal)
-    }
-    #[cfg(not(unix))]
-    1
-}
-
-struct ControllerRuntime {
-    core: ControllerCore,
+pub(super) struct ControllerRuntime {
+    pub(super) core: ControllerCore,
     fs_rx: mpsc::Receiver<()>,
     burst_dirty: Arc<AtomicBool>,
     _watcher: notify::RecommendedWatcher,
 }
 
-async fn prepare_controller(
+pub(super) async fn prepare_controller(
     base: PathBuf,
     agent: String,
     owner: Owner,
@@ -1782,7 +1502,7 @@ async fn prepare_controller(
 }
 
 /// The single controller loop shared by interactive and runner owners.
-async fn run_controller_loop(
+pub(super) async fn run_controller_loop(
     runtime: ControllerRuntime,
     mut shutdown: watch::Receiver<bool>,
     mut control_rx: mpsc::Receiver<Control>,
@@ -2010,7 +1730,7 @@ const MAX_EVENT_BURST: Duration = Duration::from_secs(10);
 /// Returning at the cap still marks local work dirty; later events stay queued.
 /// Returns whether at least one event was consumed, including the event that
 /// selected the caller's branch.
-async fn drain_event_burst(
+pub(super) async fn drain_event_burst(
     rx: &mut mpsc::Receiver<()>,
     delay: Duration,
     mut consumed: bool,
@@ -2033,427 +1753,5 @@ async fn drain_event_burst(
             Ok(Some(())) => consumed = true,
             Ok(None) | Err(_) => return consumed,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_build_cache_is_opt_in_and_preserves_isolation() {
-        let root = Path::new("/workspace");
-        assert_eq!(
-            shared_build_cache_target_dir(Some("1"), root, true, None),
-            Some(root.join("target"))
-        );
-        assert_eq!(
-            shared_build_cache_target_dir(Some(" TRUE "), root, true, None),
-            Some(root.join("target"))
-        );
-        assert!(shared_build_cache_target_dir(None, root, true, None).is_none());
-        assert!(shared_build_cache_target_dir(Some("0"), root, true, None).is_none());
-        assert!(shared_build_cache_target_dir(Some("false"), root, true, None).is_none());
-        assert!(
-            shared_build_cache_target_dir(Some("1"), root, false, None).is_none(),
-            "a folder without Cargo.toml has no shared target directory"
-        );
-        assert!(
-            shared_build_cache_target_dir(
-                Some("1"),
-                root,
-                true,
-                Some(std::ffi::OsStr::new("/elsewhere/target")),
-            )
-            .is_none(),
-            "an explicit CARGO_TARGET_DIR always wins"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn continuous_events_cannot_starve_debounce_deadline() {
-        let (tx, mut rx) = mpsc::channel(8);
-        tx.send(()).await.unwrap();
-        let sender = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if tx.send(()).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let result = tokio::time::timeout(
-            Duration::from_secs(11),
-            drain_event_burst(&mut rx, Duration::from_millis(500), false),
-        )
-        .await;
-        sender.abort();
-        assert!(result.expect("continuous writes must not starve control/shutdown"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drain_reports_events_and_waits_for_the_final_quiet_period() {
-        let (tx, mut rx) = mpsc::channel(8);
-        tx.send(()).await.unwrap();
-        let sender = tokio::spawn(async move {
-            // The second event lands inside the original 10 ms quiet window
-            // and the third one after its UNRESTARTED deadline (t=12 > 10):
-            // consuming it is only possible if the timer restarted at the
-            // previous event. Virtual time makes this ordering exact.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            tx.send(()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(7)).await;
-            tx.send(()).await.unwrap();
-        });
-        assert!(drain_event_burst(&mut rx, Duration::from_millis(10), false).await);
-        sender.await.unwrap();
-        assert!(
-            rx.try_recv().is_err(),
-            "quiet timer must restart after each burst event"
-        );
-    }
-
-    #[tokio::test]
-    async fn retryable_refresh_failure_retains_pending_remote_work() {
-        let base = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let unavailable = listener.local_addr().unwrap();
-        drop(listener);
-        let config = feanorfs_client::Config {
-            server_url: format!("http://{unavailable}"),
-            workspace_id: "continuous-refresh-test".to_string(),
-            encryption_password: Some("e".repeat(64)),
-            server_password: None,
-            tls_ca_pem: None,
-            format_version: 3,
-            hub_local: false,
-            relay: None,
-            mesh: None,
-        };
-        feanorfs_client::save_config(base.path(), &config).unwrap();
-        let worktree = feanorfs_agent_core::agent_dir(base.path(), "worker").unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::create_dir_all(worktree.parent().unwrap().join("state")).unwrap();
-        let owner = ContinuousOwnerLock::try_acquire(base.path(), "worker")
-            .unwrap()
-            .expect("interactive owner");
-        let db = feanorfs_client::open_client_db(base.path()).await.unwrap();
-        let api = Arc::new(feanorfs_agent_core::ApiClient::new(
-            &config.server_url,
-            None,
-        ));
-        let mut core = ControllerCore {
-            base: base.path().to_path_buf(),
-            agent: "worker".to_string(),
-            owner: Owner::Interactive(owner),
-            api: Arc::clone(&api),
-            db,
-            workspace_id: config.workspace_id,
-            format_version: config.format_version,
-            password: config.encryption_password,
-            observer: HeadObserver::new_owned(api, "continuous-refresh-test"),
-            phase: ContinuousPhase::Idle,
-            observed_head: Some("a".repeat(64)),
-            observed_tree: Some("b".repeat(64)),
-            settled_snapshot: Some("a".repeat(64)),
-            pending_local: false,
-            pending_remote: false,
-            deferred_count: 0,
-            attention: None,
-            offline_failures: 0,
-            retry_at: None,
-            owner_pid: std::process::id(),
-            owner_start_id: None,
-            active: true,
-            probe_agent_base: None,
-            published_scope_change: None,
-        };
-
-        core.do_refresh().await;
-
-        assert!(
-            core.pending_remote,
-            "failed inbound work must remain queued"
-        );
-        assert!(core.settled_snapshot.is_none());
-        assert_eq!(core.phase, ContinuousPhase::Offline);
-        assert!(core.retry_at.is_some());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn interactive_child_exit_terminates_its_descendants() {
-        let directory = tempfile::tempdir().unwrap();
-        let pid_file = directory.path().join("descendant.pid");
-        let mut command = tokio::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg("sleep 30 & echo $! > \"$1\"")
-            .arg("interactive-child-test")
-            .arg(&pid_file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = InteractiveChild::spawn(&mut command).unwrap();
-        let descendant_pid = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(value) = tokio::fs::read_to_string(&pid_file).await {
-                    if let Ok(pid) = value.trim().parse::<u32>() {
-                        break pid;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("child published descendant pid");
-        let identity = process_tree::ProcessIdentity::capture(descendant_pid)
-            .expect("descendant is live before direct child cleanup");
-
-        assert!(child.wait().await.unwrap().success());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while identity.is_current() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("direct child exit must terminate descendants");
-    }
-
-    fn settled_outcome() -> LiveFinalOutcome {
-        LiveFinalOutcome {
-            settled: true,
-            offline: false,
-            attention: None,
-            settled_snapshot: Some("a".repeat(64)),
-            deferred_count: 0,
-            child_exit: Some(0),
-        }
-    }
-
-    #[test]
-    fn ephemeral_gate_requires_a_clean_settled_run() {
-        assert!(ephemeral_cleanup_gate(&settled_outcome()).is_ok());
-
-        let mut conflicted = settled_outcome();
-        conflicted.attention = Some(ContinuousAttention {
-            reason: "pending_conflicts".to_string(),
-            detail: "overlap".to_string(),
-        });
-        assert!(ephemeral_cleanup_gate(&conflicted).is_err());
-
-        let mut unlanded = settled_outcome();
-        unlanded.settled = false;
-        unlanded.offline = true;
-        assert!(ephemeral_cleanup_gate(&unlanded).is_err());
-
-        let mut deferred = settled_outcome();
-        deferred.deferred_count = 1;
-        assert!(ephemeral_cleanup_gate(&deferred).is_err());
-
-        let mut child_failed = settled_outcome();
-        child_failed.child_exit = Some(1);
-        assert!(ephemeral_cleanup_gate(&child_failed).is_err());
-    }
-
-    #[tokio::test]
-    async fn ephemeral_cleanup_removes_only_a_settled_worktree() {
-        let base = tempfile::tempdir().unwrap();
-        feanorfs_client::save_config(
-            base.path(),
-            &feanorfs_client::Config {
-                server_url: "http://127.0.0.1:1".to_string(),
-                workspace_id: "ephemeral-test".to_string(),
-                encryption_password: Some("e".repeat(64)),
-                server_password: None,
-                tls_ca_pem: None,
-                format_version: 3,
-                hub_local: false,
-                relay: None,
-                mesh: None,
-            },
-        )
-        .unwrap();
-        let worktree = feanorfs_agent_core::agent_dir(base.path(), "worker").unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-
-        let mut conflicted = settled_outcome();
-        conflicted.attention = Some(ContinuousAttention {
-            reason: "pending_conflicts".to_string(),
-            detail: "overlap".to_string(),
-        });
-        maybe_clean_ephemeral_worktree(base.path(), "worker", &conflicted)
-            .await
-            .unwrap();
-        assert!(worktree.exists(), "conflicts must retain the worktree");
-
-        maybe_clean_ephemeral_worktree(base.path(), "worker", &settled_outcome())
-            .await
-            .unwrap();
-        assert!(!worktree.exists(), "a settled run removes its worktree");
-    }
-}
-
-#[cfg(test)]
-mod pinned_generation_tests {
-    use super::revalidate_pinned_generation;
-    use feanorfs_agent_core::AcceptedWorkDescriptor;
-    use feanorfs_common::{
-        WorkProposalStatus, WorkScope, WorkStatusResult, WorkTaskState, WorkTaskStatus,
-    };
-
-    fn hex_id(byte: u8) -> String {
-        std::iter::repeat_n(byte as char, 64).collect()
-    }
-
-    fn proposal(state: WorkTaskState, sequence: u64, intent: u8) -> WorkProposalStatus {
-        WorkProposalStatus {
-            agent: "worker".to_string(),
-            state,
-            sequence,
-            intent_message_id: hex_id(intent),
-            coordinator: None,
-            accepted_scope: WorkScope::default(),
-            capabilities: vec![],
-            decision: None,
-            accepted_overlap: vec![],
-            amendments: vec![],
-            causal_refs: vec![],
-            inspected_snapshot: None,
-            verification: None,
-            outcome: None,
-            reason: None,
-            source_message_id: hex_id(b's'),
-            updated_at_ms: 0,
-        }
-    }
-
-    fn projection(tasks: Vec<WorkTaskStatus>, incomplete: bool) -> WorkStatusResult {
-        WorkStatusResult {
-            cursor: hex_id(b'c'),
-            cursor_reset: false,
-            projection_incomplete: incomplete,
-            messages_processed: 0,
-            tasks,
-            evidence_count: 0,
-            dropped_count: 0,
-            updated_at_ms: 0,
-            applied_message_ids: vec![],
-        }
-    }
-
-    fn descriptor(intent: u8, sequence: u64) -> AcceptedWorkDescriptor {
-        AcceptedWorkDescriptor {
-            schema_version: feanorfs_agent_core::ACCEPTED_WORK_SCHEMA_VERSION,
-            task_id: "parser-impl".to_string(),
-            agent: "worker".to_string(),
-            intent_message_id: hex_id(intent),
-            sequence,
-            scope: WorkScope::default(),
-            capabilities: vec![],
-            coordinator: None,
-            causal_base: None,
-            base_snapshot: hex_id(b'b'),
-            message_fingerprint: hex_id(b'f'),
-            source_message_id: hex_id(b's'),
-            updated_at_ms: 0,
-        }
-    }
-
-    fn task(proposals: Vec<WorkProposalStatus>) -> WorkTaskStatus {
-        WorkTaskStatus {
-            task_id: "parser-impl".to_string(),
-            state: WorkTaskState::Accepted,
-            proposals,
-        }
-    }
-
-    #[test]
-    fn current_accepted_generation_passes() {
-        let projection = projection(
-            vec![task(vec![proposal(WorkTaskState::Accepted, 1, b'a')])],
-            false,
-        );
-        assert!(revalidate_pinned_generation(&projection, &descriptor(b'a', 1)).is_ok());
-    }
-
-    #[test]
-    fn incomplete_projection_refuses() {
-        let projection = projection(
-            vec![task(vec![proposal(WorkTaskState::Accepted, 1, b'a')])],
-            true,
-        );
-        assert!(matches!(
-            revalidate_pinned_generation(&projection, &descriptor(b'a', 1)),
-            Err(super::LandRefusal::ProjectionIncomplete)
-        ));
-    }
-
-    #[test]
-    fn missing_task_or_proposal_refuses() {
-        let empty = projection(vec![], false);
-        assert!(matches!(
-            revalidate_pinned_generation(&empty, &descriptor(b'a', 1)),
-            Err(super::LandRefusal::GenerationMissing)
-        ));
-        let other_task = projection(
-            vec![WorkTaskStatus {
-                task_id: "other-task".to_string(),
-                state: WorkTaskState::Accepted,
-                proposals: vec![proposal(WorkTaskState::Accepted, 1, b'a')],
-            }],
-            false,
-        );
-        assert!(matches!(
-            revalidate_pinned_generation(&other_task, &descriptor(b'a', 1)),
-            Err(super::LandRefusal::GenerationMissing)
-        ));
-    }
-
-    #[test]
-    fn terminal_state_refuses() {
-        let projection = projection(
-            vec![task(vec![proposal(WorkTaskState::Completed, 1, b'a')])],
-            false,
-        );
-        assert!(matches!(
-            revalidate_pinned_generation(&projection, &descriptor(b'a', 1)),
-            Err(super::LandRefusal::Superseded)
-        ));
-    }
-
-    #[test]
-    fn higher_sequence_supersedes() {
-        let projection = projection(
-            vec![task(vec![
-                proposal(WorkTaskState::Accepted, 1, b'a'),
-                proposal(WorkTaskState::Accepted, 2, b'b'),
-            ])],
-            false,
-        );
-        assert!(matches!(
-            revalidate_pinned_generation(&projection, &descriptor(b'a', 1)),
-            Err(super::LandRefusal::Superseded)
-        ));
-        // The newest generation itself still passes.
-        assert!(revalidate_pinned_generation(&projection, &descriptor(b'b', 2)).is_ok());
-    }
-
-    #[test]
-    fn equal_sequence_tie_breaks_toward_smallest_intent_id() {
-        // hex_id(b'a') < hex_id(b'b'): the smaller id is the current
-        // generation at equal sequence; the larger is superseded.
-        let projection = projection(
-            vec![task(vec![
-                proposal(WorkTaskState::Accepted, 3, b'b'),
-                proposal(WorkTaskState::Accepted, 3, b'a'),
-            ])],
-            false,
-        );
-        assert!(revalidate_pinned_generation(&projection, &descriptor(b'a', 3)).is_ok());
-        assert!(matches!(
-            revalidate_pinned_generation(&projection, &descriptor(b'b', 3)),
-            Err(super::LandRefusal::Superseded)
-        ));
     }
 }

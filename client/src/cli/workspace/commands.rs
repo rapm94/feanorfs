@@ -1,423 +1,19 @@
 use anyhow::Context as _;
-use clap::Subcommand;
 use feanorfs_client::{
-    list_recent_workspaces, load_config, load_global_config, register_workspace,
-    save_global_config_secure, summary, transfer_hub, unregister_workspace, ApiClient,
-    GlobalConfig,
+    list_recent_workspaces, load_config, load_global_config, save_global_config_secure, summary,
+    unregister_workspace, ApiClient, GlobalConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use super::serve::{run_serve, ServeCli};
-use super::start::{run_start, run_start_json, StartOptions};
-use super::util::{
+use super::super::util::{
     acquire_token, copy_to_clipboard, initialize_local_mirror, initialize_new_mirror,
     invite_from_config, join_from_invite, link_existing_mirror, output_json, print_invite,
     probe_server_auth, read_password_hidden, resolve_server_url, truncate_password_for_display,
     HubConnection,
 };
-
-#[derive(Subcommand)]
-pub enum WorkspaceAction {
-    /// Begin or resume: create, join, sync, and run automatically at login
-    Start {
-        /// Server URL, fnh1-… hub invite, fnp1/fnp2 pair capability, fnr1 invite, or folder
-        target: Option<String>,
-        /// Folder to mirror when TARGET is a server, pair code, or invite
-        folder: Option<std::path::PathBuf>,
-        /// Explicit workspace ID (advanced; generated securely when omitted)
-        #[arg(short, long)]
-        workspace: Option<String>,
-        /// Workspace encryption key (manual link — requires --workspace)
-        #[arg(long, requires = "workspace")]
-        encryption_key: Option<String>,
-        /// Server access token
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        /// Discover server on local network via mDNS
-        #[arg(long)]
-        lan: bool,
-        /// Embedded local hub (no remote server)
-        #[arg(long)]
-        local: bool,
-        /// Host a private encrypted hub on this computer
-        #[arg(long, conflicts_with_all = ["local", "lan", "server_token"])]
-        host: bool,
-        /// Reach this private hub through an opaque HTTPS/WSS relay
-        #[arg(long, env = "FEANORFS_RELAY")]
-        relay: Option<String>,
-        /// Sync once and exit without entering watch mode
-        #[arg(long, conflicts_with = "foreground")]
-        no_watch: bool,
-        /// Keep sync attached to this terminal instead of installing a background service
-        #[arg(long)]
-        foreground: bool,
-        /// Accept the displayed non-empty-folder join plan without prompting
-        #[arg(long)]
-        accept_join: bool,
-    },
-    /// Stop mirroring a folder while keeping its files and encrypted setup
-    Stop {
-        /// Workspace folder (default: current directory)
-        folder: Option<std::path::PathBuf>,
-    },
-    /// Run the secure sync hub
-    Serve(ServeCli),
-    /// Manage automatic background sync for this workspace
-    Service {
-        #[command(subcommand)]
-        action: super::service::ServiceAction,
-    },
-    /// Pair another computer with a single-use capability
-    Pair {
-        /// Seconds before the pairing code expires (30–900)
-        #[arg(long, default_value_t = 300)]
-        expires: u64,
-        /// Public HTTPS/WSS rendezvous for pairing across networks (advanced)
-        #[arg(long, env = "FEANORFS_RELAY")]
-        relay: Option<String>,
-        /// Emit an ephemeral ready event for the bundled tray UI.
-        #[arg(long, hide = true)]
-        tray: bool,
-    },
-    /// Create or restore a passphrase-encrypted workspace recovery kit
-    Recovery {
-        #[command(subcommand)]
-        action: super::recovery::RecoveryAction,
-    },
-    /// Show connection and workspace configuration
-    Config {
-        /// Show full encryption key and invite (copies to clipboard)
-        #[arg(long)]
-        key: bool,
-    },
-    /// Diagnose connection and configuration issues
-    Doctor {
-        /// Report aggregate local format adoption without workspace details or credentials
-        #[arg(long)]
-        migration_report: bool,
-    },
-    /// List folders mirrored on this computer
-    Folders,
-    /// List or change this folder's global ignore rules (no project file is created)
-    Ignore {
-        /// Pattern to add; omit to list current rules
-        pattern: Option<String>,
-        /// Remove PATTERN instead of adding it
-        #[arg(long, conflicts_with = "clear")]
-        remove: bool,
-        /// Remove all custom rules
-        #[arg(long, conflicts_with = "remove")]
-        clear: bool,
-    },
-    /// Summarize files that changed since you last opened this workspace
-    Summary {
-        /// Shell out to FEANORFS_SUMMARY_CMD to produce prose instead of listing paths
-        #[arg(long)]
-        summarize: bool,
-        /// Do not save the current snapshot as the baseline for the next catch-up diff
-        #[arg(long)]
-        no_remember: bool,
-    },
-    /// Re-seal legacy blobs and upgrade to format v3 encrypted snapshots
-    Migrate {
-        #[arg(long)]
-        rekey: bool,
-    },
-    /// Move this encrypted workspace history to another configured hub.
-    #[command(hide = true)]
-    TransferHub {
-        /// Temporary source hub URL; plaintext is restricted to loopback
-        #[arg(long)]
-        source_url: String,
-        /// A workspace already connected to the destination hub
-        destination: PathBuf,
-    },
-    /// Mirror this folder (legacy — prefer `feanorfs start`)
-    #[command(alias = "init", hide = true)]
-    Setup {
-        #[arg(short, long, default_value = "default")]
-        workspace: String,
-        server_url: Option<String>,
-        #[arg(long)]
-        encryption_key: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-        #[arg(long)]
-        local: bool,
-    },
-    /// Join via invite or manual flags (legacy — prefer `feanorfs start`)
-    #[command(hide = true)]
-    Join {
-        invite: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        encryption_key: Option<String>,
-        #[arg(long)]
-        server_url: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Link with explicit flags (legacy — prefer `feanorfs start --encryption-key …`)
-    #[command(hide = true)]
-    Attach {
-        workspace: String,
-        #[arg(long)]
-        encryption_key: String,
-        #[arg(long)]
-        server_url: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Cache server URL in ~/.feanorfs/global.json (legacy — prefer `feanorfs start <URL>`)
-    #[command(hide = true)]
-    Connect {
-        url: Option<String>,
-        #[arg(long = "token")]
-        token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Show E2EE key (legacy — prefer `feanorfs config --key`)
-    #[command(hide = true)]
-    ShowKey,
-    /// List workspaces on the server (legacy)
-    #[command(hide = true, aliases = ["list", "ls"])]
-    Workspaces { server_url: Option<String> },
-    /// NDJSON event stream for orchestrators
-    #[command(hide = true)]
-    Events,
-    /// Stdio MCP tool server for orchestrators
-    #[command(hide = true)]
-    Mcp,
-    /// Retire the global workspace state registered for a folder (explicit
-    /// tombstone with grace, quarantine, and verified deletion).
-    #[command(hide = true)]
-    Retire {
-        path: Option<String>,
-        /// Grace in seconds before the tombstoned state is quarantined.
-        #[arg(long)]
-        grace: Option<u64>,
-        /// Process expired tombstones and quarantined state without retiring
-        /// a specific folder.
-        #[arg(long)]
-        sweep: bool,
-    },
-    /// Tray companion commands (status, pause, recent workspaces).
-    #[command(hide = true)]
-    Tray {
-        #[command(subcommand)]
-        action: super::tray::TrayAction,
-    },
-    /// Register FeanorFS MCP and collaboration skill with detected agent hosts (Codex, Claude, Gemini, OpenCode, Cursor)
-    Integrate(super::integrate::IntegrateCli),
-}
-pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> anyhow::Result<()> {
-    match action {
-        WorkspaceAction::Start {
-            target,
-            folder,
-            workspace,
-            encryption_key,
-            server_token,
-            lan,
-            local,
-            host,
-            relay,
-            no_watch,
-            foreground,
-            accept_join,
-        } => {
-            let opts = StartOptions {
-                target,
-                folder,
-                workspace,
-                encryption_key,
-                server_token,
-                lan,
-                local,
-                host,
-                relay,
-                no_watch,
-                foreground,
-                accept_join,
-                recovery_invite: None,
-                pair_code: None,
-            };
-            if json {
-                Box::pin(run_start_json(current_dir, opts)).await
-            } else {
-                Box::pin(run_start(current_dir, opts)).await
-            }
-        }
-        WorkspaceAction::Setup {
-            workspace,
-            server_url,
-            encryption_key,
-            server_token,
-            lan,
-            local,
-        } => {
-            run_setup(
-                current_dir,
-                workspace,
-                server_url,
-                encryption_key,
-                server_token,
-                lan,
-                local,
-            )
-            .await
-        }
-        WorkspaceAction::Stop { folder } => run_stop(current_dir, folder.as_deref(), json),
-        WorkspaceAction::Join {
-            invite,
-            workspace,
-            encryption_key,
-            server_token,
-            server_url,
-            lan,
-        } => {
-            if let Some(ref key) = encryption_key {
-                let ws = workspace.ok_or_else(|| {
-                    anyhow::anyhow!("--workspace is required with --encryption-key")
-                })?;
-                return run_attach(current_dir, ws, key.clone(), server_url, server_token, lan)
-                    .await;
-            }
-            if let Some(token) = invite {
-                return join_from_invite(current_dir, &token, true, false).await;
-            }
-            run_join_interactive(current_dir, lan).await
-        }
-        WorkspaceAction::Attach {
-            workspace,
-            encryption_key,
-            server_url,
-            server_token,
-            lan,
-        } => {
-            run_attach(
-                current_dir,
-                workspace,
-                encryption_key,
-                server_url,
-                server_token,
-                lan,
-            )
-            .await
-        }
-        WorkspaceAction::Connect { url, token, lan } => run_connect(url, token, lan).await,
-        WorkspaceAction::Serve(args) => run_serve(args, json).await,
-        WorkspaceAction::Service { action } => super::service::run(current_dir, action, json).await,
-        WorkspaceAction::Pair {
-            expires,
-            mut relay,
-            tray,
-        } => {
-            if json {
-                anyhow::bail!("`feanorfs pair` is interactive and does not support --json");
-            }
-            if !(30..=900).contains(&expires) {
-                anyhow::bail!("--expires must be between 30 and 900 seconds");
-            }
-            let presentation = if tray {
-                super::pair::PairPresentation::Tray
-            } else {
-                super::pair::PairPresentation::Human
-            };
-            if relay.is_none() {
-                relay = std::env::var("FEANORFS_PAIR_RELAY").ok();
-            }
-            super::pair::offer(
-                current_dir,
-                std::time::Duration::from_secs(expires),
-                presentation,
-                relay.as_deref(),
-            )
-            .await
-        }
-        WorkspaceAction::Recovery { action } => {
-            super::recovery::run(current_dir, action, json).await
-        }
-        WorkspaceAction::Config { key } => run_config(current_dir, key),
-        WorkspaceAction::ShowKey => run_config(current_dir, true),
-        WorkspaceAction::Doctor { migration_report } => {
-            if migration_report {
-                run_migration_report(current_dir, json)
-            } else {
-                run_doctor(current_dir, json).await
-            }
-        }
-        WorkspaceAction::Folders => {
-            super::tray::run(current_dir, super::tray::TrayAction::Recent, json).await
-        }
-        WorkspaceAction::Ignore {
-            pattern,
-            remove,
-            clear,
-        } => run_ignore(current_dir, pattern.as_deref(), remove, clear, json).await,
-        WorkspaceAction::Workspaces { server_url } => {
-            run_workspaces(current_dir, json, server_url).await
-        }
-        WorkspaceAction::Summary {
-            summarize,
-            no_remember,
-        } => run_summary(current_dir, json, summarize, no_remember).await,
-        WorkspaceAction::Migrate { rekey } => {
-            feanorfs_client::migrate_workspace(current_dir, rekey).await
-        }
-        WorkspaceAction::TransferHub {
-            source_url,
-            destination,
-        } => {
-            if json {
-                anyhow::bail!("`feanorfs transfer-hub` does not support --json");
-            }
-            let was_running = super::service::stop_for_start(current_dir)?;
-            let result = match transfer_hub(current_dir, &source_url, &destination).await {
-                Ok(result) => result,
-                Err(error) => {
-                    if was_running {
-                        let _ = super::service::restore_after_failed_start(current_dir);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Err(error) = register_workspace(current_dir) {
-                eprintln!("Warning: transfer succeeded, but tray registration failed: {error}");
-            }
-            super::service::install_and_start(current_dir)?;
-            println!(
-                "Transferred {} encrypted objects across {} snapshots.",
-                result.objects, result.snapshots
-            );
-            println!(
-                "Prepared {} current local file objects for conflict-safe continuation.",
-                result.local_objects_seeded
-            );
-            println!("This folder now uses {}.", result.destination_url);
-            println!("The previous hub data was preserved as a rollback copy.");
-            Ok(())
-        }
-        WorkspaceAction::Retire { path, grace, sweep } => {
-            run_retire(path.as_deref(), grace, sweep, json)
-        }
-        WorkspaceAction::Events => super::events::run_events(current_dir).await,
-        WorkspaceAction::Mcp => super::mcp::run_mcp(current_dir).await,
-        WorkspaceAction::Tray { action } => super::tray::run(current_dir, action, json).await,
-        WorkspaceAction::Integrate(cli) => super::integrate::run(current_dir, cli, json).await,
-    }
-}
 
 #[derive(Debug, Serialize)]
 struct RetireResult {
@@ -425,7 +21,7 @@ struct RetireResult {
     sweep: feanorfs_agent_core::workspace_state_registry::RetirementSweep,
 }
 
-fn run_retire(
+pub(super) fn run_retire(
     path: Option<&str>,
     grace: Option<u64>,
     sweep: bool,
@@ -491,7 +87,7 @@ struct IgnoreRulesResult {
     patterns: Vec<String>,
 }
 
-async fn run_ignore(
+pub(super) async fn run_ignore(
     current_dir: &Path,
     pattern: Option<&str>,
     remove: bool,
@@ -563,7 +159,11 @@ struct StopResult {
     hub_preserved: bool,
 }
 
-fn run_stop(current_dir: &Path, folder: Option<&Path>, json: bool) -> anyhow::Result<()> {
+pub(super) fn run_stop(
+    current_dir: &Path,
+    folder: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
     let workspace = folder
         .unwrap_or(current_dir)
         .canonicalize()
@@ -579,7 +179,7 @@ fn run_stop(current_dir: &Path, folder: Option<&Path>, json: bool) -> anyhow::Re
             workspace.display()
         )
     })?;
-    super::service::uninstall_for_workspace_stop(&workspace)?;
+    super::super::service::uninstall_for_workspace_stop(&workspace)?;
     unregister_workspace(&workspace)?;
 
     let result = StopResult {
@@ -601,7 +201,7 @@ fn run_stop(current_dir: &Path, folder: Option<&Path>, json: bool) -> anyhow::Re
     Ok(())
 }
 
-async fn run_setup(
+pub(super) async fn run_setup(
     current_dir: &Path,
     workspace: String,
     server_url: Option<String>,
@@ -636,7 +236,7 @@ async fn run_setup(
     .await
 }
 
-async fn run_attach(
+pub(super) async fn run_attach(
     current_dir: &Path,
     workspace: String,
     encryption_key: String,
@@ -666,7 +266,11 @@ async fn run_attach(
     .await
 }
 
-async fn run_connect(url: Option<String>, token: Option<String>, lan: bool) -> anyhow::Result<()> {
+pub(super) async fn run_connect(
+    url: Option<String>,
+    token: Option<String>,
+    lan: bool,
+) -> anyhow::Result<()> {
     let server_url = resolve_server_url(url, lan)?;
     let final_token = match token {
         Some(t) => Some(t),
@@ -699,7 +303,7 @@ async fn run_connect(url: Option<String>, token: Option<String>, lan: bool) -> a
     Ok(())
 }
 
-async fn run_join_interactive(current_dir: &Path, lan: bool) -> anyhow::Result<()> {
+pub(super) async fn run_join_interactive(current_dir: &Path, lan: bool) -> anyhow::Result<()> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
         anyhow::bail!("No invite provided. Pass fnr1-… or run: feanorfs start fnr1-…");
@@ -722,7 +326,7 @@ async fn run_join_interactive(current_dir: &Path, lan: bool) -> anyhow::Result<(
     join_from_invite(current_dir, token, true, false).await
 }
 
-fn run_config(current_dir: &Path, show_key: bool) -> anyhow::Result<()> {
+pub(super) fn run_config(current_dir: &Path, show_key: bool) -> anyhow::Result<()> {
     if show_key {
         return run_show_key(current_dir);
     }
@@ -834,7 +438,7 @@ fn run_show_key(current_dir: &Path) -> anyhow::Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum DoctorCheckStatus {
+pub(super) enum DoctorCheckStatus {
     Ok,
     Info,
     Warning,
@@ -842,29 +446,29 @@ enum DoctorCheckStatus {
 }
 
 #[derive(Debug, Serialize)]
-struct DoctorCheck {
+pub(super) struct DoctorCheck {
     name: &'static str,
-    status: DoctorCheckStatus,
+    pub(super) status: DoctorCheckStatus,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct DoctorResult {
-    ok: bool,
-    checks: Vec<DoctorCheck>,
+pub(super) struct DoctorResult {
+    pub(super) ok: bool,
+    pub(super) checks: Vec<DoctorCheck>,
 }
 
 impl DoctorResult {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             ok: true,
             checks: Vec::new(),
         }
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         name: &'static str,
         status: DoctorCheckStatus,
@@ -1050,16 +654,16 @@ struct WorkspaceFormatProbe {
 }
 
 #[derive(Debug, Serialize)]
-struct MigrationReport {
-    report_version: u32,
-    workspaces_checked: usize,
-    format_v1: usize,
-    format_v2: usize,
-    format_v3: usize,
-    unsupported_format: usize,
-    unreadable_or_missing: usize,
-    recent_registry_readable: bool,
-    legacy_xor_retirement_ready: bool,
+pub(super) struct MigrationReport {
+    pub(super) report_version: u32,
+    pub(super) workspaces_checked: usize,
+    pub(super) format_v1: usize,
+    pub(super) format_v2: usize,
+    pub(super) format_v3: usize,
+    pub(super) unsupported_format: usize,
+    pub(super) unreadable_or_missing: usize,
+    pub(super) recent_registry_readable: bool,
+    pub(super) legacy_xor_retirement_ready: bool,
 }
 
 impl Default for MigrationReport {
@@ -1116,7 +720,7 @@ fn normalized_workspace_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn collect_migration_report_from(
+pub(super) fn collect_migration_report_from(
     current_dir: &Path,
     recent: Option<&feanorfs_client::RecentWorkspacesResult>,
     recent_registry_readable: bool,
@@ -1187,7 +791,7 @@ fn render_migration_report(report: &MigrationReport) {
     );
 }
 
-fn run_migration_report(current_dir: &Path, json: bool) -> anyhow::Result<()> {
+pub(super) fn run_migration_report(current_dir: &Path, json: bool) -> anyhow::Result<()> {
     let report = collect_migration_report(current_dir);
     if json {
         output_json(&report)
@@ -1204,7 +808,7 @@ fn registered_program_paths(_current_dir: &Path) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Ok(root) = feanorfs_agent_core::global_state_root() {
         paths.extend(
-            super::util::read_service_identity(&root.join("supervisor-service-program"))
+            super::super::util::read_service_identity(&root.join("supervisor-service-program"))
                 .into_iter()
                 .map(std::path::PathBuf::from),
         );
@@ -1214,7 +818,7 @@ fn registered_program_paths(_current_dir: &Path) -> Vec<std::path::PathBuf> {
 
 const EXECUTABLE_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-async fn executable_version_with_timeout(
+pub(super) async fn executable_version_with_timeout(
     program: &std::path::Path,
     timeout: std::time::Duration,
 ) -> Option<semver::Version> {
@@ -1232,7 +836,7 @@ async fn executable_version_with_timeout(
     semver::Version::parse(token).ok()
 }
 
-async fn executable_version(program: &std::path::Path) -> Option<semver::Version> {
+pub(super) async fn executable_version(program: &std::path::Path) -> Option<semver::Version> {
     executable_version_with_timeout(program, EXECUTABLE_VERSION_TIMEOUT).await
 }
 
@@ -1284,9 +888,9 @@ async fn check_executable_versions(result: &mut DoctorResult, current_dir: &Path
 
 /// Surfaces the last throttled update check without making a network request.
 fn check_release_awareness(result: &mut DoctorResult) {
-    match super::update::last_periodic_result() {
+    match super::super::update::last_periodic_result() {
         Some(check) => match check.status {
-            super::update::UpdateStatus::UpdateAvailable => result.add(
+            super::super::update::UpdateStatus::UpdateAvailable => result.add(
                 "update_available",
                 DoctorCheckStatus::Warning,
                 format!(
@@ -1314,8 +918,8 @@ fn check_release_awareness(result: &mut DoctorResult) {
     }
 }
 
-async fn run_doctor(current_dir: &Path, json: bool) -> anyhow::Result<()> {
-    use super::service::BackgroundStatus;
+pub(super) async fn run_doctor(current_dir: &Path, json: bool) -> anyhow::Result<()> {
+    use super::super::service::BackgroundStatus;
 
     let mut result = DoctorResult::new();
     check_release_awareness(&mut result);
@@ -1406,7 +1010,7 @@ async fn run_doctor(current_dir: &Path, json: bool) -> anyhow::Result<()> {
         );
     }
 
-    match super::service::status_for_workspace(current_dir) {
+    match super::super::service::status_for_workspace(current_dir) {
         Ok(BackgroundStatus::Running) => result.add(
             "automatic_sync",
             DoctorCheckStatus::Ok,
@@ -1470,20 +1074,20 @@ async fn run_doctor(current_dir: &Path, json: bool) -> anyhow::Result<()> {
 
     check_executable_versions(&mut result, current_dir).await;
 
-    match super::hub_service::status_for_workspace(&config) {
-        Ok(Some(super::hub_service::HubStatus::Running)) => result.add(
+    match super::super::hub_service::status_for_workspace(&config) {
+        Ok(Some(super::super::hub_service::HubStatus::Running)) => result.add(
             "private_hub",
             DoctorCheckStatus::Ok,
             "running and configured to restart at login",
             None,
         ),
-        Ok(Some(super::hub_service::HubStatus::Stopped)) => result.add(
+        Ok(Some(super::super::hub_service::HubStatus::Stopped)) => result.add(
             "private_hub",
             DoctorCheckStatus::Failure,
             "stopped; local files and encrypted hub data are unchanged",
             Some("Run `feanorfs start --host` to restart the private hub."),
         ),
-        Ok(Some(super::hub_service::HubStatus::NotInstalled)) => result.add(
+        Ok(Some(super::super::hub_service::HubStatus::NotInstalled)) => result.add(
             "private_hub",
             DoctorCheckStatus::Failure,
             "not installed at login; other computers cannot rely on this host",
@@ -1568,7 +1172,7 @@ async fn run_doctor(current_dir: &Path, json: bool) -> anyhow::Result<()> {
 
     // Fixed, secret-free live-reconciliation health: aggregate the bounded
     // controller status files; never scan worktree contents.
-    match super::agent_live::live_reconciliation_health(current_dir) {
+    match super::super::agent_live::live_reconciliation_health(current_dir) {
         Ok(health) if health.agents_live > 0 => {
             if health.agents_attention > 0 {
                 result.add(
@@ -1648,9 +1252,9 @@ async fn probe_opaque_relay(
         .context("workspace relay configuration is missing")?;
     feanorfs_agent_core::tunnel::validate_config(relay)?;
     let mut probe = config.clone();
-    if super::hub_service::owns_workspace(config) {
+    if super::super::hub_service::owns_workspace(config) {
         let invite = invite_from_config(config).context("workspace has no E2EE key")?;
-        probe.server_url = super::hub_service::portable_invite(invite).server_url;
+        probe.server_url = super::super::hub_service::portable_invite(invite).server_url;
     }
     let api = feanorfs_client::open_relay_api_client(current_dir, &probe).await?;
     tokio::time::timeout(std::time::Duration::from_secs(6), api.get_workspaces())
@@ -1659,7 +1263,7 @@ async fn probe_opaque_relay(
     Ok(())
 }
 
-async fn run_workspaces(
+pub(super) async fn run_workspaces(
     current_dir: &Path,
     json: bool,
     server_url: Option<String>,
@@ -1688,7 +1292,7 @@ async fn run_workspaces(
     Ok(())
 }
 
-async fn run_summary(
+pub(super) async fn run_summary(
     current_dir: &Path,
     json: bool,
     summarize: bool,
@@ -1718,208 +1322,4 @@ async fn run_summary(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod doctor_tests {
-    use super::*;
-
-    fn recent_entry(path: &Path, workspace_id: &str) -> feanorfs_client::RecentWorkspaceEntry {
-        feanorfs_client::RecentWorkspaceEntry {
-            path: path.to_string_lossy().into_owned(),
-            workspace_id: workspace_id.into(),
-            label: "private-label".into(),
-        }
-    }
-
-    fn write_probe_config(workspace: &Path, json: &str) {
-        let config_dir = workspace.join(".feanorfs");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(config_dir.join("config.json"), json).unwrap();
-    }
-
-    #[test]
-    fn failure_check_marks_doctor_result_unhealthy() {
-        let mut result = DoctorResult::new();
-        result.add(
-            "automatic_sync",
-            DoctorCheckStatus::Failure,
-            "stopped; files are unchanged",
-            Some("Run `feanorfs start`."),
-        );
-
-        assert!(!result.ok);
-        assert_eq!(result.checks.len(), 1);
-        assert_eq!(result.checks[0].status, DoctorCheckStatus::Failure);
-    }
-
-    #[test]
-    fn doctor_json_uses_stable_machine_readable_statuses() {
-        let mut result = DoctorResult::new();
-        result.add(
-            "e2ee",
-            DoctorCheckStatus::Ok,
-            "end-to-end encryption is enabled",
-            None,
-        );
-        result.add(
-            "workspace_format",
-            DoctorCheckStatus::Warning,
-            "legacy format",
-            Some("Run `feanorfs migrate`."),
-        );
-
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["ok"], true);
-        assert_eq!(json["checks"][0]["status"], "ok");
-        assert_eq!(json["checks"][1]["status"], "warning");
-        assert_eq!(json["checks"][1]["action"], "Run `feanorfs migrate`.");
-    }
-
-    #[test]
-    fn migration_report_deduplicates_workspaces_and_defaults_legacy_configs_to_v1() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("current");
-        let v2 = directory.path().join("v2");
-        let missing = directory.path().join("missing");
-        write_probe_config(
-            &current,
-            r#"{"workspace_id":"secret-id","credential_ref":"secret-ref"}"#,
-        );
-        write_probe_config(&v2, r#"{"format_version":2,"server_password":"secret"}"#);
-        let recent = feanorfs_client::RecentWorkspacesResult {
-            active: Some(current.to_string_lossy().into_owned()),
-            workspaces: vec![
-                recent_entry(&current, "secret-id"),
-                recent_entry(&current, "duplicate-secret-id"),
-                recent_entry(&v2, "v2-secret-id"),
-                recent_entry(&missing, "missing-secret-id"),
-            ],
-        };
-
-        let report = collect_migration_report_from(&current, Some(&recent), true);
-
-        assert_eq!(report.workspaces_checked, 3);
-        assert_eq!(report.format_v1, 1);
-        assert_eq!(report.format_v2, 1);
-        assert_eq!(report.format_v3, 0);
-        assert_eq!(report.unreadable_or_missing, 1);
-        assert!(!report.legacy_xor_retirement_ready);
-    }
-
-    #[test]
-    fn migration_report_json_contains_aggregate_evidence_only() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("private-workspace-name");
-        write_probe_config(
-            &current,
-            r#"{
-                "format_version": 3,
-                "workspace_id": "private-workspace-id",
-                "server_url": "https://private-host.example",
-                "credential_ref": "fsc1-private-reference",
-                "encryption_password": "private-encryption-key",
-                "server_password": "private-server-token"
-            }"#,
-        );
-        let recent = feanorfs_client::RecentWorkspacesResult {
-            active: None,
-            workspaces: vec![recent_entry(&current, "private-workspace-id")],
-        };
-
-        let report = collect_migration_report_from(&current, Some(&recent), true);
-        let value = serde_json::to_value(&report).unwrap();
-        let json = serde_json::to_string(&value).unwrap();
-
-        assert!(report.legacy_xor_retirement_ready);
-        assert_eq!(
-            value
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            [
-                "format_v1",
-                "format_v2",
-                "format_v3",
-                "legacy_xor_retirement_ready",
-                "recent_registry_readable",
-                "report_version",
-                "unreadable_or_missing",
-                "unsupported_format",
-                "workspaces_checked",
-            ]
-        );
-        assert_eq!(value["report_version"], 1);
-        for private_value in [
-            "private-workspace-name",
-            "private-workspace-id",
-            "private-host.example",
-            "fsc1-private-reference",
-            "private-encryption-key",
-            "private-server-token",
-        ] {
-            assert!(!json.contains(private_value));
-        }
-    }
-
-    #[test]
-    fn unreadable_recent_registry_never_claims_retirement_readiness() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("current");
-        write_probe_config(&current, r#"{"format_version":3}"#);
-
-        let report = collect_migration_report_from(&current, None, false);
-
-        assert_eq!(report.format_v3, 1);
-        assert!(!report.recent_registry_readable);
-        assert!(!report.legacy_xor_retirement_ready);
-    }
-
-    #[tokio::test]
-    async fn executable_version_returns_none_when_program_is_unavailable() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("definitely-not-an-executable");
-
-        assert_eq!(executable_version(&missing).await, None);
-    }
-
-    #[cfg(unix)]
-    fn write_executable_script(path: &Path, source: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(path, source).unwrap();
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(path, permissions).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn executable_version_parses_fast_success() {
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("version-program");
-        write_executable_script(&program, "#!/bin/sh\nprintf 'feanorfs 1.2.3\\n'\n");
-
-        assert_eq!(
-            executable_version(&program).await,
-            Some(semver::Version::new(1, 2, 3))
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn executable_version_kills_a_probe_after_its_deadline() {
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("hanging-program");
-        write_executable_script(&program, "#!/bin/sh\nexec sleep 60\n");
-        let started = tokio::time::Instant::now();
-
-        let version =
-            executable_version_with_timeout(&program, std::time::Duration::from_millis(100)).await;
-
-        assert_eq!(version, None);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    }
 }

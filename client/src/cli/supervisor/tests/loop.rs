@@ -525,6 +525,27 @@ fn pending_orphan_status_preserves_process_identity_and_start_time() {
 }
 
 #[test]
+fn multiplex_watcher_mode_replaces_per_workspace_desired_children() {
+    use super::super::child::{desired_specs_with_multiplex, WATCH_ALL_CHILD_KEY};
+
+    let (_dir, workspace, _store) = configured_runner_fixture();
+    let canonical = cwp(workspace.to_str().unwrap());
+    let mut registry = SupervisorRegistry::default();
+    registry.workspaces.push(canonical.clone());
+
+    let default = desired_specs_with_multiplex(&registry, &None, false).unwrap();
+    assert!(default.contains_key(&workspace_child_key(canonical.as_str())));
+    assert!(!default.contains_key(WATCH_ALL_CHILD_KEY));
+
+    let multiplexed = desired_specs_with_multiplex(&registry, &None, true).unwrap();
+    assert!(!multiplexed.contains_key(&workspace_child_key(canonical.as_str())));
+    assert_eq!(
+        multiplexed[WATCH_ALL_CHILD_KEY].args,
+        vec![OsString::from("service"), OsString::from("watch-all")]
+    );
+}
+
+#[test]
 fn tls_leaf_stamp_tracks_a_refreshed_server_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let tls = dir.path().join("tls");
