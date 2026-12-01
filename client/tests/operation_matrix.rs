@@ -175,7 +175,7 @@ const OPERATIONS: &[Operation] = &[
         events: None,
         docs: "Preview",
         skill: Some("agent status"),
-        cli: Some("Check {"),
+        cli: Some("Status {"),
     },
     Operation {
         name: "agent_refresh",

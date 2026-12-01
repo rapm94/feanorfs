@@ -262,6 +262,166 @@ async fn ephemeral_cleanup_removes_only_a_settled_worktree() {
     assert!(!worktree.exists(), "a settled run removes its worktree");
 }
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod jail_tests {
+    use super::super::interactive::InteractiveChild;
+    use super::super::jail::{build_command, AgentJailMode};
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    /// A directory outside the system temp tree and outside the worktree, so
+    /// the Worktree jail has no grant that covers it.
+    #[cfg(target_os = "macos")]
+    fn outside_temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("feanorfs-jail-outside-")
+            .tempdir_in("/private/var/tmp")
+            .expect("create outside directory")
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn run_shell(
+        worktree: &Path,
+        mode: AgentJailMode,
+        script: &str,
+    ) -> std::process::ExitStatus {
+        let command = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let mut built = build_command(&command, mode, worktree, None).unwrap();
+        built
+            .current_dir(worktree)
+            .env("FEANORFS_AGENT", "jail-test")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = InteractiveChild::spawn(&mut built).expect("spawn confined shell");
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("confined shell finished")
+            .expect("confined shell waited")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn worktree_jail_allows_inside_and_blocks_outside_writes() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = outside_temp_dir();
+        let inside_file = worktree.path().join("inside.txt");
+        let outside_file = outside.path().join("outside.txt");
+        let script = format!(
+            "printf inside > '{}' && printf outside > '{}' 2>/dev/null; exit 0",
+            inside_file.display(),
+            outside_file.display(),
+        );
+        let status = run_shell(worktree.path(), AgentJailMode::Worktree, &script).await;
+        assert!(status.success());
+        assert!(inside_file.exists(), "the worktree stays writable");
+        assert!(
+            !outside_file.exists(),
+            "a write outside the worktree must be blocked"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn worktree_jail_allows_the_temp_directory() {
+        let worktree = tempfile::tempdir().unwrap();
+        let script = "f=$(mktemp) && printf temp > \"$f\" && rm \"$f\"; exit 0";
+        let status = run_shell(worktree.path(), AgentJailMode::Worktree, script).await;
+        assert!(status.success(), "temp writes stay available to toolchains");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn readonly_jail_blocks_every_filesystem_write() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = outside_temp_dir();
+        let inside_file = worktree.path().join("inside.txt");
+        let outside_file = outside.path().join("outside.txt");
+        let script = format!(
+            "printf inside > '{}' 2>/dev/null; printf outside > '{}' 2>/dev/null; exit 0",
+            inside_file.display(),
+            outside_file.display(),
+        );
+        let status = run_shell(worktree.path(), AgentJailMode::ReadOnly, &script).await;
+        assert!(
+            status.success(),
+            "redirect failures are swallowed by the shell"
+        );
+        assert!(
+            !inside_file.exists(),
+            "ReadOnly denies writes inside the agent worktree"
+        );
+        assert!(
+            !outside_file.exists(),
+            "ReadOnly denies writes outside the agent worktree"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn readonly_jail_still_reads_files_and_devices() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(worktree.path().join("seed.txt"), b"seed").unwrap();
+        let script = "cat seed.txt > /dev/null && printf ok > /dev/null; exit 0";
+        let status = run_shell(worktree.path(), AgentJailMode::ReadOnly, script).await;
+        assert!(status.success(), "reads and device writes stay available");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worktree_landlock_allows_inside_and_blocks_outside_writes() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = tempfile::Builder::new()
+            .prefix("feanorfs-jail-outside-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let inside_file = worktree.path().join("inside.txt");
+        let outside_file = outside.path().join("outside.txt");
+        let script = format!(
+            "printf inside > '{}' && printf outside > '{}' 2>/dev/null; exit 0",
+            inside_file.display(),
+            outside_file.display(),
+        );
+        let status = run_shell(worktree.path(), AgentJailMode::Worktree, &script).await;
+        assert!(status.success());
+        assert!(inside_file.exists());
+        assert!(!outside_file.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn readonly_landlock_blocks_inside_and_outside_writes() {
+        let worktree = tempfile::tempdir().unwrap();
+        let inside_file = worktree.path().join("inside.txt");
+        let script = format!(
+            "printf inside > '{}' 2>/dev/null; exit 0",
+            inside_file.display()
+        );
+        let status = run_shell(worktree.path(), AgentJailMode::ReadOnly, &script).await;
+        assert!(status.success());
+        assert!(!inside_file.exists());
+    }
+
+    #[test]
+    fn build_command_rejects_an_empty_command() {
+        assert!(build_command(&[], AgentJailMode::Worktree, Path::new("/w"), None).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn worktree_profile_blocks_a_control_character_worktree_name() {
+        let bad = Path::new("/worktrees/bad\nname");
+        assert!(build_command(
+            &["/bin/true".to_string()],
+            AgentJailMode::Worktree,
+            bad,
+            None
+        )
+        .is_err());
+    }
+}
+
 #[cfg(test)]
 mod pinned_generation_tests {
     use super::super::controller::{revalidate_pinned_generation, LandRefusal};

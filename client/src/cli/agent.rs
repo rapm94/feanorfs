@@ -79,7 +79,6 @@ pub enum AgentAction {
         replace: bool,
     },
     /// Integrate agent work into your folder (applies clean changes, registers conflicts).
-    #[command(alias = "commit", hide = true)]
     Land {
         name: String,
         /// Remove agent workspace after a successful land.
@@ -108,6 +107,16 @@ pub enum AgentAction {
         /// conflicts or unlanded edits.
         #[arg(long)]
         ephemeral: bool,
+        /// Confine child writes to the agent worktree and temporary
+        /// directories via OS write-boundary controls (macOS Seatbelt /
+        /// Linux Landlock); refuses to launch on unsupported platforms.
+        #[arg(long, conflicts_with = "readonly")]
+        jail: bool,
+        /// Deny filesystem writes in the child process via OS write-boundary
+        /// controls (macOS Seatbelt / Linux Landlock); refuses to launch on
+        /// unsupported platforms.
+        #[arg(long, conflicts_with = "jail")]
+        readonly: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -311,19 +320,13 @@ pub enum AgentAction {
         #[command(subcommand)]
         action: super::runner::RunnerAction,
     },
-    /// Preview agent changes (legacy — prefer `agent status <name>`)
-    #[command(hide = true)]
-    Check { name: String },
-    /// List agent workspaces (legacy — prefer `agent status`)
-    #[command(hide = true)]
-    List,
 }
 
 pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow::Result<()> {
     match action {
         // Read-only views resolve the shared root so live agents (whose cwd is
         // their worktree) can read their own status, as the skill instructs.
-        AgentAction::Status { name: Some(name) } | AgentAction::Check { name } => {
+        AgentAction::Status { name: Some(name) } => {
             run_agent_check(&control_workspace_root(current_dir)?, &name, json).await?
         }
         AgentAction::Next {
@@ -416,7 +419,6 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
         AgentAction::Status { name: None } => {
             run_agent_status_list(&control_workspace_root(current_dir)?, json).await?
         }
-        AgentAction::List => run_agent_list_legacy(current_dir, json).await?,
         AgentAction::Spawn {
             name,
             no_sync,
@@ -553,6 +555,8 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
             name,
             capabilities,
             ephemeral,
+            jail,
+            readonly,
             command,
         } => {
             if command.is_empty() {
@@ -580,11 +584,21 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> anyhow:
                     "Agent workspace '{name}' not found. Run `feanorfs agent spawn {name}` first."
                 );
             }
-            let outcome = super::agent_live::run_agent_interactive_with_options(
+            let jail_mode = if readonly {
+                super::agent_live::AgentJailMode::ReadOnly
+            } else if jail {
+                super::agent_live::AgentJailMode::Worktree
+            } else {
+                super::agent_live::AgentJailMode::None
+            };
+            let outcome = super::agent_live::run_agent_interactive_with_run_options(
                 current_dir,
                 &name,
                 &command,
-                ephemeral,
+                super::agent_live::InteractiveRunOptions {
+                    ephemeral,
+                    jail: jail_mode,
+                },
             )
             .await?;
             if json {
@@ -1265,21 +1279,6 @@ fn render_live_line(live: &feanorfs_common::ContinuousAgentStatus) -> String {
         "{phase}{head}{settled} pending_local={} deferred={}{attention}",
         live.pending_local, live.deferred_count
     )
-}
-
-async fn run_agent_list_legacy(current_dir: &Path, json: bool) -> anyhow::Result<()> {
-    let db = crate::open_client_db(current_dir).await?;
-    let names = list_agents(current_dir, &db).await?;
-    if json {
-        output_json(&AgentListOfflineResult { agents: names })?;
-    } else if names.is_empty() {
-        println!("No agent workspaces.");
-    } else {
-        for n in &names {
-            println!("  * {n}");
-        }
-    }
-    Ok(())
 }
 
 async fn agent_one_line_state(

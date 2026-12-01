@@ -8,12 +8,12 @@ Embeddable Rust engine (`feanorfs-agent-core`) for snapshot sync, agent workspac
 
 - Public blocking API: `Runtime`, `Workspace` (one method per operation), `SpawnOptions`, `LandOptions`, `RefreshOptions`. Wire types live in `feanorfs_common`; JSON shapes follow [docs/agent-api.md](../docs/agent-api.md).
 - Modules:
-  - `objects.rs`, `prepared_tree.rs`, `snapshot.rs`, `snapshot_diff.rs`, `traversal.rs`, `history.rs`, `object_gc.rs`, `upload_registry.rs` — encrypted CAS objects (plus `O(depth)` checkout-free `resolve_path`, `list_dir`, `find_paths`, `read_entry_bytes`, `diff_tree_roots`, `unified_diff_path`, bounded `grep_tree`, and default client-side `is_peer_secret_path` redaction), refs, bounded traversal, log/undo, byte-budgeted LRU GC (`FEANORFS_MAX_CACHE_BYTES`, 512 MiB default, protecting live refs), latest accepted reachability closure.
+  - `objects/`, `prepared_tree.rs`, `snapshot.rs`, `snapshot_diff.rs`, `traversal.rs`, `history.rs`, `object_gc.rs`, `upload_registry.rs` — encrypted CAS objects (plus `O(depth)` checkout-free `resolve_path`, `list_dir`, `find_paths`, `read_entry_bytes`, `diff_tree_roots`, `unified_diff_path`, bounded `grep_tree`, and default client-side `is_peer_secret_path` redaction), refs, bounded traversal, log/undo, byte-budgeted LRU GC (`FEANORFS_MAX_CACHE_BYTES`, 512 MiB default, protecting live refs), latest accepted reachability closure.
   - `sync_pass/` — sync orchestration, negotiation, verified downloads, staged materializer with rollback and crash journal.
   - `large_file.rs` — 8 MiB AEAD chunks plus authenticated manifests.
   - `local/`, `state/`, `disk.rs`, `workspace_read.rs`, `workspace_layout/`, `workspace_state_registry.rs` — `ClientDb` over `local_state.json` + incremental `local_state.wal`, scanning, descriptor-anchored reads, `measure_disk_usage` & `deduplicate_local_blobs` (linking local/hub blobs without mutating hub blobs), workspace-state identity, leases, and retirement.
   - `agent/` — spawn, land, refresh, hibernate/idle pruning, proposals, continuous leases (`continuous.rs`), runner lifecycle (`runner/`).
-  - `conflicts.rs`, `conflict_artifacts.rs`, `tree_reconcile.rs` — conflict gate, artifacts, identity sidecars.
+  - `conflicts/`, `conflict_artifacts.rs`, `tree_reconcile.rs` — conflict gate, artifacts, identity sidecars.
   - `messages.rs`, `signal_index.rs`, `fleet.rs` — `ffmsg1` send/inbox (resolves `cap:<capability>` recipients and validates foreign `about_workspace` snapshots by shape only), cached walked snapshots (never authority), and private atomic fleet state (`peers.json`, `fleet-manifest.json`, `peer-events.json`, `presence.json` with `PathPresenceOverlap`/`check_path_presence_overlap`) plus `com.feanorfs.fleet` OS/file secret indirection (32 KiB peer secret bound).
   - `work/` — `ffwork1` reducer, actions, and `orchestrator/work-state.json` projection.
   - `integrator/` — `ffint1` dispatcher state machine, offers seen by candidates, typed candidate replies, owner designation, conflict materialization.
@@ -21,7 +21,7 @@ Embeddable Rust engine (`feanorfs-agent-core`) for snapshot sync, agent workspac
   - `coordination.rs` — pure lifecycle derivation (`agent next`, `--wait`), edit guard, capability roster and `ffcap1` announcements, `agent_identity`.
   - `claim.rs` — one-call protocol: `claim_scope` (propose + wait), `finish_work` (wait for landing, settle + complete), `coordinate_pass` (auto-accept non-overlapping scope); pure policies `claim_covered` and `auto_decisions`.
   - `git_baseline.rs` — read-only `.git/HEAD` baseline and `ffbase1` mismatch detection.
-  - `api.rs`, `hub.rs` + `hub/`, `hub_state/`, `tunnel.rs`, `mesh/`, `head.rs` — transports, embedded hub, opaque relay, mesh dialing/NAT/STUN/QUIC, bounded head waits.
+  - `api/`, `hub.rs` + `hub/`, `hub_state/`, `tunnel.rs`, `mesh/`, `head.rs` — transports, embedded hub, opaque relay, mesh dialing/NAT/STUN/QUIC, bounded head waits.
   - `ctx.rs`, `crypto.rs`, `fs_util.rs`, `durable.rs`, `lock.rs`, `paths.rs` — shared helpers; path helpers live in `paths.rs` to avoid agent ↔ conflicts cycles.
 
 ## Local Contracts

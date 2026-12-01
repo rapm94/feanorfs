@@ -1,7 +1,6 @@
 use anyhow::Context as _;
 use feanorfs_client::{
-    list_recent_workspaces, load_config, load_global_config, save_global_config_secure, summary,
-    unregister_workspace, ApiClient, GlobalConfig,
+    list_recent_workspaces, load_config, load_global_config, summary, unregister_workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -9,10 +8,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use super::super::util::{
-    acquire_token, copy_to_clipboard, initialize_local_mirror, initialize_new_mirror,
-    invite_from_config, join_from_invite, link_existing_mirror, output_json, print_invite,
-    probe_server_auth, read_password_hidden, resolve_server_url, truncate_password_for_display,
-    HubConnection,
+    copy_to_clipboard, invite_from_config, output_json, print_invite, truncate_password_for_display,
 };
 
 #[derive(Debug, Serialize)]
@@ -199,131 +195,6 @@ pub(super) fn run_stop(
     println!("Open this folder and run `feanorfs start` to resume.");
     println!("Remote encrypted snapshots and any private hub were left unchanged.");
     Ok(())
-}
-
-pub(super) async fn run_setup(
-    current_dir: &Path,
-    workspace: String,
-    server_url: Option<String>,
-    encryption_key: Option<String>,
-    server_token: Option<String>,
-    lan: bool,
-    local: bool,
-) -> anyhow::Result<()> {
-    if local {
-        return initialize_local_mirror(current_dir, workspace, encryption_key).await;
-    }
-    let url = match server_url {
-        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
-        Some(u) => format!("https://{u}"),
-        None => resolve_server_url(None, lan)?,
-    };
-    let final_token = acquire_token(&url, server_token).await?;
-    initialize_new_mirror(
-        current_dir,
-        workspace,
-        encryption_key,
-        HubConnection {
-            url,
-            token: final_token,
-            tls_ca_pem: None,
-            relay: None,
-            mesh: None,
-        },
-        true,
-        false,
-    )
-    .await
-}
-
-pub(super) async fn run_attach(
-    current_dir: &Path,
-    workspace: String,
-    encryption_key: String,
-    server_url: Option<String>,
-    server_token: Option<String>,
-    lan: bool,
-) -> anyhow::Result<()> {
-    let url = match server_url {
-        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
-        Some(u) => format!("https://{u}"),
-        None => resolve_server_url(None, lan)?,
-    };
-    link_existing_mirror(
-        current_dir,
-        workspace,
-        encryption_key,
-        HubConnection {
-            url,
-            token: server_token,
-            tls_ca_pem: None,
-            relay: None,
-            mesh: None,
-        },
-        false,
-        false,
-    )
-    .await
-}
-
-pub(super) async fn run_connect(
-    url: Option<String>,
-    token: Option<String>,
-    lan: bool,
-) -> anyhow::Result<()> {
-    let server_url = resolve_server_url(url, lan)?;
-    let final_token = match token {
-        Some(t) => Some(t),
-        None => match probe_server_auth(&server_url).await {
-            Ok(true) => Some(read_password_hidden("Server requires a token: ")?),
-            Ok(false) => None,
-            Err(e) => {
-                tracing::warn!(
-                    "Server auth probe failed for {}: {:?}. Saving without token.",
-                    server_url,
-                    e
-                );
-                None
-            }
-        },
-    };
-    let global = GlobalConfig {
-        server_url: server_url.clone(),
-        server_password: final_token.clone(),
-        tls_ca_pem: None,
-        relay: None,
-        mesh: None,
-    };
-    save_global_config_secure(&global)?;
-    println!("Connected to FeanorFS server at {server_url}");
-    if final_token.is_some() {
-        println!("  Server token: saved");
-    }
-    println!("\nNow run: feanorfs start");
-    Ok(())
-}
-
-pub(super) async fn run_join_interactive(current_dir: &Path, lan: bool) -> anyhow::Result<()> {
-    use std::io::{IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        anyhow::bail!("No invite provided. Pass fnr1-… or run: feanorfs start fnr1-…");
-    }
-    if lan {
-        let url = resolve_server_url(None, true)?;
-        println!("Discovered server at {url}. Paste an fnr1-… invite from the host machine.");
-    } else {
-        println!("Paste the fnr1-… invite from the host machine.");
-        println!("For LAN discovery, re-run with: feanorfs start --lan");
-    }
-    print!("Invite: ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let token = line.trim();
-    if token.is_empty() {
-        anyhow::bail!("No invite provided.");
-    }
-    join_from_invite(current_dir, token, true, false).await
 }
 
 pub(super) fn run_config(current_dir: &Path, show_key: bool) -> anyhow::Result<()> {
@@ -1260,35 +1131,6 @@ async fn probe_opaque_relay(
     tokio::time::timeout(std::time::Duration::from_secs(6), api.get_workspaces())
         .await
         .context("opaque relay probe timed out")??;
-    Ok(())
-}
-
-pub(super) async fn run_workspaces(
-    current_dir: &Path,
-    json: bool,
-    server_url: Option<String>,
-) -> anyhow::Result<()> {
-    let (url, srv_pass) = if let Some(u) = server_url {
-        (u, None)
-    } else {
-        let config = load_config(current_dir)?;
-        (config.server_url, config.server_password)
-    };
-    let api = ApiClient::new(&url, srv_pass.as_deref());
-    if !json {
-        println!("Querying workspaces from server at {url}...");
-    }
-    let workspaces = api.get_workspaces().await?;
-    if json {
-        output_json(&workspaces)?;
-    } else if workspaces.is_empty() {
-        println!("No active workspaces found on the server.");
-    } else {
-        println!("\nActive Workspaces:");
-        for w in workspaces {
-            println!("  * {w}");
-        }
-    }
     Ok(())
 }
 

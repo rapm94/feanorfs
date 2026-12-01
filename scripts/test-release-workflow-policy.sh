@@ -13,6 +13,19 @@ require_text() {
     grep -F -- "$text" "$file" >/dev/null || fail "$file is missing: $text"
 }
 
+# Assert that a specific job block contains the given text.
+require_job_text() {
+    file=$1
+    job=$2
+    text=$3
+    awk -v job="$job" -v text="$text" '
+        $0 ~ "^  " job ":$" { inside = 1; next }
+        inside && /^  [A-Za-z0-9_-]+:$/ { inside = 0 }
+        inside && index($0, text) { found = 1 }
+        END { exit !found }
+    ' "$file" || fail "$file job $job is missing: $text"
+}
+
 for workflow in \
     .github/workflows/desktop-release.yml \
     .github/workflows/tray-release.yml; do
@@ -88,6 +101,32 @@ for workflow in \
         fail "$workflow relies on GitHub's lagging status index"
     fi
 done
+
+unsigned=.github/workflows/unsigned-desktop-release.yml
+if grep -F -- '--clobber' "$unsigned" >/dev/null; then
+    fail "$unsigned must fail closed instead of overwriting existing release assets"
+fi
+if grep -F -- 'toolchain: stable' "$unsigned" >/dev/null; then
+    fail "$unsigned must pin the tested Rust toolchain"
+fi
+test "$(grep -Fc 'toolchain: 1.88.0' "$unsigned")" -eq 2 || \
+    fail "$unsigned must pin toolchain 1.88.0 in both build and publish jobs"
+test "$(grep -Fc 'bash upload-guard/check-unsigned-release.sh' "$unsigned")" -eq 2 || \
+    fail "$unsigned must revalidate the upload guard before each publish job uploads"
+
+desktop=.github/workflows/desktop-release.yml
+require_job_text "$desktop" build-windows 'git rev-parse HEAD'
+require_job_text "$desktop" sign-publish-windows 'git rev-parse HEAD'
+smoke_line="$(grep -nF 'Smoke signed Windows installer' "$desktop" | cut -d: -f1)"
+evidence_line="$(grep -nF 'installer-smoke status=Passed' "$desktop" | cut -d: -f1)"
+attest_line="$(grep -nF 'Attest Windows release assets' "$desktop" | cut -d: -f1)"
+test -n "$smoke_line" && test -n "$evidence_line" && test -n "$attest_line" && \
+    test "$smoke_line" -lt "$evidence_line" && test "$evidence_line" -lt "$attest_line" || \
+    fail "$desktop must smoke the signed installer before writing evidence and attesting"
+
+if grep -F -- 'StringChangeEx' scripts/windows-installer.iss >/dev/null; then
+    fail 'scripts/windows-installer.iss must remove exact PATH segments instead of substring edits'
+fi
 
 relay=.github/workflows/relay-image.yml
 release_ready_line="$(grep -nF 'if [ "$ready" != true ]; then' "$relay" | cut -d: -f1)"

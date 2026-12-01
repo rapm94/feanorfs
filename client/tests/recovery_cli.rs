@@ -2,7 +2,7 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_sync, ClientDb, Config};
+use feanorfs_client::Config;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -44,9 +44,10 @@ async fn encrypted_kit_restores_through_real_start_without_secret_arguments() {
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("hello.txt"), b"encrypted recovery payload").unwrap();
 
-    let setup = Command::new(env!("CARGO_BIN_EXE_feanorfs"))
+    let started = Command::new(env!("CARGO_BIN_EXE_feanorfs"))
         .args([
-            std::ffi::OsStr::new("setup"),
+            std::ffi::OsStr::new("start"),
+            std::ffi::OsStr::new("--no-watch"),
             std::ffi::OsStr::new("--workspace"),
             std::ffi::OsStr::new("fsw1-recovery-integration"),
             std::ffi::OsStr::new("--encryption-key"),
@@ -61,26 +62,15 @@ async fn encrypted_kit_restores_through_real_start_without_secret_arguments() {
         .output()
         .unwrap();
     assert!(
-        setup.status.success(),
-        "setup failed: {}",
-        String::from_utf8_lossy(&setup.stderr)
+        started.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
     );
     let state = home
         .join(".feanorfs/workspaces")
         .join(feanorfs_agent_core::workspace_state_id(&source).unwrap());
     let config: Config =
         serde_json::from_slice(&std::fs::read(state.join("config.json")).unwrap()).unwrap();
-    let db = ClientDb::new(&state).await.unwrap();
-    do_sync(
-        &server.api,
-        &db,
-        &source,
-        &config.workspace_id,
-        config.encryption_password.as_deref(),
-        false,
-    )
-    .await
-    .unwrap();
 
     let export_args = [
         std::ffi::OsStr::new("recovery"),

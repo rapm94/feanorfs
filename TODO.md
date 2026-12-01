@@ -123,17 +123,27 @@ before editing; false positives and compatibility constraints need evidence.
   stops only the direct child. All 173+ common unit tests pass and common/tray
   Clippy pass with warnings denied. No native Windows runtime verification is
   claimed.
-- [ ] Revalidate/fix staged desktop release evidence ordering, Windows checkout,
+- [x] Revalidate/fix staged desktop release evidence ordering, Windows checkout,
   unsigned release provenance/overwrite policy, and installer PATH removal.
+  `scripts/windows-installer.iss` now edits `HKCU\Environment\Path` by exact
+  normalized semicolon-delimited segments instead of `StringChangeEx`;
+  `.github/workflows/desktop-release.yml` asserts `git rev-parse HEAD` in both
+  Windows jobs and runs `Smoke signed Windows installer` before finalizing and
+  attesting `FeanorFS-windows-x86_64.verification.txt`; `.github/workflows/unsigned-desktop-release.yml`
+  pins Rust `1.88.0`, runs `upload-guard/check-unsigned-release.sh` in both
+  publish jobs, checks `HEAD`, and drops `--clobber`. `test-release-workflow-policy.sh`,
+  `actionlint`, and `shellcheck` pass locally; live Inno Setup / Windows execution
+  still waits on Windows CI.
   Zig example finding is resolved: sentinel-terminated fopen path; checked
   fputs/fclose before land. Independent review approved; Zig 0.16 build and
   isolated local-hub run verified exact task.txt bytes and zig1 cleanup.
 - [ ] Run final formatting, Clippy, cross-crate tests, independent review, and
   platform acceptance. Server GC cooperative `watch` shutdown, aggregate-only
   GC logs, and deterministic `waiting_count()` waiter sync landed (95 server
-  lib + 4 integration tests pass). Mesh compiler warnings and cross-platform /
-  native CI acceptance remain pending; do not treat local macOS runs as final
-  cross-platform release proof.
+  lib + 4 integration tests pass). Mesh compiler warnings are resolved (`0`
+  warnings under `cargo clippy --workspace --all-targets --locked -- -D warnings`);
+  cross-platform / native CI acceptance remain pending; do not treat local macOS
+  runs as final cross-platform release proof.
 - [x] Refresh the supervised hub after a TLS leaf change (minor, accepted,
   from review S18): supervisor now watches `tls/server-cert.pem`
   (`HubTlsLeafStamp`) alongside `relay.json`/`listen-port`, and `refresh_installation`
@@ -280,7 +290,7 @@ repair re-uploads hash-verified cached ciphertext; live two-machine evidence in
   a reset, so `connection_dropped` never retries it. Check whether a hub that
   answers 503 before reading the body makes Windows clients wait the same way.
 - [ ] Re-enable `uploads_retry_a_dropped_connection_but_not_an_unreachable_hub`
-  on Windows (its `cfg_attr(windows, ignore)` in `agent-core/src/api.rs`).
+  on Windows (its `cfg_attr(windows, ignore)` in `agent-core/src/api/tests.rs`).
 
 Acceptance: the test passes on `windows-latest` without the ignore, and a
 Windows client retries a dropped upload within the 11.15 s busy-retry bound.
