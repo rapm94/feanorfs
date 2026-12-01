@@ -92,6 +92,7 @@ rcgen = { version = "0.14.8", features = ["x509-parser", "zeroize"] }
 x509-parser = { version = "0.18.1", features = ["verify"] }
 keyring = "4.1.5"
 windows-sys = "0.61"
+psychoscript = "0.1.3"
 
 [profile.release]
 strip = true

@@ -19,6 +19,10 @@ path = "src/main.rs"
 name = "feanorfs_client"
 path = "src/lib.rs"
 
+[features]
+default = ["code-mode"]
+code-mode = ["dep:psychoscript"]
+
 [dependencies]
 feanorfs-common = { workspace = true }
 feanorfs-server = { workspace = true }
@@ -61,6 +65,7 @@ if-addrs = { workspace = true }
 zeroize = { workspace = true }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
+psychoscript = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }
