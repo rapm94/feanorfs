@@ -2,10 +2,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+#[cfg(unix)]
+use super::super::scan_local_directory_with_symlinks;
 use super::super::walker::CACHEDIR_TAG_SIGNATURE;
 use super::super::{
-    build_workspace_walker, scan_local_directory, scan_local_directory_with_policy,
-    scan_local_directory_with_symlinks, ClientDb,
+    build_workspace_walker, scan_local_directory, scan_local_directory_with_policy, ClientDb,
 };
 
 fn walked_files(root: &Path) -> HashSet<String> {

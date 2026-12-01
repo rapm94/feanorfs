@@ -173,6 +173,9 @@ pub fn save_config(base_path: &Path, config: &Config) -> Result<()> {
         )?;
         return Ok(());
     }
+    if credentials::existing_value_unchanged(&path, &serde_json::to_value(config)?) {
+        return Ok(());
+    }
     let content = serde_json::to_string_pretty(config)?;
     write_private_json(&path, &content)
 }

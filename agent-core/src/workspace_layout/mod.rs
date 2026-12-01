@@ -6,10 +6,13 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(unix, test))]
+#[allow(unused_imports)]
+pub(crate) use identity::unix_weak_identity;
 pub use identity::workspace_state_id;
 #[allow(unused_imports)]
 pub(crate) use identity::{
-    canonical_workspace, current_workspace_identity, read_workspace_identity, unix_weak_identity,
+    canonical_workspace, current_workspace_identity, read_workspace_identity,
     workspace_identity_matches, WorkspaceIdentity,
 };
 pub use migration::ensure_workspace_state;

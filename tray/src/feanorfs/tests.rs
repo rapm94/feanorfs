@@ -1,10 +1,16 @@
 use super::*;
-use feanorfs_common::tray_contract::{SetupRecovery, SetupResult, SetupStage, TrayStatusResult};
+#[cfg(unix)]
+use feanorfs_common::tray_contract::TrayStatusResult;
+use feanorfs_common::tray_contract::{SetupRecovery, SetupResult, SetupStage};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -334,6 +340,7 @@ fn canceling_pairing_stops_the_child_without_an_error() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 const JOIN_PREVIEW_JSON: &str = r#"{"event":"join_preview","preview":{"local_only":{"count":0,"examples":[]},"remote_only":{"count":0,"examples":[]},"same":{"count":0,"examples":[]},"conflicts":{"count":0,"examples":[]},"large_files":{"count":0,"examples":[]},"ignore_policy_known":true,"ignore_policy_differs":false}}"#;
 
 #[cfg(unix)]

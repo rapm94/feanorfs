@@ -2,6 +2,7 @@ use anyhow::{bail, Context as _, Result};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::UNIX_EPOCH;
 
 pub(crate) fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
@@ -93,6 +94,7 @@ pub(super) fn revalidate_workspace_identity(
 /// a deleted-and-recreated folder may reuse the inode, so same-path
 /// replacement detection is best-effort there. The `-weak` marker makes that
 /// limitation explicit in the recorded identity.
+#[cfg(any(unix, test))]
 pub(crate) fn unix_weak_identity(dev: u64, ino: u64) -> String {
     format!("unix-weak:{dev}:{ino}")
 }
@@ -201,7 +203,7 @@ pub(crate) fn current_workspace_identity(workspace: &Path) -> Result<Option<Work
     }
     #[cfg(windows)]
     {
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true);
         {
             use std::os::windows::fs::OpenOptionsExt as _;

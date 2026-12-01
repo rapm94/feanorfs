@@ -252,7 +252,31 @@ fn redact_and_mark(value: &mut Value, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn existing_value_unchanged(path: &Path, expected: &Value) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(existing) = serde_json::from_str::<Value>(&content) else {
+        return false;
+    };
+    if &existing != expected {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o600)
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 fn write_value(path: &Path, value: &Value) -> Result<()> {
+    // Resuming an unchanged config must not rewrite bytes on disk just because
+    // a dependency toggled `serde_json/preserve_order` key ordering.
+    if existing_value_unchanged(path, value) {
+        return Ok(());
+    }
     let content = Zeroizing::new(serde_json::to_string_pretty(value)?);
     write_private_json(path, &content)
 }

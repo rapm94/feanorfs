@@ -315,6 +315,8 @@ pub(crate) fn portable_mode(metadata: &std::fs::Metadata) -> u32 {
             return feanorfs_common::EXECUTABLE_MODE;
         }
     }
+    #[cfg(not(unix))]
+    let _ = metadata;
     0
 }
 

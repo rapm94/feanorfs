@@ -23,6 +23,8 @@ use super::materialize::unix::{
     remove_recovered_publication_no_follow, restore_backup_no_follow, unlink_regular_at,
     BackupRecoveryState,
 };
+#[cfg(not(windows))]
+use super::materialize::validate_worktree_ancestors;
 #[cfg(windows)]
 use super::materialize::windows::{
     classify_windows_publication_recovery, derive_windows_restore_ancestors,
@@ -31,8 +33,8 @@ use super::materialize::windows::{
 };
 use super::materialize::{
     fingerprint_local_path, materialization_mode_matches, portable_mode, sync_directory,
-    validate_worktree_ancestors, JournalDownload, MaterializationAnchors, MaterializationBackup,
-    MaterializationDirectoryProof, MaterializationJournal, PublishedDownload,
+    JournalDownload, MaterializationAnchors, MaterializationBackup, MaterializationDirectoryProof,
+    MaterializationJournal, PublishedDownload,
 };
 #[cfg(all(not(unix), not(windows)))]
 use super::materialize::{remove_empty_destination_tree, sync_directory_chain, sync_file};
@@ -630,6 +632,8 @@ pub(crate) async fn rollback_materialization(
 ) -> Result<()> {
     #[cfg(not(windows))]
     let _ = (stage, original_paths);
+    #[cfg(not(unix))]
+    let _ = anchors;
     #[cfg(windows)]
     let recreate_ancestors = derive_windows_restore_ancestors(original_paths, downloads)?;
     for published in published.into_iter().rev() {

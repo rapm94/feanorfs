@@ -652,27 +652,39 @@ fn watch_all_heartbeat_digest_tracks_workspace_state() {
 }
 
 #[test]
-fn tls_leaf_stamp_tracks_a_refreshed_server_certificate() {
+fn tls_trust_stamp_ignores_the_leaf_the_hub_rewrites_on_every_start() {
     let dir = tempfile::tempdir().unwrap();
     let tls = dir.path().join("tls");
     std::fs::create_dir_all(&tls).unwrap();
     assert_eq!(
-        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()),
+        super::super::r#loop::hub_tls_trust_stamp_at(dir.path()),
         None
     );
 
-    let leaf = tls.join("server-cert.pem");
-    std::fs::write(&leaf, b"first-leaf").unwrap();
-    let first =
-        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()).expect("leaf stamp after refresh");
+    let ca = tls.join("ca-cert.pem");
+    std::fs::write(&ca, b"private-ca").unwrap();
+    let trust =
+        super::super::r#loop::hub_tls_trust_stamp_at(dir.path()).expect("trust stamp after setup");
 
-    // Even when the filesystem timestamp quantum collapses both writes into
-    // one mtime, the size component still proves the leaf changed and the
-    // supervisor restarts the hub worker.
-    std::fs::write(&leaf, b"second-leaf-with-more-bytes").unwrap();
-    let second =
-        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()).expect("leaf stamp after replace");
-    assert_ne!(first, second);
+    // `run_http_server` issues a brand-new leaf (fresh key, different bytes) on
+    // every hub worker start. Treating that as an external change made the
+    // supervisor kill the hub it had just spawned, forever, so the automatic
+    // hub never became ready. The leaf must never move the restart input.
+    let leaf = tls.join("server-cert.pem");
+    for leaf_bytes in [b"first-leaf".as_slice(), b"second-leaf-with-more-bytes"] {
+        std::fs::write(&leaf, leaf_bytes).unwrap();
+        assert_eq!(
+            super::super::r#loop::hub_tls_trust_stamp_at(dir.path()),
+            Some(trust)
+        );
+    }
+
+    // Only a real trust-anchor replacement restarts the hub worker.
+    std::fs::write(&ca, b"rotated-private-ca").unwrap();
+    assert_ne!(
+        super::super::r#loop::hub_tls_trust_stamp_at(dir.path()),
+        Some(trust)
+    );
 }
 
 #[test]
