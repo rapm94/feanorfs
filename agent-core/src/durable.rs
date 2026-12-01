@@ -196,6 +196,44 @@ pub fn open_lock_exclusive(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(test)]
+pub(crate) fn check_pre_commit_fault() -> Result<()> {
+    let fail = TEST_ATOMIC_FAULTS.with(|f| f.borrow().fail_before_commit);
+    if fail {
+        bail!("injected pre-commit fault for testing");
+    }
+    Ok(())
+}
+
+pub(crate) fn check_post_commit_fault(path: &Path) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(parent) = path.parent() {
+        let marker = parent.join("test-atomic-post-commit-fault");
+        if path
+            .file_name()
+            .is_some_and(|name| name == "local_state.json" || name == "local_state.wal")
+            && marker.exists()
+        {
+            let _ = fs::remove_file(marker);
+            return Err(durability_uncertain(parent, "injected debug fault"));
+        }
+    }
+
+    #[cfg(test)]
+    {
+        let fail = TEST_ATOMIC_FAULTS.with(|f| f.borrow().fail_after_commit);
+        if fail {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            return Err(durability_uncertain(parent, "injected fault"));
+        }
+    }
+
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = path;
+
+    Ok(())
+}
+
 /// Stream a replacement into an [`AtomicWriteFile`] and commit it with the
 /// given [`AtomicWritePolicy`] and the fault-injection semantics described in
 /// the module docs.
@@ -216,36 +254,11 @@ where
     write(&mut awf)?;
 
     #[cfg(test)]
-    {
-        let fail = TEST_ATOMIC_FAULTS.with(|f| f.borrow().fail_before_commit);
-        if fail {
-            return Err(anyhow::anyhow!("injected pre-commit fault for testing"));
-        }
-    }
+    check_pre_commit_fault()?;
 
     awf.commit().context("commit atomic write")?;
 
-    #[cfg(debug_assertions)]
-    if let Some(parent) = path.parent() {
-        let marker = parent.join("test-atomic-post-commit-fault");
-        if path
-            .file_name()
-            .is_some_and(|name| name == "local_state.json")
-            && marker.exists()
-        {
-            let _ = fs::remove_file(marker);
-            return Err(durability_uncertain(parent, "injected debug fault"));
-        }
-    }
-
-    #[cfg(test)]
-    {
-        let fail = TEST_ATOMIC_FAULTS.with(|f| f.borrow().fail_after_commit);
-        if fail {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            return Err(durability_uncertain(parent, "injected fault"));
-        }
-    }
+    check_post_commit_fault(path)?;
 
     if policy == AtomicWritePolicy::CrashDurableReplacement {
         if let Some(parent) = path.parent() {

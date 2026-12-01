@@ -275,11 +275,55 @@ fn clone_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clone_directory(_source: &Path, _destination: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "directory copy-on-write cloning needs APFS",
-    ))
+fn clone_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    clone_directory_with(source, destination, |source, destination| {
+        reflink::reflink(source, destination)
+    })
+}
+
+/// Recursive reflink mirror for platforms without a directory-level clone.
+///
+/// Split out from [`clone_directory`] so the traversal and cleanup behavior is
+/// testable on every host. It is fail-soft at the directory level: the first
+/// clone error removes the partial destination and returns, so seeding never
+/// degrades into a byte copy of `node_modules/` or `target/`.
+#[cfg(any(not(target_os = "macos"), test))]
+fn clone_directory_with(
+    source: &Path,
+    destination: &Path,
+    clone_file: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Never clean up a destination this helper did not create.
+    std::fs::create_dir(destination)?;
+    let result = clone_directory_contents(source, destination, &clone_file);
+    if result.is_err() {
+        let _ = remove_directory_if_present(destination);
+    }
+    result
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn clone_directory_contents(
+    source: &Path,
+    destination: &Path,
+    clone_file: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source = entry.path();
+        let file_type = std::fs::symlink_metadata(&source)?.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        let destination = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            std::fs::create_dir(&destination)?;
+            clone_directory_contents(&source, &destination, clone_file)?;
+        } else if file_type.is_file() {
+            clone_file(&source, &destination)?;
+        }
+    }
+    Ok(())
 }
 
 /// Make every copied file durable before the agent base ref can name it.
@@ -683,6 +727,67 @@ mod tests {
             );
         }
         assert!(!seed_caches_disabled(None));
+    }
+
+    #[test]
+    fn reflink_directory_clone_mirrors_files_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("top.txt"), b"top").unwrap();
+        std::fs::write(source.join("nested/item.txt"), b"item").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source.join("top.txt"), source.join("link.txt")).unwrap();
+
+        let destination = dir.path().join("clone");
+        clone_directory_with(&source, &destination, |source, destination| {
+            std::fs::copy(source, destination).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(destination.join("top.txt")).unwrap(), b"top");
+        assert_eq!(
+            std::fs::read(destination.join("nested/item.txt")).unwrap(),
+            b"item"
+        );
+        #[cfg(unix)]
+        assert!(
+            !destination.join("link.txt").exists(),
+            "symlinks are never followed or recreated"
+        );
+
+        let failed = dir.path().join("failed");
+        let calls = std::cell::Cell::new(0);
+        let error = clone_directory_with(&source, &failed, |source, _destination| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("reflink unsupported for {}", source.display()),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(
+            calls.get(),
+            1,
+            "the first clone error stops the whole mirror"
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            !failed.exists(),
+            "a failed mirror is removed instead of falling back to a byte copy"
+        );
+
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"keep").unwrap();
+        assert!(
+            clone_directory_with(&source, &occupied, |_, _| Ok(())).is_err(),
+            "an existing destination is never reused"
+        );
+        assert_eq!(
+            std::fs::read(occupied.join("keep")).unwrap(),
+            b"keep",
+            "an existing destination is never deleted"
+        );
     }
 
     #[tokio::test]

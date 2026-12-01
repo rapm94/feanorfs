@@ -4,12 +4,13 @@ use feanorfs_client::{
     check_agent, clean_agent, invalidate_agent_cache, land_agent, list_agents, load_config,
     refresh_agent_with_options, spawn_agent, AgentCleanResult, AgentInboxQuery, AgentListEntry,
     AgentListOfflineResult, AgentListResult, AgentMessageInput, AgentMessageKind, ApiClient,
-    ClientDb, RefreshOptions, SpawnResult,
+    ClientDb, Config, RefreshOptions, SpawnResult,
 };
 use feanorfs_common::{
     encode_flow_signal, FlowSignalKind, FlowSignalProfile, PeerDirection, PresenceEntry,
     FLEET_DEFAULT_PRESENCE_TTL_MS,
 };
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -807,13 +808,93 @@ fn flow_targets(state_dir: &Path, downstream: bool, upstream: bool) -> anyhow::R
     Ok(targets)
 }
 
+/// Fleet service alias that designates a dedicated signal workspace.
+const FLEET_SIGNAL_ALIAS: &str = "fleet-signal";
+
+/// The subset of the persisted `PeerConnection` needed to reach the dedicated
+/// fleet-signal workspace; the rest of the secret stays unread.
+#[derive(Deserialize)]
+struct SignalPeerConnection {
+    config: Config,
+    #[serde(default)]
+    base: Option<PathBuf>,
+}
+
+/// Resolves the dedicated `fleet-signal` workspace config and optional base path
+/// when the local manifest declares the service and its peer secret is a
+/// usable connection.
+fn signal_workspace_config(state_dir: &Path) -> Option<(Config, Option<PathBuf>)> {
+    let manifest = feanorfs_agent_core::fleet::load_fleet_manifest(state_dir).ok()?;
+    if !manifest
+        .services
+        .iter()
+        .any(|service| service.alias == FLEET_SIGNAL_ALIAS)
+    {
+        return None;
+    }
+    let secret =
+        feanorfs_agent_core::fleet::load_peer_secret(state_dir, FLEET_SIGNAL_ALIAS).ok()??;
+    serde_json::from_str::<SignalPeerConnection>(&secret)
+        .ok()
+        .map(|connection| (connection.config, connection.base))
+}
+
+/// Tags `about_workspace` with the local workspace ID when a dedicated
+/// `fleet-signal` workspace carries a local `--about` snapshot reference.
+fn notify_about_workspace(
+    explicit: Option<&str>,
+    has_about: bool,
+    using_signal_workspace: bool,
+    local_workspace_id: &str,
+) -> Option<String> {
+    if let Some(workspace) = explicit {
+        return Some(workspace.to_string());
+    }
+    if using_signal_workspace && has_about {
+        return Some(local_workspace_id.to_string());
+    }
+    None
+}
+
+/// Canonicalizes validated presence paths: forward slashes, sorted, deduped.
+fn canonical_presence_paths(paths: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut canonical = Vec::with_capacity(paths.len());
+    for path in paths {
+        let normalized = feanorfs_common::normalize_path(path);
+        if !feanorfs_common::is_safe_rel_path(&normalized) {
+            anyhow::bail!("presence path {path:?} is not a safe workspace-relative path");
+        }
+        canonical.push(normalized);
+    }
+    canonical.sort();
+    canonical.dedup();
+    Ok(canonical)
+}
+
+fn summarize_paths(paths: &[String], limit: usize) -> String {
+    let mut shown: Vec<String> = paths
+        .iter()
+        .take(limit)
+        .map(|path| terminal_line(path))
+        .collect();
+    if paths.len() > limit {
+        shown.push(format!("+{} more", paths.len() - limit));
+    }
+    shown.join(", ")
+}
+
 async fn run_agent_notify(current_dir: &Path, json: bool, args: NotifyArgs) -> anyhow::Result<()> {
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let db = crate::open_client_db(&control_root).await?;
-    let api = crate::open_api_client(&control_root, &config).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let signal_config = signal_workspace_config(&state);
+    let (transport_root, transport) = match signal_config.as_ref() {
+        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
+        None => (control_root.as_path(), &config),
+    };
+    let db = crate::open_client_db(transport_root).await?;
+    let api = crate::open_api_client(transport_root, transport).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
     let sender = agent_sender(None);
     let profile = FlowSignalProfile {
         kind: FlowSignalKind::Notify,
@@ -823,7 +904,14 @@ async fn run_agent_notify(current_dir: &Path, json: bool, args: NotifyArgs) -> a
         about_snapshot: args.about,
         detail: None,
         ttl_ms: None,
+        paths: Vec::new(),
     };
+    let about_workspace = notify_about_workspace(
+        args.about_workspace.as_deref(),
+        profile.about_snapshot.is_some(),
+        signal_config.is_some(),
+        &config.workspace_id,
+    );
     let body = encode_flow_signal(&profile)?;
     let mut sent = Vec::new();
     for to in flow_targets(&state, args.downstream, args.upstream)? {
@@ -835,7 +923,7 @@ async fn run_agent_notify(current_dir: &Path, json: bool, args: NotifyArgs) -> a
                     kind: AgentMessageKind::Status,
                     body: body.clone(),
                     about_snapshot: profile.about_snapshot.clone(),
-                    about_workspace: args.about_workspace.clone(),
+                    about_workspace: about_workspace.clone(),
                     reply_to: None,
                     from: Some(sender.clone()),
                 },
@@ -858,9 +946,14 @@ async fn run_agent_ask(current_dir: &Path, json: bool, args: AskArgs) -> anyhow:
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let db = crate::open_client_db(&control_root).await?;
-    let api = crate::open_api_client(&control_root, &config).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let signal_config = signal_workspace_config(&state);
+    let (transport_root, transport) = match signal_config.as_ref() {
+        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
+        None => (control_root.as_path(), &config),
+    };
+    let db = crate::open_client_db(transport_root).await?;
+    let api = crate::open_api_client(transport_root, transport).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
     let sender = agent_sender(None);
     if args.target.is_some() && (args.upstream || args.downstream) {
         anyhow::bail!("pass a target alias or --upstream/--downstream, not both");
@@ -880,6 +973,7 @@ async fn run_agent_ask(current_dir: &Path, json: bool, args: AskArgs) -> anyhow:
             about_snapshot: None,
             detail: Some(args.question.clone()),
             ttl_ms: None,
+            paths: Vec::new(),
         };
         let body = encode_flow_signal(&profile)?;
         sent.push(
@@ -965,30 +1059,38 @@ async fn run_agent_presence(
             println!("No active fleet presence.");
         } else {
             for entry in &entries {
+                let touched = if entry.paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", summarize_paths(&entry.paths, 3))
+                };
                 println!(
-                    "{} @ {} (expires in {}s)",
+                    "{} @ {} (expires in {}s){}",
                     terminal_line(&entry.alias),
                     terminal_line(&entry.workspace),
-                    (entry.expires_at_ms() - now).max(0) / 1000
+                    (entry.expires_at_ms() - now).max(0) / 1000,
+                    touched
                 );
             }
         }
         return Ok(());
     }
-    for path in &paths {
-        if !feanorfs_common::is_safe_rel_path(path) {
-            anyhow::bail!("presence path {path:?} is not a safe workspace-relative path");
-        }
-    }
-    let db = crate::open_client_db(&control_root).await?;
-    let api = crate::open_api_client(&control_root, &config).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, &control_root, &config)?;
+    let touch_paths = canonical_presence_paths(&paths)?;
+    let signal_config = signal_workspace_config(&state);
+    let (transport_root, transport) = match signal_config.as_ref() {
+        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
+        None => (control_root.as_path(), &config),
+    };
+    let db = crate::open_client_db(transport_root).await?;
+    let api = crate::open_api_client(transport_root, transport).await?;
+    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
     let sender = agent_sender(None);
     let entry = PresenceEntry {
         alias: sender.clone(),
         workspace: config.workspace_id.clone(),
         heartbeat_ms: now,
         ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+        paths: touch_paths.clone(),
     };
     let snapshot = feanorfs_agent_core::fleet::update_presence(&state, entry, now)?;
     let profile = FlowSignalProfile {
@@ -999,6 +1101,7 @@ async fn run_agent_presence(
         about_snapshot: None,
         detail: None,
         ttl_ms: Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+        paths: touch_paths.clone(),
     };
     let body = encode_flow_signal(&profile)?;
     let sent = feanorfs_client::send_message(
@@ -1020,7 +1123,7 @@ async fn run_agent_presence(
         println!(
             "Presence recorded for '{}' across {} path(s); {} active entr{} (signal {}).",
             sender,
-            paths.len(),
+            touch_paths.len(),
             snapshot.entries.len(),
             if snapshot.entries.len() == 1 {
                 "y"
@@ -1029,6 +1132,9 @@ async fn run_agent_presence(
             },
             &sent.message_id[..8]
         );
+        if !touch_paths.is_empty() {
+            println!("Touched: {}", summarize_paths(&touch_paths, 5));
+        }
     }
     Ok(())
 }
@@ -1260,4 +1366,168 @@ async fn run_agent_status_list(current_dir: &Path, json: bool) -> anyhow::Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feanorfs_common::{FleetManifest, FleetService, PeerEntry, PresenceSnapshot};
+
+    fn signal_manifest(with_signal: bool) -> FleetManifest {
+        let mut services = vec![FleetService {
+            alias: "alpha".to_string(),
+            workspace: "fsw1-alpha".to_string(),
+            capabilities: Vec::new(),
+            scope: Vec::new(),
+            peers: Vec::new(),
+        }];
+        if with_signal {
+            services.push(FleetService {
+                alias: FLEET_SIGNAL_ALIAS.to_string(),
+                workspace: "fsw1-signal".to_string(),
+                capabilities: Vec::new(),
+                scope: Vec::new(),
+                peers: Vec::new(),
+            });
+        }
+        FleetManifest { services }
+    }
+
+    fn signal_peer() -> PeerEntry {
+        PeerEntry {
+            alias: FLEET_SIGNAL_ALIAS.to_string(),
+            workspace: "fsw1-signal".to_string(),
+            direction: PeerDirection::Peer,
+            endpoint: None,
+            credential_ref: None,
+        }
+    }
+
+    fn signal_config() -> Config {
+        Config {
+            server_url: "https://hub.example:3030".to_string(),
+            workspace_id: "fsw1-signal".to_string(),
+            encryption_password: Some("0".repeat(64)),
+            server_password: None,
+            tls_ca_pem: None,
+            format_version: 3,
+            hub_local: false,
+            relay: None,
+            mesh: None,
+        }
+    }
+
+    #[test]
+    fn signal_peer_connection_resolves_dedicated_config_or_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        assert!(signal_workspace_config(state).is_none());
+
+        // A declared service without a registered peer falls back.
+        feanorfs_agent_core::fleet::save_fleet_manifest(state, &signal_manifest(true)).unwrap();
+        assert!(signal_workspace_config(state).is_none());
+
+        // A registered peer without a credential falls back.
+        feanorfs_agent_core::fleet::add_peer(state, signal_peer()).unwrap();
+        assert!(signal_workspace_config(state).is_none());
+
+        let secret = serde_json::json!({
+            "config": signal_config(),
+            "base": "/tmp/fleet-signal"
+        })
+        .to_string();
+        feanorfs_agent_core::fleet::set_peer_secret(state, FLEET_SIGNAL_ALIAS, &secret).unwrap();
+        let (resolved, resolved_base) =
+            signal_workspace_config(state).expect("dedicated config must resolve");
+        assert_eq!(resolved.workspace_id, "fsw1-signal");
+        assert_eq!(resolved.server_url, "https://hub.example:3030");
+        assert_eq!(
+            resolved_base.as_deref(),
+            Some(Path::new("/tmp/fleet-signal"))
+        );
+
+        // A malformed connection or a manifest without the service falls back
+        // to the current workspace instead of failing the command.
+        feanorfs_agent_core::fleet::set_peer_secret(state, FLEET_SIGNAL_ALIAS, "not-json").unwrap();
+        assert!(signal_workspace_config(state).is_none());
+
+        feanorfs_agent_core::fleet::set_peer_secret(state, FLEET_SIGNAL_ALIAS, &secret).unwrap();
+        feanorfs_agent_core::fleet::save_fleet_manifest(state, &signal_manifest(false)).unwrap();
+        assert!(signal_workspace_config(state).is_none());
+
+        feanorfs_agent_core::fleet::save_fleet_manifest(state, &signal_manifest(true)).unwrap();
+        let (restored, restored_base) =
+            signal_workspace_config(state).expect("restored manifest must resolve");
+        assert_eq!(restored.workspace_id, "fsw1-signal");
+        assert_eq!(
+            restored_base.as_deref(),
+            Some(Path::new("/tmp/fleet-signal"))
+        );
+    }
+
+    #[test]
+    fn notify_about_workspace_defaults_to_local_workspace_over_signal_channel() {
+        assert_eq!(
+            notify_about_workspace(None, true, true, "fsw1-orders").as_deref(),
+            Some("fsw1-orders")
+        );
+        assert_eq!(
+            notify_about_workspace(Some("fsw1-custom"), true, true, "fsw1-orders").as_deref(),
+            Some("fsw1-custom")
+        );
+        assert_eq!(
+            notify_about_workspace(None, false, true, "fsw1-orders"),
+            None
+        );
+        assert_eq!(
+            notify_about_workspace(None, true, false, "fsw1-orders"),
+            None
+        );
+    }
+
+    #[test]
+    fn presence_paths_canonicalize_for_entries_and_signal_profiles() {
+        let canonical = canonical_presence_paths(&[
+            "src\\main.rs".to_string(),
+            "src/main.rs".to_string(),
+            "b.rs".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(canonical, vec!["b.rs", "src/main.rs"]);
+
+        let entry = PresenceEntry {
+            alias: "worker".to_string(),
+            workspace: "fsw1-abc".to_string(),
+            heartbeat_ms: 1_000,
+            ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+            paths: canonical.clone(),
+        };
+        let snapshot = PresenceSnapshot {
+            entries: vec![entry],
+        };
+        assert!(feanorfs_common::validate_presence_snapshot(&snapshot).is_ok());
+
+        let profile = FlowSignalProfile {
+            kind: FlowSignalKind::Presence,
+            alias: "worker".to_string(),
+            workspace: "fsw1-abc".to_string(),
+            topic: None,
+            about_snapshot: None,
+            detail: None,
+            ttl_ms: Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+            paths: canonical,
+        };
+        let encoded = encode_flow_signal(&profile).unwrap();
+        assert_eq!(feanorfs_common::parse_flow_signal(&encoded), Some(profile));
+    }
+
+    #[test]
+    fn presence_paths_reject_unsafe_spellings() {
+        for path in ["../escape", "/absolute", "src/*.rs", "src/\nmain.rs"] {
+            assert!(
+                canonical_presence_paths(&[path.to_string()]).is_err(),
+                "{path:?} must be rejected"
+            );
+        }
+    }
 }

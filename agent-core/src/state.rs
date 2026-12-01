@@ -143,7 +143,7 @@ impl LocalStateV1 {
         Ok(state)
     }
 
-    fn validate_bounds(&self) -> Result<()> {
+    pub(crate) fn validate_bounds(&self) -> Result<()> {
         for (label, count) in [
             ("local files", self.local_files.len()),
             ("session entries", self.last_session.len()),

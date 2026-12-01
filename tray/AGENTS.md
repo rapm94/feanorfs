@@ -12,7 +12,7 @@
 
 ### CLI adapter and status
 
-- `CapturedCommand` polls both pipes without reader threads (Unix `O_NONBLOCK`, Windows `PeekNamedPipe`), reads at most 16 × 4096 bytes per stream per turn, closes both handles on every return, and bounds post-exit draining to one second (or the earlier timeout → `Timeout`). Unix stops the process group; Windows only the direct child. Interactive join pipes do not use this contract.
+- `CapturedCommand` polls both pipes without reader threads (Unix `O_NONBLOCK`, Windows `PeekNamedPipe`), reads at most 16 × 4096 bytes per stream per turn, closes both handles on every return, and bounds post-exit draining to one second (or the earlier timeout → `Timeout`). Unix stops the process group; Windows only the direct child. `JoinCapture` applies the same bounded `drain_capture_pipe` non-blocking pipe polling (without reader threads) to interactive join preview and result reads.
 - CLI discovery: `FEANORFS_BIN`, colocated binary, native package path (`/usr/local/bin/feanorfs` macOS, `/usr/bin/feanorfs` Linux), then `PATH`.
 - Recurring refresh is one background `feanorfs --json tray overview`; results carry `task_generation` + workspace path so stale fetches are ignored; an unavailable recent registry keeps the last good list. Activity rows use `TrayStatusResult::activity_lines()` (last-reported counts; idle means up to date with the hub).
 - Status failures keep the last good state, show the error visual with a bounded cause, file-preservation reassurance, and **Check System Health…**; never generic "feanorfs failed" copy or Terminal instructions.

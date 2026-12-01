@@ -166,6 +166,78 @@ fn status_liveness_rejects_stale_or_dead_children() {
 }
 
 #[test]
+fn tray_status_requires_the_exact_supervised_tray_child() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let identity = process_tree::process_start_identifier(std::process::id(), "tray-status-test");
+    let mut status = SupervisorStatus {
+        pid: Some(std::process::id()),
+        process_start_id: Some(identity.clone()),
+        started_at: start,
+        ..SupervisorStatus::default()
+    };
+    assert!(
+        !status.tray_is_running(),
+        "a live supervisor job alone is not a running tray"
+    );
+    status.tray = Some(ChildStatus {
+        pid: Some(std::process::id()),
+        process_start_id: Some(identity),
+        job_owned: false,
+        executable_identity: None,
+        state: ChildState::Running,
+        restarts: 0,
+        last_exit: None,
+        since: start,
+    });
+    assert!(status.tray_is_running());
+    status.tray.as_mut().unwrap().state = ChildState::Stopped;
+    assert!(!status.tray_is_running());
+}
+
+#[test]
+fn tray_state_uses_the_tray_process_not_supervisor_job_liveness() {
+    let dir = tempfile::tempdir().unwrap();
+    let tray = dir.path().join("feanorfs-tray");
+    fs::write(&tray, b"binary").unwrap();
+    assert_eq!(
+        crate::cli::service::tray_state_at(None, Some(dir.path()), None),
+        ServiceState::NotInstalled
+    );
+    // A present tray program with no tray process is Stopped, regardless of
+    // any installed supervisor job.
+    assert_eq!(
+        crate::cli::service::tray_state_at(Some(&tray), Some(dir.path()), None),
+        ServiceState::Stopped
+    );
+    // The one-shot user-quit marker stays authoritative while the supervisor
+    // keeps running.
+    fs::write(dir.path().join("tray-user-quit"), b"").unwrap();
+    assert_eq!(
+        crate::cli::service::tray_state_at(Some(&tray), Some(dir.path()), None),
+        ServiceState::Stopped
+    );
+    // A live tray instance lock is the primary signal, even for a marker
+    // written by an earlier session.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join("tray-instance.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert_eq!(
+        crate::cli::service::tray_state_at(Some(&tray), Some(dir.path()), None),
+        ServiceState::Running
+    );
+    fs2::FileExt::unlock(&lock).unwrap();
+    assert_eq!(
+        crate::cli::service::tray_state_at(Some(&tray), Some(dir.path()), None),
+        ServiceState::Stopped
+    );
+}
+
+#[test]
 fn status_snapshot_roundtrips() {
     let dir = tempfile::tempdir().unwrap();
     let mut status = SupervisorStatus {

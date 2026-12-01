@@ -27,7 +27,7 @@ Finish open correctness bugs, make incremental sync genuinely instant across dev
 
 ### 1.2 True insta-sync hot path (`<150–300 ms` LAN / `<1 s` WAN)
 - [x] **Dirty-path `O(1)` incremental sync:** Stop discarding `notify` event paths into `mpsc::channel::<()>()` in [client/src/watch.rs](../client/src/watch.rs); pass changed paths straight into incremental sync to stat/hash only modified files and update only root-to-leaf Merkle tree nodes (`O(depth)`), eliminating `O(n)` full walks and `O(n)` full-tree decryptions (snapshot-engine review **O6**, retired) except on `need_rescan()` or a long backstop timer. Landed as `WatchSignal::DirtyPaths`/`FullRescan`.
-- [ ] **Incremental local state storage:** Replace full-file `local_state.json` rewrites on every small edit with an append-only WAL or SQLite-backed state table so hot-path saves do not serialize the entire workspace index.
+- [x] **Incremental local state storage:** Append-only, `base_hash`-bound `local_state.wal` NDJSON deltas in [agent-core/src/state/durable.rs](../agent-core/src/state/durable.rs) and [agent-core/src/local/cache.rs](../agent-core/src/local/cache.rs) avoid rewriting all of `local_state.json` on small cache edits, with torn-UTF-8-tail tolerance and auto-compaction at 256 KiB / 512 records.
 - [x] **Pruned watches (daemon consolidation still open):** Stop registering `RecursiveMode::Recursive` inside `node_modules/`, `target/`, `.next/`, and `CACHEDIR.TAG` directories in [client/src/watch.rs](../client/src/watch.rs); one non-recursive watch per non-ignored directory now prunes ignored trees. Consolidating N per-workspace watcher processes into one multiplexed daemon remains open.
 
 ### 1.3 Real-world distribution & field validation (`TODO.md`)
@@ -35,7 +35,7 @@ Finish open correctness bugs, make incremental sync genuinely instant across dev
 - [ ] **F2 & AI-1:** Install exact signed/packaged products (`.dmg`, `.exe`, `.deb`, `.rpm`, `.pkg.tar.zst`, including CachyOS Wayland) as ordinary desktop users; verify onboarding, login persistence, updates, and uninstall.
 - [ ] **F6, AI-6 & AI-7:** Run physical Linux ↔ Mac cross-machine capability routing (`cap:ios-build`) and Git-baseline checks; complete two-active-agent LAN soak (`p95 < 3 s`), process-ownership restart checks, and cross-NAT QUIC punch soak.
 - [x] **UPnP shutdown release:** The supervised hub releases its IGD mapping on shutdown/stop (`release_tcp_port`), so a stopped hub never leaves a stale external port.
-- [ ] **Truthful framing:** Ensure [README.md](../README.md) download links and relay copy match what is actually published while F1 and a public relay remain pending.
+- [x] **Truthful framing:** Aligned [README.md](../README.md) Windows `.exe` F1 signing notice and self-hosted relay copy with what is actually published.
 
 **Done when:** `TODO.md` open-bug/dependency backlog is cleared, small edits converge across machines/agents in `<1 s` without `O(n)` scans or `local_state.json` rewrites, multi-repo watching uses one pruned daemon, and signed/field acceptance passes.
 
@@ -47,9 +47,9 @@ Reclaim the 80–95% disk overhead caused by per-worktree build artifacts, zombi
 
 ### 2.1 Zero-copy CoW / OverlayFS worktrees (including `node_modules/` & `target/`)
 - [x] **macOS (APFS directory CoW):** Extend `clone_opened_source` in [agent-core/src/agent/spawn.rs](../agent-core/src/agent/spawn.rs) to support directory-level `libc::clonefile` (`CLONE_NOOWNERCOPY`) for `node_modules/`, `.venv/`, `.next/cache/`, and `target/` — ~0 extra disk blocks until written, fast spawn, and full `realpath`/mutation isolation (unlike symlinks). Landed with a per-file fallback.
-- [ ] **Linux (unprivileged OverlayFS + `reflink` fallback):** Mount an unprivileged overlay worktree (`lowerdir=<main>` read-only including build/dependency dirs, `upperdir=<agent-delta>`) when supported (Linux 5.11+ / `fuse-overlayfs`), falling back to `reflink` (`FICLONE`, using the `reflink` crate in [Cargo.toml](../Cargo.toml)). `upperdir` also makes agent diffing `O(changed)`.
-- [ ] **Windows:** ReFS Dev Drive `FSCTL_DUPLICATE_EXTENTS_TO_FILE` cloning where supported, plus shared package/compiler caches.
-- [ ] **Shared build cache wiring:** Optionally wire `CARGO_TARGET_DIR` / `sccache` / `pnpm` store inside `agent run` when a user prefers shared compiler artifacts over isolated `target/` clones.
+- [x] **Linux (`reflink` CoW fallback landed; unprivileged OverlayFS optional):** Non-macOS `clone_directory` in [agent-core/src/agent/spawn.rs](../agent-core/src/agent/spawn.rs) recursively mirrors build caches via `reflink::reflink` (`FICLONE` on Btrfs/XFS, aborting and cleaning up on the first error so it never byte-copies gigabytes); kernel/fuse `OverlayFS` mounting remains optional future work.
+- [x] **Windows (`reflink` ReFS cloning landed):** Non-macOS `clone_directory` uses `reflink::reflink` (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` on ReFS Dev Drives, failing soft without byte copies on NTFS).
+- [x] **Shared build cache wiring:** Opt-in `FEANORFS_SHARED_BUILD_CACHE` (`1`/`true`/`yes`) in [client/src/cli/agent_live.rs](../client/src/cli/agent_live.rs) sets `CARGO_TARGET_DIR=<workspace>/target` when a Cargo workspace exists and `CARGO_TARGET_DIR` is not already overridden.
 
 ### 2.2 Fast & lazy-compatible agent spawn
 - [x] **Drop per-file `fsync` in throwaway worktrees:** In [agent-core/src/agent/spawn.rs](../agent-core/src/agent/spawn.rs), skip per-file `sync_to_device` during `spawn` and rely on the single barrier `flush_worktree` before writing `state/base-snapshot`.
@@ -65,7 +65,7 @@ Reclaim the 80–95% disk overhead caused by per-worktree build artifacts, zombi
 - [x] **Disk visibility & reclaim commands:** Add `feanorfs disk` (GB breakdown across working tree, agent worktrees, local object cache, and local hub blobs) and `feanorfs gc` (safe combined local/agent cleanup). Landed in [client/src/cli/disk.rs](../client/src/cli/disk.rs).
 
 ### 2.5 Remote offload option
-- [ ] **Zero-local-worktree workflow:** Document and test running parallel OverlayFS agent worktrees on a remote Linux host via capability routing (`cap:<role>`) so a laptop keeps only one clean checkout and receives live source deltas.
+- [x] **Zero-local-worktree workflow:** Documented the clean-laptop / remote-Linux workflow (`cap:<role>`, `agent runner`, capability routing) in [docs/remote-offload.md](../docs/remote-offload.md) (live two-machine acceptance remains part of F6/AI-6).
 
 **Done when:** Spawning an agent worktree takes `<1 s` with ~0 extra SSD usage, idle worktrees stop holding stale `target/`/`node_modules/` copies, local cache + hub blobs are not double-stored, and `feanorfs disk` reports bounded local storage.
 
@@ -94,11 +94,11 @@ Let agents across a company's microservice/microfrontend flow communicate upstre
   - `feanorfs peer diff <alias> [path] [--since <snap> | --wip]` (MCP `peer_diff`) — changed paths or unified diff.
 
 ### Phase 3B — Decoupled Fleet Channel: Change Propagation, Q&A & Live Presence
-- [x] **Dedicated fleet signal workspace option:** `fleet init --signal-workspace <fsw1-…>` records an optional `fleet-signal` service entry in the fleet manifest; end-to-end separate signal-hub routing remains optional over ordinary `ffmsg1` workspaces.
+- [x] **Dedicated fleet signal workspace:** `fleet init --signal-workspace <fsw1-…>` records a `fleet-signal` service entry, and `agent notify`/`ask`/`presence` automatically route transport onto that linked `fleet-signal` workspace config/base (defaulting `about_workspace` to the local workspace when `notify --about` is passed), falling back cleanly when absent.
 - [x] **Workspace-qualified snapshot references:** Extend `AgentMessage` metadata with an optional `about_workspace` alongside `about_snapshot` and `reply_to` so announcements, questions, and answers pin exact `(workspace, snapshot)` pairs across repos (e.g., `--about <snap> --about-workspace <id>`). Foreign references validate the snapshot id by shape only, never against the local history.
 - [x] **Upstream/downstream change notifications:** `feanorfs agent notify --downstream|--upstream [--about <snap>] "<summary>"` sends canonical `fflow1` (`notify`) signals along directed peers.
 - [x] **Targeted Q&A & impact fan-out:** `feanorfs agent ask [<service> | --upstream | --downstream] "<question>" [--wait]` sends `fflow1` (`ask`) requests and optionally polls the inbox for `reply_to` answers. Offline fallback to zero-checkout `peer find`/`grep`/`cat`/`diff` stays agent/CLI driven.
-- [x] **Live presence ("who's touching what"):** `feanorfs agent presence [<paths>...]` maintains TTL-pruned `presence.json` entries (with multi-workspace overlap detection) and broadcasts `fflow1` (`presence`) heartbeats; persisting explicit per-entry `paths` filters inside `PresenceEntry` remains a light follow-up.
+- [x] **Live presence ("who's touching what"):** `feanorfs agent presence [<paths>...]` persists canonical `paths` on `PresenceEntry` and `fflow1` (`Presence`) in `presence.json` (with TTL pruning and both workspace + `check_path_presence_overlap` detection), surfaced in local CLI output and `<10 ms` `agent guard --hook` stderr injection.
 
 ### Phase 3C — Path-Filtered Watches & Passive Hook Injection
 - [x] **Filtered long-poll peer watch:** `feanorfs peer watch <alias> [--timeout-secs N]` uses `agent_core::head::wait_for_head_change` (`/api/head` long-poll + polling fallback) and diffs changed paths against peer `watch`/`expose` globs, recording matching changes in local `peer-events.json`.

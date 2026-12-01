@@ -56,7 +56,7 @@ It syncs files on disk (including gitignored/untracked paths — often the point
 - **Desktop tray** — macOS, Linux, and Windows product installers include the same thin tray; `start` registers it at login while the native supervisor service remains the only sync owner.
 - **Secure LAN pairing** — `feanorfs pair` creates a single-use `fnp1-…` code; **Pair Another Computer…** presents it on the sharing machine and **Join Another Computer…** accepts it on the receiver without Terminal. SPAKE2 authenticates the code and ChaCha20-Poly1305 protects the full invite without putting keys on the hub or in mDNS; `feanorfs start <code> [folder]` remains the CLI equivalent.
 - **Secure off-LAN private hubs** — `feanorfs start --relay https://… [folder]` gives an owned private hub an outbound-only opaque route; the same stored relay makes **Pair Another Computer…** emit `fnp2-…`. Pairing remains SPAKE2/AEAD protected, while synchronization crosses the relay as the hub's existing Rustls byte stream. The relay never sees the bearer token, workspace ID, object paths, or file ciphertext inside TLS.
-- **Deployable opaque relay** — trusted tags publish a non-root amd64/arm64 OCI image with a read-only runtime, protected persistent identity, authenticated health check, SBOM, and provenance. It runs the same `feanorfs serve --relay` binary behind an operator-owned TLS proxy; see [deploy-relay.md](docs/deploy-relay.md).
+- **Self-hosted opaque relay** — there is no default hosted relay. Trusted tags publish a non-root amd64/arm64 OCI image with a read-only runtime, protected persistent identity, authenticated health check, SBOM, and provenance. It runs the same `feanorfs serve --relay` binary behind an operator-owned TLS proxy; see [deploy-relay.md](docs/deploy-relay.md).
 - **Single binary** — install `feanorfs` once; `start` owns the normal client/hub lifecycle, `serve` remains the advanced foreground/server path, and `start --local` keeps the non-portable in-process mode.
 - **Agent loop** — `spawn` → `status` → `refresh` → `land` → `conflicts keep`. Data isolation, not process sandboxing.
 - **Continuous active agents (no Git, no push/pull)** — `feanorfs agent run <name> -- <command>` activates continuous reconciliation for the command's lifetime (configured runners activate it for their agent): saved changes land automatically after a quiet burst, untouched remote paths refresh automatically, overlapping edits pause as explicit conflicts, and signal-linked feedback wakes promptly. No `sync`/`push`/`pull`/`land`/`refresh` commands, no Git repository, no content merging; `spawn` alone and upgrades never activate dormant agents. See [usage](docs/usage.md#continuous-active-agents) and [agent communication](docs/agent-communication.md#continuous-wakeup-active-agents).
@@ -109,7 +109,10 @@ tray's desktop dependencies automatically. A checksummed tar bundle remains the
 custom-prefix fallback. Older, incomplete, or unsupported desktop releases fail
 closed instead of downloading and executing a weaker legacy installer.
 
-Windows users download the normal signed installer:
+Windows release packaging is implemented but its first trusted Authenticode
+release is still gated on Founder Azure Artifact Signing credentials (F1).
+Until a release publishes the signed installer, build from source. Once that
+release exists, Windows users download the normal signed installer:
 
 [Download FeanorFS for Windows (.exe)](https://github.com/rapm94/feanorfs/releases/latest/download/FeanorFS-windows-x86_64-setup.exe)
 
@@ -183,8 +186,9 @@ and signature-checked again after installation. Native Windows CI runs the
 CLI and tray through first-machine hosting, Task Scheduler persistence, TLS,
 redacted Credential Manager storage and unattended reload, doctor, MCP, cleanup,
 and reversible stop/resume; the signed release repeats that smoke after
-Authenticode verification. The first credentialed Windows
-release remains proof pending; there is no unsigned release fallback.
+Authenticode verification. The first credentialed Windows release remains proof
+pending and requires Founder Azure Artifact Signing credentials (F1); build from
+source until it is published. There is no unsigned release fallback.
 
 All release artifacts also carry [GitHub Artifact Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds). On Linux, `install.sh` verifies the GitHub build attestation automatically when an authenticated `gh` CLI is available. To verify before running on other platforms: `gh attestation verify <artifact> --repo rapm94/feanorfs`. See [SECURITY.md](SECURITY.md#verifying-release-artifacts) for Apple signature, notarization, checksum, and build-from-source verification.
 
@@ -344,9 +348,9 @@ and bearer authentication are unchanged.
 
 A relay can observe IP addresses, timing, the public route/session IDs, and
 opaque frame sizes or deny service. It cannot read the pairing secret, invite,
-hub token, workspace ID, API paths, or tunneled bytes. `feanorfs serve --relay`
-provides the self-hostable relay, but no public default is deployed yet; direct
-NAT traversal also remains future work.
+hub token, workspace ID, API paths, or tunneled bytes. There is no default
+hosted relay: `feanorfs serve --relay` is self-hosted, so you run and secure that
+endpoint yourself. Direct NAT traversal also remains future work.
 
 ### Sync
 

@@ -472,6 +472,20 @@ async fn head_json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&body).expect("parse head body")
 }
 
+async fn wait_for_waiter(
+    registry: &super::super::head_wait::HeadWaiters,
+    workspace: &str,
+    expected: usize,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while registry.waiting_count(workspace) != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter registry must reach the expected count");
+}
+
 async fn poll_until_waiting<F: std::future::Future>(
     mut request: std::pin::Pin<&mut F>,
     registry: &super::super::head_wait::HeadWaiters,
@@ -627,6 +641,7 @@ async fn exhausted_workspace_waiters_return_retryable_status() {
         .await
         .expect("store manifest");
     state.db.swap_head("ws", None, &head).await.unwrap();
+    let registry = state.head_waiters.clone();
     let app = build_router(state);
     let mut waiters = Vec::new();
     for _ in 0..super::super::head_wait::MAX_WORKSPACE_WAITERS {
@@ -634,7 +649,12 @@ async fn exhausted_workspace_waiters_return_retryable_status() {
         let app = app.clone();
         waiters.push(tokio::spawn(async move { app.oneshot(request).await }));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    wait_for_waiter(
+        &registry,
+        "ws",
+        super::super::head_wait::MAX_WORKSPACE_WAITERS,
+    )
+    .await;
 
     let overflow = app
         .oneshot(wait_request("ws", Some(&head), Some(5000)))

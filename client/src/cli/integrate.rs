@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use feanorfs_agent_core::fleet::{active_presence, read_peer_events};
+use feanorfs_agent_core::fleet::{active_presence, check_path_presence_overlap, read_peer_events};
 use feanorfs_common::PeerEventKind;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -914,13 +914,14 @@ const FLEET_HOOK_MAX_DETAIL_CHARS: usize = 100;
 /// safe inside a hook timeout. Returns `None` when the workspace is not
 /// configured, either projection is unreadable, or nothing recent/active
 /// exists. The result is a bounded 3–5 line summary of recent watched-path
-/// changes plus aliases active in more than one workspace.
+/// changes plus aliases and paths claimed by more than one live agent.
 pub(crate) fn format_fleet_hook_context(workspace_root: &Path, now_ms: i64) -> Option<String> {
     let state_dir = feanorfs_agent_core::find_workspace_state(workspace_root)
         .ok()
         .flatten()?;
     let events = read_peer_events(&state_dir).ok()?;
     let presence = active_presence(&state_dir, now_ms).ok()?;
+    let path_overlaps = check_path_presence_overlap(&state_dir, now_ms).unwrap_or_default();
 
     let recent: Vec<_> = events
         .events
@@ -943,7 +944,7 @@ pub(crate) fn format_fleet_hook_context(workspace_root: &Path, now_ms: i64) -> O
         .map(|(alias, workspaces)| (alias, workspaces.into_iter().collect()))
         .collect();
 
-    if recent.is_empty() && overlaps.is_empty() {
+    if recent.is_empty() && overlaps.is_empty() && path_overlaps.is_empty() {
         return None;
     }
 
@@ -964,17 +965,40 @@ pub(crate) fn format_fleet_hook_context(workspace_root: &Path, now_ms: i64) -> O
             format_hook_age(now_ms, event.at_ms)
         ));
     }
+    let mut overlap_parts = Vec::new();
     if !overlaps.is_empty() {
         let joined: String = overlaps
             .iter()
             .take(3)
             .map(|(alias, workspaces)| format!("{alias} in {}", workspaces.join(" + ")))
             .collect::<Vec<_>>()
-            .join("; ")
-            .chars()
-            .take(300)
-            .collect();
-        lines.push(format!("- presence overlap: {joined}."));
+            .join("; ");
+        overlap_parts.push(format!("presence overlap: {joined}"));
+    }
+    if !path_overlaps.is_empty() {
+        let joined: String = path_overlaps
+            .iter()
+            .take(2)
+            .map(|overlap| {
+                let aliases = overlap
+                    .aliases
+                    .iter()
+                    .map(|alias| sanitize_hook_text(alias))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                format!(
+                    "{}: {} ({aliases})",
+                    sanitize_hook_text(&overlap.workspace),
+                    sanitize_hook_text(&overlap.path)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        overlap_parts.push(format!("path overlap: {joined}"));
+    }
+    if !overlap_parts.is_empty() {
+        let joined: String = overlap_parts.join("; ").chars().take(300).collect();
+        lines.push(format!("- {joined}."));
     }
     if lines.len() < 3 {
         lines.push("- run `feanorfs agent next` for the full flow view.".to_string());
@@ -1578,7 +1602,19 @@ mod tests {
             workspace: workspace.to_string(),
             heartbeat_ms,
             ttl_ms: feanorfs_common::FLEET_DEFAULT_PRESENCE_TTL_MS,
+            paths: Vec::new(),
         }
+    }
+
+    fn presence_with_paths(
+        alias: &str,
+        workspace: &str,
+        heartbeat_ms: i64,
+        paths: &[&str],
+    ) -> feanorfs_common::PresenceEntry {
+        let mut entry = presence(alias, workspace, heartbeat_ms);
+        entry.paths = paths.iter().map(|path| (*path).to_string()).collect();
+        entry
     }
 
     #[test]
@@ -1649,6 +1685,65 @@ mod tests {
         feanorfs_agent_core::fleet::update_presence(
             &state,
             presence("worker", "service-orders", now - 120_000),
+            now,
+        )
+        .unwrap();
+
+        assert!(format_fleet_hook_context(dir.path(), now).is_none());
+    }
+
+    #[test]
+    fn fleet_hook_context_surfaces_path_presence_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let state = feanorfs_agent_core::ensure_workspace_state(dir.path()).unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence_with_paths("worker", "service-orders", now - 1_000, &["src/lib.rs"]),
+            now,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence_with_paths("planner", "service-orders", now - 1_000, &["src/lib.rs"]),
+            now,
+        )
+        .unwrap();
+        // Two aliases in the same workspace on distinct paths do not collide.
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence_with_paths("reviewer", "service-orders", now - 1_000, &["src/other.rs"]),
+            now,
+        )
+        .unwrap();
+
+        let context = format_fleet_hook_context(dir.path(), now).unwrap();
+        let lines: Vec<&str> = context.lines().collect();
+        assert!(
+            (3..=5).contains(&lines.len()),
+            "context must be 3-5 lines: {context}"
+        );
+        assert!(
+            context.contains("path overlap: service-orders: src/lib.rs (planner + worker)"),
+            "path overlap must be surfaced: {context}"
+        );
+        assert!(!context.contains("src/other.rs"));
+    }
+
+    #[test]
+    fn fleet_hook_context_is_none_when_paths_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let state = feanorfs_agent_core::ensure_workspace_state(dir.path()).unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence_with_paths("worker", "service-orders", now - 1_000, &["src/lib.rs"]),
+            now,
+        )
+        .unwrap();
+        feanorfs_agent_core::fleet::update_presence(
+            &state,
+            presence_with_paths("planner", "service-orders", now - 1_000, &["src/main.rs"]),
             now,
         )
         .unwrap();

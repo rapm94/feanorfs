@@ -14,9 +14,10 @@ use feanorfs_common::work_contract::work_fixtures;
 use feanorfs_common::{
     encode_agent_message, encode_capability_announcement, encode_flow_signal, encode_hub_invite,
     encode_integrator_profile, encode_invite, encode_resolution_profile, flat_to_tree, pack_bytes,
-    parse_flow_signal, validate_fleet_manifest, AgentMessageKind, AgentMessagePayload, FileState,
-    FleetManifest, FleetService, FlowSignalKind, FlowSignalProfile, HubInvite, IntegratorProfile,
-    ResolutionProfile, Snapshot, WorkspaceInvite,
+    parse_flow_signal, validate_fleet_manifest, validate_presence_snapshot, AgentMessageKind,
+    AgentMessagePayload, FileState, FleetManifest, FleetService, FlowSignalKind, FlowSignalProfile,
+    HubInvite, IntegratorProfile, PresenceEntry, PresenceSnapshot, ResolutionProfile, Snapshot,
+    WorkspaceInvite, FLEET_DEFAULT_PRESENCE_TTL_MS,
 };
 use std::collections::HashMap;
 
@@ -126,14 +127,17 @@ fn aead_seeds() -> Vec<Vec<u8>> {
 /// Canonical `fflow1` profiles for every flow-signal kind.
 fn flow_signal_seeds() -> Vec<Vec<u8>> {
     let profile =
-        |kind, alias: &str, topic: Option<&str>, detail: Option<&str>, ttl| FlowSignalProfile {
-            kind,
-            alias: alias.into(),
-            workspace: format!("fsw1-{alias}"),
-            topic: topic.map(Into::into),
-            about_snapshot: None,
-            detail: detail.map(Into::into),
-            ttl_ms: ttl,
+        |kind, alias: &str, topic: Option<&str>, detail: Option<&str>, ttl, paths: Vec<String>| {
+            FlowSignalProfile {
+                kind,
+                alias: alias.into(),
+                workspace: format!("fsw1-{alias}"),
+                topic: topic.map(Into::into),
+                about_snapshot: None,
+                detail: detail.map(Into::into),
+                ttl_ms: ttl,
+                paths,
+            }
         };
     [
         profile(
@@ -142,6 +146,7 @@ fn flow_signal_seeds() -> Vec<Vec<u8>> {
             Some("dto"),
             Some("OrderDTO exposes currency"),
             None,
+            Vec::new(),
         ),
         profile(
             FlowSignalKind::Ask,
@@ -149,6 +154,7 @@ fn flow_signal_seeds() -> Vec<Vec<u8>> {
             Some("dto"),
             Some("is OrderDTO.currency optional?"),
             None,
+            Vec::new(),
         ),
         profile(
             FlowSignalKind::Answer,
@@ -156,18 +162,51 @@ fn flow_signal_seeds() -> Vec<Vec<u8>> {
             Some("dto"),
             Some("optional, defaults to USD"),
             None,
+            Vec::new(),
         ),
         profile(
             FlowSignalKind::Presence,
             "mfe-checkout",
             None,
             None,
-            Some(feanorfs_common::FLEET_DEFAULT_PRESENCE_TTL_MS),
+            Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+            Vec::new(),
+        ),
+        profile(
+            FlowSignalKind::Presence,
+            "mfe-checkout",
+            None,
+            None,
+            Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+            vec!["src/app.tsx".into(), "src/routes/checkout.tsx".into()],
         ),
     ]
     .into_iter()
     .map(|profile| encode_flow_signal(&profile).unwrap().into_bytes())
     .collect()
+}
+
+/// A `presence.json` projection carrying touched paths.
+fn presence_snapshot_seed() -> Vec<u8> {
+    let snapshot = PresenceSnapshot {
+        entries: vec![
+            PresenceEntry {
+                alias: "worker".into(),
+                workspace: "fsw1-demo".into(),
+                heartbeat_ms: 1,
+                ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+                paths: vec!["src/lib.rs".into(), "src/main.rs".into()],
+            },
+            PresenceEntry {
+                alias: "planner".into(),
+                workspace: "fsw1-demo".into(),
+                heartbeat_ms: 2,
+                ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+                paths: Vec::new(),
+            },
+        ],
+    };
+    serde_json::to_vec(&snapshot).unwrap()
 }
 
 /// One valid directed three-service fleet manifest.
@@ -217,6 +256,22 @@ fn fleet_manifest_property(data: &[u8]) {
             serde_json::from_slice(&encoded).expect("serialized fleet manifest must parse");
         assert_eq!(reparsed, manifest, "fleet manifest does not roundtrip");
         assert!(validate_fleet_manifest(&reparsed).is_ok());
+    }
+}
+
+/// `validate_presence_snapshot` must never panic on attacker-shaped JSON; an
+/// accepted snapshot must survive a JSON roundtrip unchanged.
+fn presence_snapshot_property(data: &[u8]) {
+    let Ok(snapshot) = serde_json::from_slice::<PresenceSnapshot>(data) else {
+        return;
+    };
+    if validate_presence_snapshot(&snapshot).is_ok() {
+        let encoded =
+            serde_json::to_vec(&snapshot).expect("validated presence snapshot must serialize");
+        let reparsed: PresenceSnapshot =
+            serde_json::from_slice(&encoded).expect("serialized presence snapshot must parse");
+        assert_eq!(reparsed, snapshot, "presence snapshot does not roundtrip");
+        assert!(validate_presence_snapshot(&reparsed).is_ok());
     }
 }
 
@@ -313,4 +368,20 @@ fn fleet_manifests_roundtrip_valid_seed() {
     let reparsed: FleetManifest = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(reparsed, manifest);
     assert!(validate_fleet_manifest(&reparsed).is_ok());
+}
+
+#[test]
+fn presence_snapshots_survive_mutation() {
+    exercise(vec![presence_snapshot_seed()], presence_snapshot_property);
+}
+
+#[test]
+fn presence_snapshots_roundtrip_valid_seed() {
+    let snapshot: PresenceSnapshot = serde_json::from_slice(&presence_snapshot_seed()).unwrap();
+    assert!(validate_presence_snapshot(&snapshot).is_ok());
+    assert!(!snapshot.entries[0].paths.is_empty());
+    let encoded = serde_json::to_vec(&snapshot).unwrap();
+    let reparsed: PresenceSnapshot = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(reparsed, snapshot);
+    assert!(validate_presence_snapshot(&reparsed).is_ok());
 }

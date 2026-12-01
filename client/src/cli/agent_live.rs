@@ -1372,6 +1372,36 @@ pub async fn spawn_runner_controller(
     })
 }
 
+/// Affirmative `FEANORFS_SHARED_BUILD_CACHE` values (`1`, `true`, `yes`).
+fn shared_build_cache_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Opt-in shared `CARGO_TARGET_DIR` for the interactive child.
+///
+/// The default leaves every agent worktree isolated. Only an affirmative
+/// `FEANORFS_SHARED_BUILD_CACHE`, a Cargo workspace root, and no explicit
+/// `CARGO_TARGET_DIR` share the main checkout's target directory.
+fn shared_build_cache_target_dir(
+    value: Option<&str>,
+    workspace_root: &Path,
+    has_workspace_manifest: bool,
+    existing_target_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if !shared_build_cache_enabled(value)
+        || existing_target_dir.is_some()
+        || !has_workspace_manifest
+    {
+        return None;
+    }
+    Some(workspace_root.join("target"))
+}
+
 /// Interactive lifecycle for `agent run`: acquire the lease, launch the child,
 /// reconcile continuously, flush on exit, and optionally clean an ephemeral
 /// worktree after a clean settled run.
@@ -1403,6 +1433,14 @@ pub async fn run_agent_interactive_with_options(
     let workspace_abs = workspace_root
         .canonicalize()
         .context("resolve shared workspace root")?;
+    let shared_cache = std::env::var_os("FEANORFS_SHARED_BUILD_CACHE");
+    let existing_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+    let shared_target_dir = shared_build_cache_target_dir(
+        shared_cache.as_deref().and_then(|value| value.to_str()),
+        &workspace_abs,
+        workspace_abs.join("Cargo.toml").is_file(),
+        existing_target_dir.as_deref(),
+    );
     let mut command_line = tokio::process::Command::new(&command[0]);
     command_line
         .args(&command[1..])
@@ -1413,6 +1451,9 @@ pub async fn run_agent_interactive_with_options(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if let Some(target_dir) = &shared_target_dir {
+        command_line.env("CARGO_TARGET_DIR", target_dir);
+    }
     let mut child = match InteractiveChild::spawn(&mut command_line) {
         Ok(child) => child,
         Err(error) => {
@@ -1998,6 +2039,36 @@ async fn drain_event_burst(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_build_cache_is_opt_in_and_preserves_isolation() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            shared_build_cache_target_dir(Some("1"), root, true, None),
+            Some(root.join("target"))
+        );
+        assert_eq!(
+            shared_build_cache_target_dir(Some(" TRUE "), root, true, None),
+            Some(root.join("target"))
+        );
+        assert!(shared_build_cache_target_dir(None, root, true, None).is_none());
+        assert!(shared_build_cache_target_dir(Some("0"), root, true, None).is_none());
+        assert!(shared_build_cache_target_dir(Some("false"), root, true, None).is_none());
+        assert!(
+            shared_build_cache_target_dir(Some("1"), root, false, None).is_none(),
+            "a folder without Cargo.toml has no shared target directory"
+        );
+        assert!(
+            shared_build_cache_target_dir(
+                Some("1"),
+                root,
+                true,
+                Some(std::ffi::OsStr::new("/elsewhere/target")),
+            )
+            .is_none(),
+            "an explicit CARGO_TARGET_DIR always wins"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn continuous_events_cannot_starve_debounce_deadline() {
