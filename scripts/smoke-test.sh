@@ -65,37 +65,52 @@ pass "server pid $SERVER_PID on :$PORT"
 
 SERVER_URL="http://127.0.0.1:$PORT"
 
-step "Client A: init + push"
+step "Client A: start + doctor + initial sync"
 cd "$CLIENT_A"
 mkdir -p src
 echo "hello from machine A" > hello.txt
 echo "nested content" > src/nested.rs
-"$FEANORFS" init "$SERVER_URL" --workspace "$WS" --encryption-key "$E2EE" --server-token "$TOKEN" >/dev/null
+"$FEANORFS" start "$SERVER_URL" --workspace "$WS" --encryption-key "$E2EE" --server-token "$TOKEN" --no-watch >/dev/null
 "$FEANORFS" doctor >/dev/null
 PUSH_JSON=$("$FEANORFS" --json push)
-echo "$PUSH_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['uploads']==2, d"
-pass "init + doctor + push (2 uploads)"
+echo "$PUSH_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['uploads']==0, d"
+LOG_JSON=$("$FEANORFS" --json log --limit 5)
+echo "$LOG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['entries'])>=1, d"
+pass "start + doctor + initial sync"
 
-step "Client B: join + lazy pull + hydrate + cat"
+step "Client B: join + full sync"
 cd "$CLIENT_B"
-"$FEANORFS" attach "$WS" --encryption-key "$E2EE" --server-url "$SERVER_URL" --server-token "$TOKEN" >/dev/null
-PULL_JSON=$("$FEANORFS" --json pull --lazy)
-echo "$PULL_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['placeholders']==2, d"
-[[ -f hello.txt ]] && [[ ! -s hello.txt ]] || fail "lazy placeholder missing or non-empty"
-"$FEANORFS" hydrate hello.txt >/dev/null
-CAT_OUT=$("$FEANORFS" cat hello.txt)
-[[ "$CAT_OUT" == "hello from machine A" ]] || fail "cat mismatch: $CAT_OUT"
-pass "join + lazy pull + hydrate + cat"
+"$FEANORFS" start --workspace "$WS" --encryption-key "$E2EE" --no-watch >/dev/null
+[[ "$(cat hello.txt)" == "hello from machine A" ]] || fail "client B join did not download hello.txt"
+[[ "$(cat src/nested.rs)" == "nested content" ]] || fail "client B join did not download src/nested.rs"
+pass "join + full sync"
 
 step "Client B: sync idempotent"
 SYNC_JSON=$("$FEANORFS" --json sync --no-watch)
 echo "$SYNC_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['uploads']==0 and d['downloads']==0, d"
 pass "sync --no-watch idempotent"
 
+step "Client A: push new file"
+cd "$CLIENT_A"
+echo "lazy payload" > lazy.txt
+PUSH_JSON=$("$FEANORFS" --json push)
+echo "$PUSH_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['uploads']==1, d"
+pass "push new file"
+
+step "Client B: lazy pull + hydrate + cat"
+cd "$CLIENT_B"
+PULL_JSON=$("$FEANORFS" --json pull --lazy)
+echo "$PULL_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['placeholders']==1, d"
+[[ -f lazy.txt ]] && [[ ! -s lazy.txt ]] || fail "lazy placeholder missing or non-empty"
+"$FEANORFS" hydrate lazy.txt >/dev/null
+CAT_OUT=$("$FEANORFS" cat lazy.txt)
+[[ "$CAT_OUT" == "lazy payload" ]] || fail "cat mismatch: $CAT_OUT"
+pass "lazy pull + hydrate + cat"
+
 step "Client A: agent spawn + run"
 cd "$CLIENT_A"
 "$FEANORFS" agent spawn ci1 >/dev/null
-AGENT_LIST=$("$FEANORFS" agent list)
+AGENT_LIST=$("$FEANORFS" agent status)
 echo "$AGENT_LIST" | grep -q ci1 || fail "agent not listed"
 "$FEANORFS" agent run ci1 -- sh -c 'echo agent-ok' | grep -q agent-ok || fail "agent run failed"
 pass "agent spawn + list + run"
@@ -108,11 +123,11 @@ SUM2=$("$FEANORFS" --json summary)
 echo "$SUM2" | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'hello.txt' in d.get('files_modified',[]), d"
 pass "summary detects modification"
 
-step "Client A: push update + workspaces"
+step "Client A: push update + log"
 "$FEANORFS" push >/dev/null
-WS_LIST=$("$FEANORFS" workspaces)
-echo "$WS_LIST" | grep -q "$WS" || fail "workspace not listed on server"
-pass "push update + workspaces"
+LOG_JSON=$("$FEANORFS" --json log --limit 5)
+echo "$LOG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['entries'])>=2, d"
+pass "push update + log"
 
 step "Client A: status --json"
 STATUS_JSON=$("$FEANORFS" --json status)
