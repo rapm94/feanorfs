@@ -110,6 +110,34 @@ mod version_tests {
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
+    /// Reads a `POST /api/upload` request until its entire body has arrived.
+    ///
+    /// Reading only the headers leaves unread body bytes in the kernel receive
+    /// buffer; closing such a socket sends an immediate TCP RST on Windows,
+    /// which can destroy the response the client is still reading.
+    async fn drain_http_post_request(stream: &mut tokio::net::TcpStream, expected_body_len: usize) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut request = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0_u8; 8 * 1024];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "connection closed before the HTTP headers ended");
+            request.extend_from_slice(&chunk[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+
+        let mut body_read = request.len() - header_end;
+        while body_read < expected_body_len {
+            let mut chunk = [0_u8; 64 * 1024];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "connection closed before the HTTP body ended");
+            body_read += read;
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(
         windows,
@@ -126,15 +154,13 @@ mod version_tests {
             first.read_exact(&mut [0_u8; 16]).await.unwrap();
             drop(first);
             let (mut second, _) = listener.accept().await.unwrap();
-            let mut received = 0;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while received < BODY {
-                received += second.read(&mut buffer).await.unwrap();
-            }
+            drain_http_post_request(&mut second, BODY).await;
             second
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            second.flush().await.unwrap();
+            let _ = second.shutdown().await;
             listener
         });
         const BODY: usize = 4 * 1024 * 1024;
@@ -186,6 +212,7 @@ mod version_tests {
         const BODY: usize = 4 * 1024 * 1024;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let hub = tokio::spawn(async move {
             // Rejects the first upload with an early 503, then closes without
             // draining the rest of the 4 MiB request body.
@@ -197,18 +224,20 @@ mod version_tests {
                 )
                 .await
                 .unwrap();
+            let _ = first.flush().await;
             drop(first);
 
             let (mut second, _) = listener.accept().await.unwrap();
-            let mut received = 0;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while received < BODY {
-                received += second.read(&mut buffer).await.unwrap();
-            }
+            drain_http_post_request(&mut second, BODY).await;
             second
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            second.flush().await.unwrap();
+            let _ = second.shutdown().await;
+            // Hold the listener and socket until the client has read the
+            // whole response; dropping them early races the client on Windows.
+            let _ = done_rx.await;
         });
 
         let hash = "a".repeat(64);
@@ -217,6 +246,7 @@ mod version_tests {
             .upload_object("workspace", &hash, vec![1; BODY])
             .await
             .unwrap();
+        let _ = done_tx.send(());
         hub.await.unwrap();
     }
 
