@@ -19,13 +19,16 @@
 //! - `controller`: the shared controller core, loop, and runner-owned handle.
 //! - `interactive`: `agent run` lifecycle, child process ownership, and
 //!   ephemeral cleanup.
-//! - `tests`: controller and interactive unit coverage.
+//! - `jail`: opt-in OS write-boundary confinement for the interactive child.
+//! - `tests`: controller, interactive, and jail unit coverage.
 
 mod controller;
 mod interactive;
+mod jail;
 #[cfg(test)]
 mod tests;
 
 pub use controller::{spawn_runner_controller, LiveFinalOutcome, RunnerControllerHandle};
 pub use feanorfs_agent_core::live_reconciliation_health;
-pub use interactive::run_agent_interactive_with_options;
+pub use interactive::run_agent_interactive_with_run_options;
+pub use jail::{AgentJailMode, InteractiveRunOptions};

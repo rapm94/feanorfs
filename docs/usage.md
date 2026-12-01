@@ -378,7 +378,7 @@ Log verbosity can be tuned via `RUST_LOG` (see [Environment](#environment) below
 | `agent` | Isolated agent workspaces (`status`, `spawn`, `land`, …) |
 | `conflicts` | List and resolve sync conflicts (`keep`, `show`) |
 
-Hidden aliases remain for scripts: `setup`, `init`, `join`, `attach`, `connect`, `push`, `pull`, `watch`, `show-key`, `workspaces`, `prune-ignored`, `events`, `mcp`, `agent check`, `agent commit`, `conflicts open`, `conflicts history`.
+Hidden aliases remain for scripts: `push`, `pull`, `watch`, `prune-ignored`, `events`, `mcp`, `conflicts open`, `conflicts history`. The former `setup`/`init`, `join`, `attach`, `connect`, `show-key`, and `workspaces` aliases are gone; use `feanorfs start` instead (plus `config --key`, `agent status`, and `agent land` for their narrower jobs).
 
 ### `start` — create, join, or resume (recommended entry point)
 
@@ -416,7 +416,7 @@ feanorfs start --foreground                       # keep watcher attached to ter
 | `--no-watch` | Sync once and exit (no watch loop) |
 | `--foreground` | Keep the watcher attached to the terminal instead of installing a user service |
 
-Hidden `init` / `setup` / `attach` / `join` remain for scripts: they configure only. Use `feanorfs start` for the full onboarding flow: initial sync, automatic service, and the desktop tray when installed.
+`feanorfs start` is the only onboarding and re-link path: it configures, runs the initial sync, installs the automatic service, and registers the desktop tray when installed. Re-link an existing workspace with `feanorfs start --workspace <ID> --encryption-key <KEY> <server-or-folder>`; there is no separate configure-only command.
 
 The automatic private hub prefers port 3030. On a fresh profile, if another
 application already owns that port, `start` scans a bounded stable fallback
@@ -839,7 +839,7 @@ feanorfs agent guard <PATH>... [--for <NAME>] [--require-scope] [--hook]
 
 | Subcommand | Description |
 |---|---|
-| `status` | List all agents (enriched when server reachable; names-only offline). Hidden `agent list` returns legacy JSON `{"agents": ["name"]}`. |
+| `status` | List all agents (enriched when server reachable; names-only offline). Use `agent status <NAME>` to preview one agent's changes. |
 | `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; ignored paths such as `node_modules/` are not copied |
 | `refresh` | Pull cloud changes the agent hasn't touched. `--replace` discards agent-local edits after preserving them as a parent snapshot. |
 | `land` | Apply clean work, upload, register conflicts |
@@ -889,7 +889,7 @@ are copies: after upgrading FeanorFS, `feanorfs integrate status` reports a
 host whose skill differs from the new binary's as partially configured, and
 `feanorfs integrate` refreshes it.
 
-**Isolation caveat:** data isolation only — see [threat-model.md](threat-model.md).
+**Isolation caveat:** data isolation only — see [threat-model.md](threat-model.md). When running untrusted or parallel agent commands locally, pass `feanorfs agent run --jail <name> -- <command>` to confine child filesystem writes to `$FEANORFS_AGENT_DIR`, temp directories, and any shared `CARGO_TARGET_DIR` (or `--readonly` to deny filesystem writes), enforced via macOS Seatbelt or Linux Landlock and failing closed on unsupported platforms as defense in depth.
 
 Agent signals are encrypted snapshots with no file-tree changes: they create
 no project files, never dirty Git, and keep the hub opaque. See

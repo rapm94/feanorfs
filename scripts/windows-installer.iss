@@ -56,45 +56,101 @@ Filename: "{app}\feanorfs-tray.exe"; Parameters: "--first-run"; WorkingDir: "{%U
 const
   UserEnvironmentKey = 'Environment';
 
+function NormalizePathSegment(S: String): String;
+var
+  Done: Boolean;
+begin
+  Result := Trim(S);
+  Done := False;
+  while (not Done) and (Length(Result) > 0) do
+  begin
+    if Result[Length(Result)] = '\' then
+      Delete(Result, Length(Result), 1)
+    else
+      Done := True;
+  end;
+end;
+
 procedure AddInstallDirToPath;
 var
   AppDir: String;
   CurrentPath: String;
-  PaddedPath: String;
+  Remaining: String;
+  Segment: String;
+  Semi: Integer;
+  Found: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
   if not RegQueryStringValue(HKCU, UserEnvironmentKey, 'Path', CurrentPath) then
     CurrentPath := '';
-  PaddedPath := ';' + Uppercase(CurrentPath) + ';';
-  if Pos(';' + Uppercase(AppDir) + ';', PaddedPath) = 0 then
+  Found := False;
+  Remaining := CurrentPath;
+  while (Remaining <> '') and (not Found) do
   begin
-    if CurrentPath <> '' then
+    Semi := Pos(';', Remaining);
+    if Semi = 0 then
     begin
-      if CurrentPath[Length(CurrentPath)] <> ';' then
-        CurrentPath := CurrentPath + ';';
+      Segment := Remaining;
+      Remaining := '';
+    end
+    else
+    begin
+      Segment := Copy(Remaining, 1, Semi - 1);
+      Remaining := Copy(Remaining, Semi + 1, Length(Remaining) - Semi);
     end;
-    if not RegWriteExpandStringValue(
-      HKCU, UserEnvironmentKey, 'Path', CurrentPath + AppDir) then
-      RaiseException('FeanorFS was installed, but its CLI could not be added to your user PATH.');
+    if CompareText(NormalizePathSegment(Segment), NormalizePathSegment(AppDir)) = 0 then
+      Found := True;
   end;
+  if Found then
+    exit;
+  if CurrentPath = '' then
+    CurrentPath := AppDir
+  else
+  begin
+    if CurrentPath[Length(CurrentPath)] <> ';' then
+      CurrentPath := CurrentPath + ';';
+    CurrentPath := CurrentPath + AppDir;
+  end;
+  if not RegWriteExpandStringValue(HKCU, UserEnvironmentKey, 'Path', CurrentPath) then
+    RaiseException('FeanorFS was installed, but its CLI could not be added to your user PATH.');
 end;
 
 procedure RemoveInstallDirFromPath;
 var
   AppDir: String;
   CurrentPath: String;
+  Remaining: String;
+  Segment: String;
+  Rebuilt: String;
+  Semi: Integer;
 begin
-  AppDir := ExpandConstant('{app}');
+  AppDir := NormalizePathSegment(ExpandConstant('{app}'));
   if not RegQueryStringValue(HKCU, UserEnvironmentKey, 'Path', CurrentPath) then
     exit;
-  if CompareText(CurrentPath, AppDir) = 0 then
-    CurrentPath := ''
-  else
+  Rebuilt := '';
+  Remaining := CurrentPath;
+  while Remaining <> '' do
   begin
-    StringChangeEx(CurrentPath, AppDir + ';', '', True);
-    StringChangeEx(CurrentPath, ';' + AppDir, '', True);
+    Semi := Pos(';', Remaining);
+    if Semi = 0 then
+    begin
+      Segment := Remaining;
+      Remaining := '';
+    end
+    else
+    begin
+      Segment := Copy(Remaining, 1, Semi - 1);
+      Remaining := Copy(Remaining, Semi + 1, Length(Remaining) - Semi);
+    end;
+    if (NormalizePathSegment(Segment) <> '') and
+       (CompareText(NormalizePathSegment(Segment), AppDir) <> 0) then
+    begin
+      if Rebuilt <> '' then
+        Rebuilt := Rebuilt + ';';
+      Rebuilt := Rebuilt + Segment;
+    end;
   end;
-  RegWriteExpandStringValue(HKCU, UserEnvironmentKey, 'Path', CurrentPath);
+  RegWriteExpandStringValue(HKCU, UserEnvironmentKey, 'Path', Rebuilt);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -272,15 +272,10 @@ def run_feanorfs(args, scenario, scenario_path, tmp):
         url, key = f"http://127.0.0.1:{port}", secrets.token_hex(32)
         names = sorted({agent["machine"] for agent in scenario["agents"]})
         machines = {name: Machine(args.bin, tmp, name) for name in names}
-        for index, machine in enumerate(machines.values()):
+        for machine in machines.values():
             git(tmp, "clone", "-q", str(origin), str(machine.folder))
-            if index == 0:
-                machine.run("setup", "--workspace", "eval", "--encryption-key", key,
-                            "--token", token, url)
-            else:
-                machine.run("attach", "eval", "--encryption-key", key,
-                            "--server-url", url, "--token", token)
-            machine.run("sync", "--no-watch")
+            machine.run("start", "--no-watch", "--workspace", "eval",
+                        "--encryption-key", key, "--token", token, url)
         for agent in scenario["agents"]:
             machines[agent["machine"]].run("agent", "spawn", agent["name"])
         watchers = [m.popen("sync") for m in machines.values()]

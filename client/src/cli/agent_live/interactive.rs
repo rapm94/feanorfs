@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use super::controller::{
     prepare_controller, run_controller_loop, Control, LiveFinalOutcome, Owner,
 };
+use super::{jail, InteractiveRunOptions};
 use crate::cli::process_tree;
 fn shared_build_cache_enabled(value: Option<&str>) -> bool {
     matches!(
@@ -38,15 +39,14 @@ pub(super) fn shared_build_cache_target_dir(
     Some(workspace_root.join("target"))
 }
 
-/// Interactive lifecycle for `agent run`: acquire the lease, launch the child,
-/// reconcile continuously, flush on exit, and optionally clean an ephemeral
-/// worktree after a clean settled run.
-pub async fn run_agent_interactive_with_options(
+/// Interactive lifecycle for `agent run` with opt-in OS write-boundary confinement.
+pub async fn run_agent_interactive_with_run_options(
     workspace_root: &Path,
     name: &str,
     command: &[String],
-    ephemeral: bool,
+    options: InteractiveRunOptions,
 ) -> Result<LiveFinalOutcome> {
+    let ephemeral = options.ephemeral;
     let config = feanorfs_client::load_config(workspace_root)?;
     ensure!(
         config.format_version >= 3,
@@ -77,9 +77,20 @@ pub async fn run_agent_interactive_with_options(
         workspace_abs.join("Cargo.toml").is_file(),
         existing_target_dir.as_deref(),
     );
-    let mut command_line = tokio::process::Command::new(&command[0]);
+    let mut command_line = match jail::build_command(
+        command,
+        options.jail,
+        &agent_path,
+        shared_target_dir.as_deref(),
+    ) {
+        Ok(command_line) => command_line,
+        Err(error) => {
+            runtime.core.active = false;
+            runtime.core.publish_status();
+            return Err(error).with_context(|| format!("prepare agent command '{}'", command[0]));
+        }
+    };
     command_line
-        .args(&command[1..])
         .current_dir(&agent_path)
         .env("FEANORFS_AGENT", name)
         .env("FEANORFS_AGENT_DIR", agent_dir_abs)

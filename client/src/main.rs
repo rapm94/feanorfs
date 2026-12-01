@@ -416,8 +416,33 @@ mod cli_tests {
         Cli::try_parse_from(["feanorfs", "--json", "update"]).unwrap();
         Cli::try_parse_from(["feanorfs", "--json", "update", "--periodic"]).unwrap();
         Cli::try_parse_from(["feanorfs", "--json", "doctor", "--migration-report"]).unwrap();
-        Cli::try_parse_from(["feanorfs", "setup", "--workspace", "w"]).unwrap();
-        Cli::try_parse_from(["feanorfs", "init", "127.0.0.1:3030", "--workspace", "w"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "start", "--no-watch", "--workspace", "w"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "start",
+            "127.0.0.1:3030",
+            "--no-watch",
+            "--workspace",
+            "w",
+        ])
+        .unwrap();
+        for removed in [
+            &["feanorfs", "setup", "--workspace", "w"][..],
+            &["feanorfs", "init", "127.0.0.1:3030", "--workspace", "w"][..],
+            &["feanorfs", "join", "fnr1-deadbeef"][..],
+            &["feanorfs", "attach", "w", "--encryption-key", "a-key"][..],
+            &["feanorfs", "connect", "127.0.0.1:3030"][..],
+            &["feanorfs", "show-key"][..],
+            &["feanorfs", "workspaces"][..],
+            &["feanorfs", "agent", "check", "worker"][..],
+            &["feanorfs", "agent", "list"][..],
+            &["feanorfs", "agent", "commit", "worker"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(removed).is_err(),
+                "{removed:?} must be rejected"
+            );
+        }
         Cli::try_parse_from(["feanorfs", "disk"]).unwrap();
         Cli::try_parse_from(["feanorfs", "gc", "--idle-minutes", "5"]).unwrap();
         Cli::try_parse_from(["feanorfs", "peer", "add", "orders", "/tmp/orders"]).unwrap();
@@ -459,6 +484,35 @@ mod cli_tests {
         ])
         .unwrap();
         Cli::try_parse_from(["feanorfs", "fleet", "status"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs", "agent", "run", "a", "--jail", "--", "sh", "-c", "true",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "agent",
+            "run",
+            "a",
+            "--readonly",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ])
+        .unwrap();
+        assert!(Cli::try_parse_from([
+            "feanorfs",
+            "agent",
+            "run",
+            "a",
+            "--jail",
+            "--readonly",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ])
+        .is_err());
     }
 
     /// The tray app shells these exact argument shapes (`--` before untrusted values).

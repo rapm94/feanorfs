@@ -4,10 +4,8 @@ use std::path::{Path, PathBuf};
 
 use super::serve::{run_serve, ServeCli};
 use super::start::{run_start, run_start_json, StartOptions};
-use super::util::join_from_invite;
 use commands::{
-    run_attach, run_config, run_connect, run_doctor, run_ignore, run_join_interactive,
-    run_migration_report, run_retire, run_setup, run_stop, run_summary, run_workspaces,
+    run_config, run_doctor, run_ignore, run_migration_report, run_retire, run_stop, run_summary,
 };
 
 mod commands;
@@ -130,64 +128,6 @@ pub enum WorkspaceAction {
         /// A workspace already connected to the destination hub
         destination: PathBuf,
     },
-    /// Mirror this folder (legacy — prefer `feanorfs start`)
-    #[command(alias = "init", hide = true)]
-    Setup {
-        #[arg(short, long, default_value = "default")]
-        workspace: String,
-        server_url: Option<String>,
-        #[arg(long)]
-        encryption_key: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-        #[arg(long)]
-        local: bool,
-    },
-    /// Join via invite or manual flags (legacy — prefer `feanorfs start`)
-    #[command(hide = true)]
-    Join {
-        invite: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        encryption_key: Option<String>,
-        #[arg(long)]
-        server_url: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Link with explicit flags (legacy — prefer `feanorfs start --encryption-key …`)
-    #[command(hide = true)]
-    Attach {
-        workspace: String,
-        #[arg(long)]
-        encryption_key: String,
-        #[arg(long)]
-        server_url: Option<String>,
-        #[arg(long, visible_alias = "token")]
-        server_token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Cache server URL in ~/.feanorfs/global.json (legacy — prefer `feanorfs start <URL>`)
-    #[command(hide = true)]
-    Connect {
-        url: Option<String>,
-        #[arg(long = "token")]
-        token: Option<String>,
-        #[arg(long)]
-        lan: bool,
-    },
-    /// Show E2EE key (legacy — prefer `feanorfs config --key`)
-    #[command(hide = true)]
-    ShowKey,
-    /// List workspaces on the server (legacy)
-    #[command(hide = true, aliases = ["list", "ls"])]
-    Workspaces { server_url: Option<String> },
     /// NDJSON event stream for orchestrators
     #[command(hide = true)]
     Events,
@@ -254,64 +194,7 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
                 Box::pin(run_start(current_dir, opts)).await
             }
         }
-        WorkspaceAction::Setup {
-            workspace,
-            server_url,
-            encryption_key,
-            server_token,
-            lan,
-            local,
-        } => {
-            run_setup(
-                current_dir,
-                workspace,
-                server_url,
-                encryption_key,
-                server_token,
-                lan,
-                local,
-            )
-            .await
-        }
         WorkspaceAction::Stop { folder } => run_stop(current_dir, folder.as_deref(), json),
-        WorkspaceAction::Join {
-            invite,
-            workspace,
-            encryption_key,
-            server_token,
-            server_url,
-            lan,
-        } => {
-            if let Some(ref key) = encryption_key {
-                let ws = workspace.ok_or_else(|| {
-                    anyhow::anyhow!("--workspace is required with --encryption-key")
-                })?;
-                return run_attach(current_dir, ws, key.clone(), server_url, server_token, lan)
-                    .await;
-            }
-            if let Some(token) = invite {
-                return join_from_invite(current_dir, &token, true, false).await;
-            }
-            run_join_interactive(current_dir, lan).await
-        }
-        WorkspaceAction::Attach {
-            workspace,
-            encryption_key,
-            server_url,
-            server_token,
-            lan,
-        } => {
-            run_attach(
-                current_dir,
-                workspace,
-                encryption_key,
-                server_url,
-                server_token,
-                lan,
-            )
-            .await
-        }
-        WorkspaceAction::Connect { url, token, lan } => run_connect(url, token, lan).await,
         WorkspaceAction::Serve(args) => run_serve(args, json).await,
         WorkspaceAction::Service { action } => super::service::run(current_dir, action, json).await,
         WorkspaceAction::Pair {
@@ -345,7 +228,6 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
             super::recovery::run(current_dir, action, json).await
         }
         WorkspaceAction::Config { key } => run_config(current_dir, key),
-        WorkspaceAction::ShowKey => run_config(current_dir, true),
         WorkspaceAction::Doctor { migration_report } => {
             if migration_report {
                 run_migration_report(current_dir, json)
@@ -361,9 +243,6 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
             remove,
             clear,
         } => run_ignore(current_dir, pattern.as_deref(), remove, clear, json).await,
-        WorkspaceAction::Workspaces { server_url } => {
-            run_workspaces(current_dir, json, server_url).await
-        }
         WorkspaceAction::Summary {
             summarize,
             no_remember,

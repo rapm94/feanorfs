@@ -356,6 +356,15 @@ jobs:
         with:
           ref: ${{ needs.verify-release.outputs.sha }}
           persist-credentials: false
+      - name: Verify checked out release commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.verify-release.outputs.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            throw "Checkout is $actual, expected $env:EXPECTED_SHA."
+          }
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -419,6 +428,15 @@ jobs:
         with:
           ref: ${{ needs.verify-release.outputs.sha }}
           persist-credentials: false
+      - name: Verify checked out release commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.verify-release.outputs.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            throw "Checkout is $actual, expected $env:EXPECTED_SHA."
+          }
       - name: Download unsigned Windows binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -487,7 +505,7 @@ jobs:
           files: ${{ github.workspace }}\windows-installer\FeanorFS-windows-x86_64-setup.exe
           file-digest: SHA256
           timestamp-digest: SHA256
-      - name: Verify signatures and package Windows bundle
+      - name: Verify Authenticode signatures and stage installer
         shell: pwsh
         run: |
           $installer = "windows-installer/FeanorFS-windows-x86_64-setup.exe"
@@ -500,7 +518,23 @@ jobs:
             }
             $evidence += "$file status=$($signature.Status) subject=$($signature.SignerCertificate.Subject)"
           }
+          $evidence | Set-Content -Encoding utf8NoBOM FeanorFS-windows-x86_64.signatures.txt
+          Copy-Item $installer FeanorFS-windows-x86_64-setup.exe
+      - name: Smoke signed Windows installer
+        shell: pwsh
+        run: >-
+          scripts/smoke-windows-installer.ps1
+          FeanorFS-windows-x86_64-setup.exe
+          native/feanorfs.exe
+          native/feanorfs-tray.exe
+          -RequireAuthenticode
+      - name: Package Windows bundle and record verification evidence
+        shell: pwsh
+        run: |
+          $evidence = @(Get-Content FeanorFS-windows-x86_64.signatures.txt)
+          $evidence += "installer-smoke status=Passed"
           $evidence | Set-Content -Encoding utf8NoBOM FeanorFS-windows-x86_64.verification.txt
+          Remove-Item FeanorFS-windows-x86_64.signatures.txt
           Compress-Archive -Path @("native/feanorfs.exe", "native/feanorfs-tray.exe") -DestinationPath FeanorFS-windows-x86_64.zip
           $hash = (Get-FileHash -Algorithm SHA256 FeanorFS-windows-x86_64.zip).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText(
@@ -508,7 +542,6 @@ jobs:
             "$hash  FeanorFS-windows-x86_64.zip`n",
             [Text.UTF8Encoding]::new($false)
           )
-          Copy-Item $installer FeanorFS-windows-x86_64-setup.exe
           $installerHash = (Get-FileHash -Algorithm SHA256 FeanorFS-windows-x86_64-setup.exe).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText(
             "FeanorFS-windows-x86_64-setup.exe.sha256",
@@ -524,14 +557,6 @@ jobs:
             }
           }
           Copy-Item scripts/install.ps1 feanorfs-windows-installer.ps1
-      - name: Smoke signed Windows installer
-        shell: pwsh
-        run: >-
-          scripts/smoke-windows-installer.ps1
-          FeanorFS-windows-x86_64-setup.exe
-          native/feanorfs.exe
-          native/feanorfs-tray.exe
-          -RequireAuthenticode
       - name: Smoke signed Windows product lifecycle
         # Same F1/F2 deferral as the unsigned smoke above.
         continue-on-error: true

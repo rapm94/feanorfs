@@ -11,7 +11,6 @@ Canonical fixtures live in `common/src/agent_contract.rs`. Snapshot tests in `cl
 | Operation | CLI | Rust (`Workspace`) | JSON result type |
 |-----------|-----|-------------------|------------------|
 | List agents | `agent status` | `list()` + CLI-only status enrichment | `AgentListOfflineResult` (SDK), `AgentListResult` (CLI enriched) |
-| List agents (legacy) | hidden `agent list` | — | always `AgentListOfflineResult` (plain names, even when online) |
 | Spawn | `agent spawn <name>` | `spawn(name, opts)` | `SpawnResult` |
 | Agent path | `agent run <name> -- …` | `agent_path(name)` | absolute global worktree path |
 | Preview | `agent status <name>` | `status(name)` | `AgentCheckResult` |
@@ -182,7 +181,7 @@ child’s terminal message only.
 
 ### `AgentListOfflineResult`
 
-Plain name list — returned by SDK embeddings (`feanorfs-agent-core`, `feanorfs-ffi`, `@feanorfs/agent`) and by the CLI when the hub is unreachable. Also returned by hidden `agent list` even when online.
+Plain name list — returned by SDK embeddings (`feanorfs-agent-core`, `feanorfs-ffi`, `@feanorfs/agent`) and by the CLI when the hub is unreachable.
 
 ```json
 {"agents":["ci1","ci2"]}
