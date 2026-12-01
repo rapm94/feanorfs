@@ -80,23 +80,14 @@ impl ClientDb {
         })
     }
 
-    /// Records server mtimes for many paths in one locked state rewrite.
+    /// Records server mtimes for a whole upload pass as one WAL append.
     ///
     /// Upload passes used to rewrite the whole JSON state file once per
     /// uploaded file; batching turns an O(n) state-size write per file into a
-    /// single write for the whole pass.
+    /// single append that leaves `local_state.json` untouched until the next
+    /// compaction.
     pub async fn set_cache_server_mtimes(&self, updates: &[(String, i64)]) -> Result<()> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        self.state.with_write(|state| {
-            for (path, server_mtime) in updates {
-                if let Some(entry) = state.local_files.get_mut(path) {
-                    entry.server_mtime = *server_mtime;
-                }
-            }
-            Ok(())
-        })
+        self.state.append_server_mtimes(updates)
     }
 
     pub async fn bulk_upsert_cache_entries(&self, entries: &[CacheEntry]) -> Result<()> {

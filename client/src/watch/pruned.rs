@@ -152,20 +152,71 @@ impl DirtyCoalescer {
     }
 }
 
-/// Sleeps out the debounce window, then merges everything queued after the
-/// first signal into one coalesced signal.
+/// Sleeps out one debounce window, then merges everything queued after the
+/// first signal into one coalesced signal. A burst that keeps arriving is
+/// capped at 500 ms so a caller never waits on silence that never comes.
+#[cfg(test)]
 pub(crate) async fn coalesce_watch_burst(
     first: WatchSignal,
     rx: &mut tokio::sync::mpsc::Receiver<WatchSignal>,
     delay: Duration,
 ) -> WatchSignal {
+    coalesce_watch_burst_bounded(first, rx, delay, delay.max(Duration::from_millis(500))).await
+}
+
+/// Adaptive bounded coalescing: a lone change settles after one `quiet`
+/// window, while a burst that keeps arriving faster than `quiet` is flushed
+/// at `max_wait` (draining whatever is already queued) instead of waiting for
+/// a silence that may never arrive.
+pub(crate) async fn coalesce_watch_burst_bounded(
+    first: WatchSignal,
+    rx: &mut tokio::sync::mpsc::Receiver<WatchSignal>,
+    quiet: Duration,
+    max_wait: Duration,
+) -> WatchSignal {
     let mut coalescer = DirtyCoalescer::default();
     coalescer.push(first);
-    tokio::time::sleep(delay).await;
-    while let Ok(signal) = rx.try_recv() {
-        coalescer.push(signal);
+    if quiet.is_zero() || max_wait.is_zero() {
+        drain_ready(rx, &mut coalescer);
+        return coalescer.into_signal();
+    }
+    let deadline = tokio::time::Instant::now() + max_wait;
+    // Settle for one quiet window first, so a lone save is dispatched
+    // promptly; a burst still arriving extends the wait up to the cap.
+    tokio::time::sleep(quiet.min(max_wait)).await;
+    if !drain_ready(rx, &mut coalescer) {
+        // Nothing followed the first signal within `quiet`: the burst ended.
+        return coalescer.into_signal();
+    }
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            drain_ready(rx, &mut coalescer);
+            break;
+        }
+        match tokio::time::timeout(quiet.min(deadline - now), rx.recv()).await {
+            Ok(Some(signal)) => {
+                coalescer.push(signal);
+                drain_ready(rx, &mut coalescer);
+            }
+            Ok(None) | Err(_) => break,
+        }
     }
     coalescer.into_signal()
+}
+
+/// Moves every already-queued signal into the coalescer, reporting whether it
+/// drained anything.
+fn drain_ready(
+    rx: &mut tokio::sync::mpsc::Receiver<WatchSignal>,
+    coalescer: &mut DirtyCoalescer,
+) -> bool {
+    let mut drained = false;
+    while let Ok(signal) = rx.try_recv() {
+        coalescer.push(signal);
+        drained = true;
+    }
+    drained
 }
 
 /// The notify calls the pruner needs, so registration is testable without a

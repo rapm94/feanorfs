@@ -1,5 +1,7 @@
 use super::*;
 
+use super::super::status::build_status_with_watch_all;
+
 #[cfg(unix)]
 #[tokio::test]
 async fn pending_reaper_status_roundtrip_preserves_exact_handoff_identity() {
@@ -328,4 +330,152 @@ fn status_projects_runner_and_watcher_separately() {
     assert!(status.runners.contains_key("/same"));
     assert_eq!(status.workspaces.len(), 1);
     assert_eq!(status.runners.len(), 1);
+    assert!(status.watch_all.is_none());
+}
+
+fn watch_all_managed_child(pid: u32, start: u64, state: ChildState) -> ManagedChild {
+    let mut managed = ManagedChild::new(ChildSpec {
+        kind: ChildKind::Workspace(cwp(super::super::child::WATCH_ALL_PLACEHOLDER)),
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        env: Vec::new(),
+        restart_on_zero_exit: true,
+    });
+    managed.owned_pid = Some(pid);
+    managed.owned_process_start_id = Some(process_tree::process_start_identifier(
+        pid,
+        "watch-all-status-test",
+    ));
+    managed.owned_since = start;
+    managed.state = state;
+    managed
+}
+
+fn watch_all_heartbeat(
+    pid: u32,
+    start: u64,
+    workspaces: &[(&str, bool, u32)],
+) -> super::super::status::WatchAllStatus {
+    super::super::status::WatchAllStatus {
+        pid,
+        started_at: start,
+        updated_at: start,
+        workspaces: workspaces
+            .iter()
+            .map(|(path, running, restarts)| {
+                (
+                    (*path).to_string(),
+                    super::super::status::WatchAllWorkspaceStatus {
+                        running: *running,
+                        restarts: *restarts,
+                        updated_at: start,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn watch_all_child_is_projected_separately_from_workspace_entries() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let children = BTreeMap::from([(
+        super::super::child::WATCH_ALL_CHILD_KEY.to_string(),
+        watch_all_managed_child(std::process::id(), start, ChildState::Running),
+    )]);
+    let status = build_status_with_watch_all(&children, start, None);
+    let watch_all = status.watch_all.as_ref().expect("shared watcher projected");
+    assert_eq!(watch_all.state, ChildState::Running);
+    assert_eq!(watch_all.pid, Some(std::process::id()));
+    assert!(
+        status.workspaces.is_empty(),
+        "the synthetic placeholder must never appear as a workspace"
+    );
+}
+
+#[test]
+fn watch_all_heartbeat_projects_running_and_backoff_workspaces() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let children = BTreeMap::from([(
+        super::super::child::WATCH_ALL_CHILD_KEY.to_string(),
+        watch_all_managed_child(std::process::id(), start, ChildState::Running),
+    )]);
+    let heartbeat = watch_all_heartbeat(
+        std::process::id(),
+        start,
+        &[("/ws/running", true, 0), ("/ws/backoff", false, 2)],
+    );
+
+    let status = build_status_with_watch_all(&children, start, Some(&heartbeat));
+    let running = &status.workspaces["/ws/running"];
+    assert_eq!(running.state, ChildState::Running);
+    assert_eq!(running.restarts, 0);
+    assert_eq!(running.pid, Some(std::process::id()));
+    assert_eq!(running.since, start);
+    assert!(child_is_running(&status, "/ws/running"));
+
+    let backoff = &status.workspaces["/ws/backoff"];
+    assert_eq!(backoff.state, ChildState::Backoff);
+    assert_eq!(backoff.restarts, 2);
+    assert!(!child_is_running(&status, "/ws/backoff"));
+}
+
+#[test]
+fn watch_all_heartbeat_ignores_stale_or_foreign_instances() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let children = BTreeMap::from([(
+        super::super::child::WATCH_ALL_CHILD_KEY.to_string(),
+        watch_all_managed_child(std::process::id(), start, ChildState::Running),
+    )]);
+
+    // Different PID: a stale heartbeat from a previous watcher.
+    let foreign_pid = watch_all_heartbeat(999_999, start, &[("/ws", true, 0)]);
+    let status = build_status_with_watch_all(&children, start, Some(&foreign_pid));
+    assert!(
+        status.workspaces.is_empty(),
+        "a foreign PID must never claim workspace liveness"
+    );
+
+    // Same PID but the recorded start is outside the clock-skew window.
+    let foreign_start = watch_all_heartbeat(
+        std::process::id(),
+        start.saturating_add(30),
+        &[("/ws", true, 0)],
+    );
+    let status = build_status_with_watch_all(&children, start, Some(&foreign_start));
+    assert!(status.workspaces.is_empty());
+}
+
+#[test]
+fn watch_all_heartbeat_removal_drops_the_workspace_claim() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let children = BTreeMap::from([(
+        super::super::child::WATCH_ALL_CHILD_KEY.to_string(),
+        watch_all_managed_child(std::process::id(), start, ChildState::Running),
+    )]);
+    let heartbeat = watch_all_heartbeat(std::process::id(), start, &[("/ws/a", true, 0)]);
+    let before = build_status_with_watch_all(&children, start, Some(&heartbeat));
+    assert!(before.workspaces.contains_key("/ws/a"));
+
+    // The watcher removes the entry after its task is aborted.
+    let heartbeat = watch_all_heartbeat(std::process::id(), start, &[]);
+    let after = build_status_with_watch_all(&children, start, Some(&heartbeat));
+    assert!(
+        !after.workspaces.contains_key("/ws/a"),
+        "a removed workspace must not keep its Running claim"
+    );
+    assert!(!child_is_running(&after, "/ws/a"));
+}
+
+#[test]
+fn watch_all_stopping_mirrors_for_reported_workspaces() {
+    let start = process_start_epoch(std::process::id()).unwrap_or(1);
+    let children = BTreeMap::from([(
+        super::super::child::WATCH_ALL_CHILD_KEY.to_string(),
+        watch_all_managed_child(std::process::id(), start, ChildState::Stopping),
+    )]);
+    let heartbeat = watch_all_heartbeat(std::process::id(), start, &[("/ws", true, 0)]);
+    let status = build_status_with_watch_all(&children, start, Some(&heartbeat));
+    assert_eq!(status.workspaces["/ws"].state, ChildState::Stopping);
+    assert!(!child_is_running(&status, "/ws"));
 }

@@ -498,7 +498,8 @@ async fn desired_runner_spec_is_exact_redacted_and_state_gated() {
     registry.workspaces.push(canonical.clone());
     registry.runners.push(canonical.clone());
 
-    let desired = desired_specs(&registry, &None).unwrap();
+    let desired =
+        super::super::child::desired_specs_with_multiplex(&registry, &None, false).unwrap();
     let watcher = &desired[&workspace_child_key(canonical.as_str())];
     assert_eq!(watcher.kind, ChildKind::Workspace(canonical.clone()));
     assert!(watcher.restart_on_zero_exit);
@@ -569,26 +570,35 @@ async fn desired_runner_spec_is_exact_redacted_and_state_gated() {
 }
 
 #[test]
-fn multiplex_watcher_env_accepts_only_affirmative_values() {
+fn multiplex_watcher_env_is_default_on_with_explicit_opt_out() {
     use super::super::child::multiplex_watcher_enabled_from;
 
-    for value in [Some("1"), Some("true"), Some(" TRUE "), Some("yes")] {
-        assert!(
-            multiplex_watcher_enabled_from(value),
-            "{value:?} must enable the multiplexed watcher"
-        );
-    }
     for value in [
         None,
         Some(""),
-        Some("0"),
-        Some("false"),
-        Some("no"),
+        Some("   "),
+        Some("1"),
+        Some("true"),
+        Some(" TRUE "),
+        Some("yes"),
         Some("on"),
     ] {
         assert!(
+            multiplex_watcher_enabled_from(value),
+            "{value:?} must keep the multiplexed watcher enabled"
+        );
+    }
+    for value in [
+        Some("0"),
+        Some("false"),
+        Some(" FALSE "),
+        Some("no"),
+        Some("off"),
+        Some(" OFF "),
+    ] {
+        assert!(
             !multiplex_watcher_enabled_from(value),
-            "{value:?} must keep per-workspace children"
+            "{value:?} must opt out to per-workspace children"
         );
     }
 }

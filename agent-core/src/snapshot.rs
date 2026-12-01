@@ -1,5 +1,6 @@
 use crate::fs_util::atomic_write_durable;
 use crate::paths::validate_name;
+use crate::prepared_tree::PreparedTreeBundle;
 use crate::{ObjectStore, SwapHeadResult, SyncCtx};
 use anyhow::{bail, Context, Result};
 use feanorfs_common::{
@@ -732,14 +733,47 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
     async fn write_inner(&self, input: SnapshotInput<'_>, upload_manifest: bool) -> Result<String> {
         let bundle = flat_to_tree_with_conflicts(input.files, input.conflicts)?;
         let root = self.objects.put_bundle(&bundle).await?;
+        self.finish_write(
+            root,
+            input.parents,
+            input.author,
+            input.message,
+            upload_manifest,
+        )
+        .await
+    }
+
+    /// Writes a snapshot for an already sealed tree bundle built by the caller
+    /// (for example an incremental splice), avoiding a second tree build.
+    pub(crate) async fn write_prepared(
+        &self,
+        prepared: PreparedTreeBundle,
+        parents: Vec<String>,
+        author: &str,
+        message: Option<String>,
+        upload_manifest: bool,
+    ) -> Result<String> {
+        let root = self.objects.put_prepared_bundle(&prepared).await?;
+        self.finish_write(root, parents, author, message, upload_manifest)
+            .await
+    }
+
+    async fn finish_write(
+        &self,
+        root: String,
+        parents: Vec<String>,
+        author: &str,
+        message: Option<String>,
+        upload_manifest: bool,
+    ) -> Result<String> {
         let id = self
             .objects
             .put_snapshot(&Snapshot {
                 root,
-                parents: input.parents,
-                author: input.author.to_string(),
+                parents,
+                author: author.to_string(),
                 created_at_ms: feanorfs_common::now_unix_ms(),
-                message: input.message,
+                message,
             })
             .await?;
         let hashes = if upload_manifest {

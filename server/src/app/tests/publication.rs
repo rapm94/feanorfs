@@ -758,3 +758,140 @@ async fn plain_head_get_keeps_the_immediate_shape() {
     assert_eq!(body["snapshot_id"], serde_json::Value::Null);
     assert!(body.get("wait_supported").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Publication fast paths (A3)
+// ---------------------------------------------------------------------------
+
+async fn seed_object(app: &axum::Router, workspace: &str, bytes: &[u8]) -> String {
+    let hash = hash_bytes(bytes);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/upload?workspace_id={workspace}&path=object&hash={hash}&size={}&mtime=0&object=true",
+                bytes.len()
+            ))
+            .body(Body::from(bytes.to_vec()))
+            .expect("build object upload"),
+        )
+        .await
+        .expect("send object upload");
+    assert_eq!(response.status(), StatusCode::OK);
+    hash
+}
+
+fn manifest_request(workspace: &str, snapshot_id: &str, body: String) -> Request<Body> {
+    Request::post(format!(
+        "/api/manifest?workspace_id={workspace}&snapshot_id={snapshot_id}"
+    ))
+    .header("x-feanorfs-format", "3")
+    .body(Body::from(body))
+    .expect("build manifest request")
+}
+
+#[tokio::test]
+async fn set_format_fast_path_does_not_need_the_exclusive_lock() {
+    let state = app_state().await;
+    let snapshot = "a".repeat(64);
+    state
+        .db
+        .upsert_manifest("ws", &snapshot, format!("{snapshot}\n").as_bytes())
+        .await
+        .expect("store manifest");
+    state.db.swap_head("ws", None, &snapshot).await.unwrap();
+    state
+        .db
+        .set_workspace_format("ws", 3)
+        .await
+        .expect("set format");
+    let app = build_router(state.clone());
+    // A held read guard would deadlock a `write()` acquisition forever.
+    let held_read = state.publication_lock.read().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.oneshot(
+            Request::post("/api/workspace/format?workspace_id=ws&format_version=3")
+                .header("x-feanorfs-format", "3")
+                .body(Body::empty())
+                .expect("build format request"),
+        ),
+    )
+    .await
+    .expect("already format v3 must not wait for the write lock")
+    .expect("send format request");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(held_read);
+}
+
+#[tokio::test]
+async fn set_format_restamp_still_releases_a_migration_fence() {
+    let state = app_state().await;
+    let snapshot = "b".repeat(64);
+    state
+        .db
+        .upsert_manifest("ws", &snapshot, format!("{snapshot}\n").as_bytes())
+        .await
+        .expect("store manifest");
+    state.db.swap_head("ws", None, &snapshot).await.unwrap();
+    state
+        .db
+        .set_workspace_format("ws", 3)
+        .await
+        .expect("set format");
+    let token = "c".repeat(64);
+    state
+        .db
+        .begin_migration("ws", &token)
+        .await
+        .expect("begin migration");
+    let app = build_router(state.clone());
+    let response = app
+        .oneshot(
+            Request::post("/api/workspace/format?workspace_id=ws&format_version=3")
+                .header("x-feanorfs-format", "3")
+                .header("x-feanorfs-migration", token)
+                .body(Body::empty())
+                .expect("build format request"),
+        )
+        .await
+        .expect("send format request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.db.migration_token("ws").await.expect("read fence"),
+        None,
+        "re-stamping must release the migration fence"
+    );
+}
+
+#[tokio::test]
+async fn manifest_checks_all_blobs_and_names_the_missing_one() {
+    let app = build_router(app_state().await);
+    let root = seed_object(&app, "ws", b"manifest root object").await;
+    let child = seed_object(&app, "ws", b"manifest child object").await;
+    let response = app
+        .clone()
+        .oneshot(manifest_request("ws", &root, format!("{child}\n{root}\n")))
+        .await
+        .expect("send complete manifest");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let missing = "f".repeat(64);
+    let response = app
+        .oneshot(manifest_request(
+            "ws",
+            &root,
+            format!("{root}\n{child}\n{missing}\n"),
+        ))
+        .await
+        .expect("send incomplete manifest");
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("read error body");
+    let body = String::from_utf8(body.to_vec()).expect("error body is UTF-8");
+    assert!(
+        body.contains(&missing),
+        "missing blob must be named: {body}"
+    );
+}

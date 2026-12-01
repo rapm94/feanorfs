@@ -142,11 +142,11 @@ async fn decay_overflow_preserves_readable_state_and_all_weights() {
 #[tokio::test]
 async fn record_access_pair_rejects_weight_overflow() {
     let (_dir, db) = new_db().await;
-    db.record_access_pair("a", "b", f64::MAX / 2.0)
+    db.record_access_pair("a", "b", f64::MAX * 0.75)
         .await
         .expect("first record");
     let err = db
-        .record_access_pair("a", "b", f64::MAX / 2.0)
+        .record_access_pair("a", "b", f64::MAX * 0.75)
         .await
         .expect_err("overflow should fail");
     assert!(err.to_string().contains("overflow"));

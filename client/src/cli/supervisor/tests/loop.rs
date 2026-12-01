@@ -546,6 +546,112 @@ fn multiplex_watcher_mode_replaces_per_workspace_desired_children() {
 }
 
 #[test]
+fn watch_all_status_reaps_one_shared_watcher_identity() {
+    use super::super::child::{WATCH_ALL_CHILD_KEY, WATCH_ALL_PLACEHOLDER};
+
+    let since = process_start_epoch(std::process::id()).unwrap_or(1);
+    let identity = process_tree::process_start_identifier(std::process::id(), "watch-all-test");
+    let mut managed = ManagedChild::new(ChildSpec {
+        kind: ChildKind::Workspace(cwp(WATCH_ALL_PLACEHOLDER)),
+        program: PathBuf::from("/bin/true"),
+        args: vec![OsString::from("service"), OsString::from("watch-all")],
+        env: Vec::new(),
+        restart_on_zero_exit: true,
+    });
+    managed.owned_pid = Some(std::process::id());
+    managed.owned_process_start_id = Some(identity);
+    managed.owned_since = since;
+    managed.state = ChildState::Running;
+    let heartbeat = super::super::status::WatchAllStatus {
+        pid: std::process::id(),
+        started_at: since,
+        updated_at: since,
+        workspaces: BTreeMap::from([
+            (
+                "/ws/a".to_string(),
+                super::super::status::WatchAllWorkspaceStatus {
+                    running: true,
+                    restarts: 0,
+                    updated_at: since,
+                },
+            ),
+            (
+                "/ws/b".to_string(),
+                super::super::status::WatchAllWorkspaceStatus {
+                    running: false,
+                    restarts: 3,
+                    updated_at: since,
+                },
+            ),
+        ]),
+    };
+    let status = super::super::status::build_status_with_watch_all(
+        &BTreeMap::from([(WATCH_ALL_CHILD_KEY.to_string(), managed)]),
+        since,
+        Some(&heartbeat),
+    );
+    assert!(status.workspaces.contains_key("/ws/a"));
+    assert!(status.workspaces.contains_key("/ws/b"));
+
+    let orphans = super::super::r#loop::workspace_orphans(&status);
+    assert_eq!(
+        orphans.len(),
+        1,
+        "every projected workspace shares the watch-all PID and must be reaped once"
+    );
+    assert!(matches!(
+        &orphans[0].4,
+        OrphanIdentity::Worker {
+            subcommand: "watch-all",
+            operand,
+            ..
+        } if operand.is_empty()
+    ));
+
+    // A legacy snapshot without `watch_all` keeps the per-workspace `run`
+    // identities so older supervisors still clean up.
+    let legacy = SupervisorStatus {
+        workspaces: BTreeMap::from([("/ws/a".to_string(), status.workspaces["/ws/a"].clone())]),
+        ..SupervisorStatus::default()
+    };
+    let legacy_orphans = super::super::r#loop::workspace_orphans(&legacy);
+    assert_eq!(legacy_orphans.len(), 1);
+    assert!(matches!(
+        &legacy_orphans[0].4,
+        OrphanIdentity::Worker {
+            subcommand: "run",
+            operand,
+            ..
+        } if operand == "/ws/a"
+    ));
+}
+
+#[test]
+fn watch_all_heartbeat_digest_tracks_workspace_state() {
+    let path = feanorfs_agent_core::global_state_root()
+        .unwrap()
+        .join(super::super::status::WATCH_ALL_STATUS_FILE);
+    let _ = std::fs::remove_file(&path);
+    assert!(super::super::status::watch_all_status_digest().is_none());
+
+    std::fs::write(
+        &path,
+        br#"{"pid":1,"started_at":1,"updated_at":1,"workspaces":{}}"#,
+    )
+    .unwrap();
+    let empty = super::super::status::watch_all_status_digest().unwrap();
+
+    std::fs::write(
+        &path,
+        br#"{"pid":1,"started_at":1,"updated_at":2,"workspaces":{"/ws":{"running":false,"restarts":1,"updated_at":2}}}"#,
+    )
+    .unwrap();
+    let changed = super::super::status::watch_all_status_digest().unwrap();
+    assert_ne!(empty, changed);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn tls_leaf_stamp_tracks_a_refreshed_server_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let tls = dir.path().join("tls");

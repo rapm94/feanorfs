@@ -168,6 +168,26 @@ impl ApiClient {
             .await
     }
 
+    /// Confirms a workspace is format v3 at most once per client instance.
+    pub async fn ensure_workspace_format_v3(&self, workspace_id: &str) -> Result<()> {
+        let confirmed = {
+            let guard = self
+                .confirmed_format_v3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.contains(workspace_id)
+        };
+        if confirmed {
+            return Ok(());
+        }
+        self.set_workspace_format(workspace_id, 3).await?;
+        self.confirmed_format_v3
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(workspace_id.to_string());
+        Ok(())
+    }
+
     pub async fn workspace_format(&self, workspace_id: &str) -> Result<u32> {
         let query = format!("workspace_id={}", urlencoding_path(workspace_id));
         let response: WorkspaceFormatResponse =

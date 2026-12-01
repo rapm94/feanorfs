@@ -49,7 +49,9 @@ pub(crate) async fn validate_final_candidate(
     local_files: &HashMap<String, FileState>,
     response: &SyncResponse,
     blocked: &HashSet<String>,
-) -> Result<()> {
+    negotiated_head: Option<&str>,
+    dirty_paths: Option<&[String]>,
+) -> Result<Option<crate::prepared_tree::PreparedTreeBundle>> {
     let mut projected = local_files.clone();
     if mode != SyncMode::Push {
         for path in &response.delete_local {
@@ -59,16 +61,20 @@ pub(crate) async fn validate_final_candidate(
             projected.insert(file.path.clone(), file.clone());
         }
     }
-    feanorfs_common::flat_to_tree(&projected)
-        .context("sync result contains a file/directory path collision")?;
+    projected.retain(|_, state| !state.deleted);
     if ctx.format_version() < 3 || mode == SyncMode::Pull {
-        return Ok(());
+        feanorfs_common::flat_to_tree(&projected)
+            .context("sync result contains a file/directory path collision")?;
+        return Ok(None);
     }
-    let Some(head) = ctx.api.get_head(ctx.workspace_id()).await? else {
-        return Ok(());
+    let Some(head) = negotiated_head else {
+        feanorfs_common::flat_to_tree(&projected)
+            .context("sync result contains a file/directory path collision")?;
+        return Ok(None);
     };
     let snapshots = crate::snapshot::SnapshotEngine::new(ctx);
-    let state = snapshots.load_state(&head).await?;
+    let snapshot = snapshots.load_snapshot(head).await?;
+    let state = snapshots.load_state(head).await?;
     for path in blocked {
         match state.files.get(path) {
             Some(file) => {
@@ -79,11 +85,62 @@ pub(crate) async fn validate_final_candidate(
             }
         }
     }
-    snapshots
-        .candidate_root(&projected, &state.conflicts)
+    // A watcher burst names the touched paths. When no conflict override is
+    // involved and the head tree carries no conflicts of its own, rebuild just
+    // the changed ancestor chain instead of every tree.
+    if dirty_paths.is_some_and(|paths| !paths.is_empty())
+        && blocked.is_empty()
+        && state.conflicts.is_empty()
+    {
+        let changed = changed_paths(&state.files, &projected);
+        if changed.is_empty() {
+            return Ok(Some(crate::prepared_tree::PreparedTreeBundle {
+                root: snapshot.root,
+                trees: HashMap::new(),
+                ciphertexts: HashMap::new(),
+            }));
+        }
+        let objects = crate::objects::ObjectStore::new(ctx);
+        if let Some(prepared) = objects
+            .splice_dirty_paths(&snapshot.root, &changed, &projected)
+            .await?
+        {
+            return Ok(Some(prepared));
+        }
+    }
+    let bundle = feanorfs_common::flat_to_tree_with_conflicts(&projected, &state.conflicts)
         .context("pending conflicts would create a file/directory path collision")
         .map_err(crate::agent::continuous::conflict_failure)?;
-    Ok(())
+    Ok(Some(crate::prepared_tree::PreparedTreeBundle::new(
+        &bundle,
+        ctx.password_str(),
+    )?))
+}
+
+/// Paths whose content, size, or executable intent differs between two live
+/// file views.
+fn changed_paths(
+    base: &HashMap<String, FileState>,
+    target: &HashMap<String, FileState>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (path, file) in target {
+        match base.get(path) {
+            Some(current)
+                if current.hash == file.hash
+                    && current.size == file.size
+                    && current.mode == file.mode => {}
+            _ => changed.push(path.clone()),
+        }
+    }
+    for path in base.keys() {
+        if !target.contains_key(path) {
+            changed.push(path.clone());
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    changed
 }
 
 pub(crate) async fn preflight_download_projection(

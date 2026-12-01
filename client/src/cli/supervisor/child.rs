@@ -47,20 +47,23 @@ pub(super) fn runner_child_key(workspace: &str) -> String {
     format!("{RUNNER_CHILD_PREFIX}{workspace}")
 }
 
-/// One shared multiplexed watcher replaces every per-workspace child when
-/// `FEANORFS_MULTIPLEX_WATCHER` is affirmative.
+/// One shared multiplexed watcher replaces every per-workspace child unless
+/// `FEANORFS_MULTIPLEX_WATCHER` is an explicit opt-out.
 pub(super) const WATCH_ALL_CHILD_KEY: &str = "component:watch-all";
 /// Synthetic exact identity for the shared watcher child. The supervisor's
-/// status projection keys workspace children by this path; it never names a
-/// real workspace, so the default per-workspace projection stays unchanged.
+/// status projection keys the shared watcher by this path in `watch_all`; it
+/// never names a real workspace, so the per-workspace projection is owned by
+/// the watcher's own heartbeat entries.
 pub(super) const WATCH_ALL_PLACEHOLDER: &str = "feanorfs:watch-all";
 
+/// The multiplexed watcher is the default. Only an explicit `0`/`false`/
+/// `no`/`off` (trimmed, ASCII lowercase) keeps one child per workspace.
 pub(super) fn multiplex_watcher_enabled_from(value: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         value
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref(),
-        Some("1" | "true" | "yes")
+        Some("0" | "false" | "no" | "off")
     )
 }
 

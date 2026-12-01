@@ -17,7 +17,7 @@ Own Axum request guards, grouped route handlers, and route-level tests. `../app.
 
 ## Local Contracts
 
-- Publication handlers hold shared/read lock; format stamp and migration start hold write lock.
+- Publication handlers hold shared/read lock (`handle_manifest` batches blob `try_exists` checks into one `spawn_blocking` call); format stamp checks format and migration-fence absence under the shared lock for idempotent re-stamps and upgrades to write lock only when the marker or fence changes; migration start holds write lock.
 - Validate hash/path/body before storage side effects.
 - Authenticate first, then acquire the global protected-request permit before body extraction. Upload and manifest routes also use dedicated four/two-permit caps. Return 503 on saturation and hold every permit until the streaming response reaches EOF or its body is dropped.
 - Head publication always requires a root-bound immutable manifest; a legacy-format header cannot bypass that invariant. Treat `(workspace_id, snapshot_id)` as the manifest/head identity in retention logic.

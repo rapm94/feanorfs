@@ -26,7 +26,10 @@ use feanorfs_client::backoff::{BackoffGrowth, BackoffReset, ExponentialBackoff};
 use feanorfs_client::watch::event_can_change_scan;
 use notify::Watcher;
 
-const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
+/// A lone edit settles after this much quiet; a continuous burst of writes is
+/// flushed once `DEBOUNCE_MAX_WAIT` elapses, so it never starves the loop.
+const DEBOUNCE_QUIET_INTERVAL: Duration = Duration::from_millis(120);
+const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(500);
 /// Bounded event channel; saturation keeps a dirty bit instead of growing.
 const EVENT_CHANNEL_BOUND: usize = 100;
 /// Longest one controller spend waiting for a remote head change; the
@@ -1716,15 +1719,13 @@ async fn capture_event_burst(
     overflow: &AtomicBool,
     first_consumed: bool,
 ) -> bool {
-    let consumed = drain_event_burst(rx, DEBOUNCE_INTERVAL, first_consumed).await;
+    let consumed = drain_event_burst(rx, DEBOUNCE_QUIET_INTERVAL, first_consumed).await;
     let dirty = consumed || overflow.swap(false, Ordering::AcqRel);
     if dirty && core.attention.is_none() {
         core.mark_local_dirty();
     }
     dirty
 }
-
-const MAX_EVENT_BURST: Duration = Duration::from_secs(10);
 
 /// Drains until a full quiet period or the maximum burst deadline.
 /// Returning at the cap still marks local work dirty; later events stay queued.
@@ -1743,7 +1744,7 @@ pub(super) async fn drain_event_burst(
             }
         }
     }
-    let deadline = tokio::time::Instant::now() + MAX_EVENT_BURST;
+    let deadline = tokio::time::Instant::now() + DEBOUNCE_MAX_WAIT;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {

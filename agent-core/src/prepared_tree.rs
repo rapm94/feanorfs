@@ -3,12 +3,16 @@ use feanorfs_common::{
     hash_bytes, pack_bytes, Tree, TreeBundle, MAX_TREE_OBJECTS, MAX_TREE_WORK_ITEMS,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub(crate) const OBJECT_DOMAIN: &str = "feanorfs:obj:v1";
 
 pub(crate) struct PreparedTreeBundle {
     pub root: String,
     pub trees: HashMap<String, Tree>,
+    /// Sealed bytes for every entry in `trees`, keyed by encrypted id, so the
+    /// store uploads and caches prepared objects without encrypting twice.
+    pub(crate) ciphertexts: HashMap<String, Arc<Vec<u8>>>,
 }
 
 impl PreparedTreeBundle {
@@ -53,6 +57,7 @@ impl PreparedTreeBundle {
             .collect();
         let mut encrypted_ids = HashMap::with_capacity(bundle.trees.len());
         let mut trees = HashMap::with_capacity(bundle.trees.len());
+        let mut ciphertexts = HashMap::with_capacity(bundle.trees.len());
         while let Some(logical_id) = ready.pop_first() {
             let mut tree = bundle
                 .trees
@@ -70,6 +75,7 @@ impl PreparedTreeBundle {
             let ciphertext = pack_bytes(&tree.to_canonical_bytes(), password, OBJECT_DOMAIN)?;
             let encrypted_id = hash_bytes(&ciphertext);
             trees.insert(encrypted_id.clone(), tree);
+            ciphertexts.insert(encrypted_id.clone(), Arc::new(ciphertext));
             encrypted_ids.insert(logical_id, encrypted_id);
 
             if let Some(parent_ids) = parents.get(logical_id) {
@@ -92,6 +98,10 @@ impl PreparedTreeBundle {
         let root = encrypted_ids
             .remove(bundle.root.as_str())
             .context("tree bundle does not contain its root")?;
-        Ok(Self { root, trees })
+        Ok(Self {
+            root,
+            trees,
+            ciphertexts,
+        })
     }
 }
