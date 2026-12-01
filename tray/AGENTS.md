@@ -6,7 +6,7 @@
 
 ## Ownership
 
-- `main.rs` (event loop), `model.rs` (state/view model), `menu.rs` (pure menu and action IDs), `actions.rs` (dispatch and background tasks), `dialogs.rs` (native dialogs and copy), `feanorfs.rs` (bounded `CapturedCommand` CLI adapter and pair/join state machines), `icons.rs`, `password_dialog.rs` (masked prompts only).
+- `main.rs` (event loop), `model.rs` (state/view model), `menu.rs` (pure menu and action IDs), `actions.rs` (dispatch and background tasks), `dialogs.rs` (native dialogs and copy), `feanorfs/` (`mod.rs`, `capture.rs`, `commands.rs`, `join.rs`, `tests.rs` — bounded `CapturedCommand`/`JoinCapture` CLI adapters and pair/join state machines), `icons.rs`, `password_dialog.rs` (masked prompts only).
 
 ## Local Contracts
 

@@ -569,6 +569,81 @@ async fn desired_runner_spec_is_exact_redacted_and_state_gated() {
 }
 
 #[test]
+fn multiplex_watcher_env_accepts_only_affirmative_values() {
+    use super::super::child::multiplex_watcher_enabled_from;
+
+    for value in [Some("1"), Some("true"), Some(" TRUE "), Some("yes")] {
+        assert!(
+            multiplex_watcher_enabled_from(value),
+            "{value:?} must enable the multiplexed watcher"
+        );
+    }
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some("on"),
+    ] {
+        assert!(
+            !multiplex_watcher_enabled_from(value),
+            "{value:?} must keep per-workspace children"
+        );
+    }
+}
+
+#[test]
+fn multiplex_watcher_mode_emits_one_shared_child() {
+    use super::super::child::{
+        desired_specs_with_multiplex, WATCH_ALL_CHILD_KEY, WATCH_ALL_PLACEHOLDER,
+    };
+
+    let (_dir_a, workspace_a, _store_a) = configured_runner_fixture();
+    let b_dir = tempfile::tempdir().unwrap();
+    let workspace_b = b_dir.path().canonicalize().unwrap();
+    let mut config_b = feanorfs_client::load_config(&workspace_a).unwrap();
+    config_b.workspace_id = "supervisor-multiplex-b".to_string();
+    feanorfs_client::save_config(&workspace_b, &config_b).unwrap();
+    let a = cwp(workspace_a.to_str().unwrap());
+    let b = cwp(workspace_b.to_str().unwrap());
+    let mut registry = SupervisorRegistry::default();
+    registry.workspaces.push(a.clone());
+    registry.workspaces.push(b.clone());
+
+    let default = desired_specs_with_multiplex(&registry, &None, false).unwrap();
+    assert!(default.contains_key(&workspace_child_key(a.as_str())));
+    assert!(default.contains_key(&workspace_child_key(b.as_str())));
+    assert!(!default.contains_key(WATCH_ALL_CHILD_KEY));
+
+    let multiplexed = desired_specs_with_multiplex(&registry, &None, true).unwrap();
+    assert!(!multiplexed.contains_key(&workspace_child_key(a.as_str())));
+    assert!(!multiplexed.contains_key(&workspace_child_key(b.as_str())));
+    let shared = &multiplexed[WATCH_ALL_CHILD_KEY];
+    assert_eq!(
+        shared.kind,
+        ChildKind::Workspace(cwp(WATCH_ALL_PLACEHOLDER))
+    );
+    assert_eq!(
+        shared.args,
+        vec![OsString::from("service"), OsString::from("watch-all")]
+    );
+    assert!(shared.restart_on_zero_exit);
+    assert_eq!(
+        multiplexed
+            .values()
+            .filter(|spec| matches!(spec.kind, ChildKind::Workspace(_)))
+            .count(),
+        1,
+        "all active workspaces share one watcher child"
+    );
+    assert_eq!(
+        managed_command_line(Path::new("/usr/local/bin/feanorfs"), "watch-all", ""),
+        "/usr/local/bin/feanorfs service watch-all"
+    );
+}
+
+#[test]
 fn desired_specs_skip_unavailable_workspaces() {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = SupervisorRegistry::default();

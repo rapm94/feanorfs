@@ -20,6 +20,7 @@ use crate::cli::process_tree;
 use crate::cli::process_tree::{ReapTicket, CHILD_REAPER};
 use feanorfs_client::workspace_path::CanonicalWorkspacePath;
 
+use super::child::{WATCH_ALL_CHILD_KEY, WATCH_ALL_PLACEHOLDER};
 use super::*;
 
 /// Hub TLS leaf refreshed in place by `feanorfs start --host`. Unlike
@@ -423,6 +424,12 @@ pub(super) fn pending_orphan_cleanup_with_state(
         } => {
             let (key, kind) = match *subcommand {
                 "hub-run" => (HUB_CHILD_KEY.to_string(), ChildKind::Hub),
+                "watch-all" => (
+                    WATCH_ALL_CHILD_KEY.to_string(),
+                    ChildKind::Workspace(CanonicalWorkspacePath::from_exact_string(
+                        WATCH_ALL_PLACEHOLDER.to_string(),
+                    )),
+                ),
                 "run" => (
                     workspace_child_key(operand),
                     ChildKind::Workspace(CanonicalWorkspacePath::from_exact_string(
@@ -443,11 +450,15 @@ pub(super) fn pending_orphan_cleanup_with_state(
             (
                 key,
                 kind,
-                vec![
-                    OsString::from("service"),
-                    OsString::from(*subcommand),
-                    OsString::from(operand.as_str()),
-                ],
+                if *subcommand == "watch-all" {
+                    vec![OsString::from("service"), OsString::from("watch-all")]
+                } else {
+                    vec![
+                        OsString::from("service"),
+                        OsString::from(*subcommand),
+                        OsString::from(operand.as_str()),
+                    ]
+                },
                 process_start_id.clone(),
             )
         }
@@ -713,14 +724,19 @@ async fn reap_orphaned_children() -> BTreeMap<String, PendingOrphanCleanup> {
         ));
     }
     for (workspace, child) in status.workspaces {
+        let (subcommand, operand) = if workspace == WATCH_ALL_PLACEHOLDER {
+            ("watch-all", String::new())
+        } else {
+            ("run", workspace)
+        };
         expected.push((
             child.pid,
             child.since,
             child.state,
             child.executable_identity,
             OrphanIdentity::Worker {
-                subcommand: "run",
-                operand: workspace,
+                subcommand,
+                operand,
                 process_start_id: child.process_start_id,
                 job_owned: child.job_owned,
             },

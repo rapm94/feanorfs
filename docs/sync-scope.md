@@ -111,7 +111,7 @@ A missing LF, different signature, non-file tag, or symlinked tag is invalid and
 
 | Concern | Location |
 |---------|----------|
-| `DEFAULT_IGNORES`, hard exclusions, global rules | `agent-core/src/local/walker.rs` and `workspace_layout.rs` |
+| `DEFAULT_IGNORES`, hard exclusions, global rules | `agent-core/src/local/walker.rs` and `workspace_layout/` |
 | Prune tracked paths matching ignores | `client/src/commands.rs` — `prune_ignored` |
 | Agent workspace scan | Separate global `agents/<name>/worktree`; same ignore machinery |
 

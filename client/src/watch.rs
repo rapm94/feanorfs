@@ -3,12 +3,14 @@ use crate::backoff::{BackoffGrowth, BackoffReset, ExponentialBackoff};
 use crate::commands::do_sync_guarded_dirty;
 use crate::local::ClientDb;
 use crate::tray_state::{clear_watch_pid, is_paused, write_watch_pid};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use feanorfs_agent_core::local::{build_workspace_walker, is_always_excluded, IgnoreRules};
 use feanorfs_common::normalize_path;
+use futures_util::future::BoxFuture;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// True when a path component is a FeanorFS temp file. The atomic-write and
@@ -598,11 +600,178 @@ pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
     Ok(())
 }
 
+/// Default interval between supervisor-registry refreshes in the multiplexed
+/// watcher.
+pub const MULTIPLEX_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+type WorkspaceWatchRunner = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type WorkspaceRetryDelay = Arc<dyn Fn(u32) -> Duration + Send + Sync>;
+
+/// Watches every registered workspace from one process.
+///
+/// Each workspace gets its own `PrunedWatch` and debounced sync task. A task
+/// that cannot open or run its workspace is retried with the normal watcher
+/// backoff while every sibling keeps running; failed refresh reads keep the
+/// current task set instead of tearing it down. Added workspaces start on the
+/// next refresh; removed workspaces are aborted and their state leases are
+/// released.
+///
+/// `refresh_workspaces` returns `Ok(None)` to stop the multiplexer; the
+/// supervisor normally ends it by terminating the process.
+pub async fn run_multiplexed_watch<F>(refresh_workspaces: F) -> Result<()>
+where
+    F: FnMut() -> Result<Option<Vec<PathBuf>>>,
+{
+    run_multiplexed_watch_with(
+        MULTIPLEX_REFRESH_INTERVAL,
+        refresh_workspaces,
+        Arc::new(|workspace: PathBuf| {
+            Box::pin(run_workspace_watch(workspace)) as BoxFuture<'static, Result<()>>
+        }),
+        Arc::new(|failures: u32| WATCH_BACKOFF.delay(failures)),
+        |active: &[PathBuf]| {
+            let keep = active.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            if let Err(error) = feanorfs_agent_core::release_state_leases_except(&keep) {
+                tracing::warn!(
+                    "releasing removed multiplexed workspace-state leases failed: {error:#}"
+                );
+            }
+        },
+    )
+    .await
+}
+
+async fn run_multiplexed_watch_with<F>(
+    refresh_interval: Duration,
+    mut refresh_workspaces: F,
+    run_workspace: WorkspaceWatchRunner,
+    retry_delay: WorkspaceRetryDelay,
+    mut release_leases: impl FnMut(&[PathBuf]),
+) -> Result<()>
+where
+    F: FnMut() -> Result<Option<Vec<PathBuf>>>,
+{
+    let mut tasks: BTreeMap<PathBuf, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    loop {
+        match refresh_workspaces() {
+            Ok(Some(workspaces)) => {
+                let desired = workspaces.into_iter().collect::<BTreeSet<_>>();
+                let removed = tasks
+                    .keys()
+                    .filter(|workspace| !desired.contains(*workspace))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut aborted = Vec::new();
+                for workspace in &removed {
+                    if let Some(task) = tasks.remove(workspace) {
+                        task.abort();
+                        aborted.push(task);
+                        tracing::info!(
+                            workspace = %workspace.display(),
+                            "stopped multiplexed workspace watcher"
+                        );
+                    }
+                }
+                for task in aborted {
+                    let _ = task.await;
+                }
+                for workspace in desired {
+                    if tasks.contains_key(&workspace) {
+                        continue;
+                    }
+                    tracing::info!(
+                        workspace = %workspace.display(),
+                        "starting multiplexed workspace watcher"
+                    );
+                    tasks.insert(
+                        workspace.clone(),
+                        tokio::spawn(supervise_workspace(
+                            workspace,
+                            Arc::clone(&run_workspace),
+                            Arc::clone(&retry_delay),
+                        )),
+                    );
+                }
+                if !removed.is_empty() {
+                    let active = tasks.keys().cloned().collect::<Vec<_>>();
+                    release_leases(&active);
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                // A transient registry read failure must never stop the
+                // siblings that are already watching.
+                tracing::error!(
+                    "multiplexed watcher could not refresh registered workspaces; keeping \
+                     current watchers: {error:#}"
+                );
+            }
+        }
+        if refresh_interval.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(refresh_interval).await;
+        }
+    }
+    let remaining = std::mem::take(&mut tasks);
+    for task in remaining.values() {
+        task.abort();
+    }
+    for (_, task) in remaining {
+        let _ = task.await;
+    }
+    Ok(())
+}
+
+/// One workspace watcher task: retries a failed workspace independently so a
+/// broken config, endpoint, or state store never affects its siblings.
+async fn supervise_workspace(
+    workspace: PathBuf,
+    run: WorkspaceWatchRunner,
+    retry_delay: WorkspaceRetryDelay,
+) {
+    let mut failures = 0u32;
+    loop {
+        match run(workspace.clone()).await {
+            Ok(()) => return,
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let delay = retry_delay(failures);
+                tracing::error!(
+                    workspace = %workspace.display(),
+                    "multiplexed workspace watcher stopped; retrying in {:?}: {error:#}",
+                    delay
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+/// Opens one workspace's config/store/endpoint and runs the ordinary watcher.
+async fn run_workspace_watch(workspace: PathBuf) -> Result<()> {
+    let config = crate::load_config(&workspace)
+        .with_context(|| format!("open multiplexed workspace {}", workspace.display()))?;
+    let db = crate::open_client_db(&workspace).await?;
+    let api = crate::open_api_client(&workspace, &config).await?;
+    run_watch(
+        WatchTarget {
+            api: &api,
+            db: &db,
+            dir: &workspace,
+            workspace_id: &config.workspace_id,
+            password: config.encryption_password.as_deref(),
+        },
+        false,
+    )
+    .await
+}
+
 /// Gates sync attempts after failures with a real wait, so a transient error
 /// delays the next attempt instead of silencing the watcher forever.
 struct SyncRetryGate {
     next_attempt: Option<Instant>,
-    now: Box<dyn Fn() -> Instant>,
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl SyncRetryGate {
@@ -614,7 +783,7 @@ impl SyncRetryGate {
     }
 
     #[cfg(test)]
-    fn with_clock(now: impl Fn() -> Instant + 'static) -> Self {
+    fn with_clock(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self {
             next_attempt: None,
             now: Box::new(now),
@@ -735,9 +904,9 @@ mod tests {
     use super::{
         acquire_watcher_sync_guard, coalesce_watch_burst, dirty_scan_paths, event_can_change_scan,
         event_paths_warrant_sync, event_paths_warrant_sync_under, event_warrants_sync,
-        event_warrants_sync_under, event_watch_signal, wait_for_retry, CompletedPass,
-        DirtyCoalescer, PrunedWatch, SyncRetryGate, WatchRegistrar, WatchSignal, MAX_DIRTY_PATHS,
-        RESCAN_BACKSTOP, WATCH_BACKOFF,
+        event_warrants_sync_under, event_watch_signal, run_multiplexed_watch_with, wait_for_retry,
+        CompletedPass, DirtyCoalescer, PrunedWatch, SyncRetryGate, WatchRegistrar, WatchSignal,
+        WorkspaceRetryDelay, WorkspaceWatchRunner, MAX_DIRTY_PATHS, RESCAN_BACKSTOP, WATCH_BACKOFF,
     };
     use feanorfs_agent_core::local::IgnoreRules;
     use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -976,17 +1145,17 @@ mod tests {
         // One failed sync must delay the next attempt, not silence the
         // watcher forever: the pre-fix loop skipped every sync while the
         // error count stayed positive.
-        let clock = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
-        let test_clock = std::rc::Rc::clone(&clock);
-        let mut gate = SyncRetryGate::with_clock(move || test_clock.get());
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+        let test_clock = std::sync::Arc::clone(&clock);
+        let mut gate = SyncRetryGate::with_clock(move || *test_clock.lock().unwrap());
         assert!(gate.ready());
         assert!(gate.deadline().is_none());
         gate.noted_failure(1);
         assert!(!gate.ready(), "attempt must wait out the backoff");
         assert!(gate.deadline().is_some(), "failure must arm a retry timer");
-        clock.set(clock.get() + Duration::from_secs(9));
+        *clock.lock().unwrap() += Duration::from_secs(9);
         assert!(!gate.ready());
-        clock.set(clock.get() + Duration::from_secs(2));
+        *clock.lock().unwrap() += Duration::from_secs(2);
         assert!(gate.ready(), "backoff elapsed; the next attempt may run");
         // A success clears the failure state so the next attempt is immediate.
         gate.noted_success();
@@ -995,7 +1164,7 @@ mod tests {
         // Failures compound up to the bounded maximum.
         gate.noted_failure(10);
         assert!(!gate.ready());
-        clock.set(clock.get() + Duration::from_secs(300));
+        *clock.lock().unwrap() += Duration::from_secs(300);
         assert!(gate.ready());
     }
 
@@ -1285,5 +1454,159 @@ mod tests {
             )
             .unwrap();
         assert_eq!(registrar.registered.len(), before);
+    }
+
+    #[tokio::test]
+    async fn multiplexed_watcher_starts_and_stops_workspaces_dynamically() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let a = PathBuf::from("/tmp/multiplex-a");
+        let b = PathBuf::from("/tmp/multiplex-b");
+        let refreshes = Arc::new(Mutex::new(VecDeque::from([
+            Some(vec![a.clone()]),
+            Some(vec![a.clone(), b.clone()]),
+            Some(vec![b.clone()]),
+            None,
+        ])));
+        let refresh = {
+            let refreshes = Arc::clone(&refreshes);
+            move || {
+                let next = refreshes.lock().unwrap().pop_front().unwrap();
+                Ok(next)
+            }
+        };
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let (stopped_tx, mut stopped_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        struct StopSignal {
+            path: PathBuf,
+            tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+        }
+        impl Drop for StopSignal {
+            fn drop(&mut self) {
+                let _ = self.tx.send(self.path.clone());
+            }
+        }
+        let runner: WorkspaceWatchRunner = Arc::new(move |workspace| {
+            let started = started_tx.clone();
+            let stopped = stopped_tx.clone();
+            Box::pin(async move {
+                let _stop = StopSignal {
+                    path: workspace.clone(),
+                    tx: stopped,
+                };
+                let _ = started.send(workspace);
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        });
+        let releases = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let release = {
+            let releases = Arc::clone(&releases);
+            move |active: &[PathBuf]| releases.lock().unwrap().push(active.to_vec())
+        };
+        let retry: WorkspaceRetryDelay = Arc::new(|_| Duration::from_millis(5));
+        let handle = tokio::spawn(run_multiplexed_watch_with(
+            Duration::from_millis(10),
+            refresh,
+            runner,
+            retry,
+            release,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await
+            .expect("first workspace watcher starts")
+            .expect("start event");
+        assert_eq!(first, a);
+        let second = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await
+            .expect("added workspace watcher starts")
+            .expect("start event");
+        assert_eq!(second, b);
+        let removed = tokio::time::timeout(Duration::from_secs(1), stopped_rx.recv())
+            .await
+            .expect("removed workspace watcher stops")
+            .expect("stop event");
+        assert_eq!(removed, a);
+
+        handle
+            .await
+            .expect("multiplexer task exits")
+            .expect("multiplexer exits on None");
+        let stopped = tokio::time::timeout(Duration::from_secs(1), stopped_rx.recv())
+            .await
+            .expect("remaining workspace watcher stops on exit")
+            .expect("stop event");
+        assert_eq!(stopped, b);
+        assert_eq!(
+            *releases.lock().unwrap(),
+            vec![vec![b.clone()]],
+            "only removed workspace leases are released"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiplexed_watcher_isolates_workspace_errors() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let failing = PathBuf::from("/tmp/multiplex-failing");
+        let healthy = PathBuf::from("/tmp/multiplex-healthy");
+        let refreshes = Arc::new(Mutex::new(VecDeque::from([
+            Some(vec![failing.clone(), healthy.clone()]),
+            None,
+        ])));
+        let refresh = {
+            let refreshes = Arc::clone(&refreshes);
+            move || {
+                let next = refreshes.lock().unwrap().pop_front().unwrap();
+                Ok(next)
+            }
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (healthy_tx, mut healthy_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let runner: WorkspaceWatchRunner = {
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |workspace| {
+                if workspace == failing {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Err(anyhow::anyhow!("broken workspace state")) })
+                } else {
+                    let healthy_tx = healthy_tx.clone();
+                    Box::pin(async move {
+                        let _ = healthy_tx.send(workspace);
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    })
+                }
+            })
+        };
+        let retry: WorkspaceRetryDelay = Arc::new(|_| Duration::from_millis(5));
+        let handle = tokio::spawn(run_multiplexed_watch_with(
+            Duration::from_millis(40),
+            refresh,
+            runner,
+            retry,
+            |_| {},
+        ));
+
+        let started = tokio::time::timeout(Duration::from_secs(1), healthy_rx.recv())
+            .await
+            .expect("healthy sibling keeps running")
+            .expect("start event");
+        assert_eq!(started, healthy);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while attempts.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("failing workspace retries independently");
+        handle
+            .await
+            .expect("multiplexer task exits")
+            .expect("multiplexer exits on None");
     }
 }
