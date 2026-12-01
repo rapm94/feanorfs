@@ -32,7 +32,9 @@ pub(crate) async fn reconcile(
             .await
             .unwrap_or(false)
         {
-            tracing::warn!("hub head is older than the snapshot this machine last synced; run `feanorfs sync --up` instead of accepting stale files");
+            tracing::warn!(
+                "hub head is older than the snapshot this machine last synced; run `feanorfs sync --up` instead of accepting stale files"
+            );
         }
     }
     // A restored/fresh hub has no authoritative state while the client holds

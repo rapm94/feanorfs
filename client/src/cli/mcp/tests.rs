@@ -98,7 +98,7 @@ async fn tools_list_always_exposes_the_seventeen_compact_tools() {
     assert_eq!(list["tools"].as_array().unwrap().len(), 17);
 
     // `tools/list` converges exclusively on the compact surface.
-    let dispatched = dispatch(Path::new("."), "tools/list", &json!({}))
+    let dispatched = dispatch(Path::new("."), "tools/list", &json!({}), false)
         .await
         .unwrap();
     assert_eq!(dispatched, list);
@@ -490,4 +490,261 @@ fn peer_flow_and_disk_tools_are_declared_with_strict_params() {
     assert_eq!(send.about_workspace.as_deref(), Some("fsw1-peer"));
 
     let _: EmptyParams = parse_params("peer_status", &json!({})).unwrap();
+}
+
+/// The default `feanorfs mcp` surface stays exactly the 17 compact tools and
+/// the code-mode meta-tools cannot be reached without the flag.
+#[tokio::test]
+async fn code_mode_tools_stay_hidden_and_unreachable_without_the_flag() {
+    let list = dispatch(Path::new("."), "tools/list", &json!({}), false)
+        .await
+        .unwrap();
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 17);
+    for name in ["run_script", "describe_tools"] {
+        assert!(
+            tools.iter().all(|tool| tool["name"] != name),
+            "`{name}` must not be listed by the default server"
+        );
+        let error = dispatch(
+            Path::new("."),
+            "tools/call",
+            &json!({ "name": name, "arguments": {} }),
+            false,
+        )
+        .await
+        .expect_err("code-mode tools must be unknown without --code-mode");
+        assert_eq!(response_error_code(&error), -32602, "{name}");
+        assert!(error.to_string().contains("unknown tool"), "{name}");
+    }
+}
+
+#[cfg(feature = "code-mode")]
+mod code_mode_tests {
+    use crate::cli::mcp::code_mode::{run_script, MAX_CODE_MODE_TOOL_CALLS, MAX_SCRIPT_BYTES};
+    use crate::cli::mcp::schemas::compact_tool_list;
+    use crate::cli::mcp::{dispatch, response_error_code};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    #[tokio::test]
+    async fn code_mode_lists_only_the_meta_tools_and_describes_the_compact_surface() {
+        let list = dispatch(Path::new("."), "tools/list", &json!({}), true)
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["run_script", "describe_tools"]);
+        assert_eq!(
+            list["tools"][0]["inputSchema"]["required"],
+            json!(["script"])
+        );
+        assert_eq!(
+            list["tools"][0]["inputSchema"]["properties"]["script"]["maxLength"],
+            32768
+        );
+
+        let described = dispatch(
+            Path::new("."),
+            "tools/call",
+            &json!({ "name": "describe_tools", "arguments": {} }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(described["structuredContent"], compact_tool_list());
+        assert_eq!(described["isError"], serde_json::Value::Null);
+
+        // `run_script` keeps its strict `deny_unknown_fields` contract.
+        let error = dispatch(
+            Path::new("."),
+            "tools/call",
+            &json!({ "name": "run_script", "arguments": { "script": "return 1", "extra": true } }),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(response_error_code(&error), -32602);
+        assert!(error.to_string().contains("unknown field `extra`"));
+    }
+
+    /// Saves a minimal local-hub workspace so `call(...)` can execute real
+    /// compact tools through the ordinary dispatch path.
+    async fn configured_workspace() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = feanorfs_client::Config {
+            server_url: feanorfs_client::LOCAL_HUB_URL.into(),
+            workspace_id: "code-mode-test".into(),
+            encryption_password: Some(feanorfs_common::generate_password().unwrap()),
+            server_password: None,
+            tls_ca_pem: None,
+            format_version: 3,
+            hub_local: true,
+            relay: None,
+            mesh: None,
+        };
+        feanorfs_client::save_config(&workspace, &config).unwrap();
+        (root, workspace)
+    }
+
+    #[tokio::test]
+    async fn run_script_executes_multi_call_javascript_over_real_tools() {
+        let (_root, workspace) = configured_workspace().await;
+        let script = r#"
+const disk = await call("disk", {});
+const flow = await call("flow", {});
+return {
+  disk_total: disk.total_bytes,
+  disk_keys: Object.keys(disk).length,
+  nodes: flow.nodes.length,
+  combined: disk.total_bytes >= 0 && flow.nodes.length === 0,
+};
+"#;
+        let output = run_script(&workspace, &json!({ "script": script }))
+            .await
+            .unwrap();
+        assert_eq!(output["ok"], true, "{output}");
+        assert_eq!(output["tool_calls"], 2);
+        let result = &output["result"];
+        assert_eq!(result["combined"], true, "{output}");
+        assert_eq!(result["disk_keys"], 5, "{output}");
+        assert_eq!(result["nodes"], 0, "{output}");
+        assert!(result["disk_total"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn run_script_refuses_recursive_run_script_calls() {
+        let script = r#"
+try {
+  await call("run_script", { script: "return 1" });
+  return "allowed";
+} catch (error) {
+  return "blocked: " + error.message;
+}
+"#;
+        let output = run_script(Path::new("."), &json!({ "script": script }))
+            .await
+            .unwrap();
+        assert_eq!(output["ok"], true, "{output}");
+        let text = output["result"].as_str().unwrap();
+        assert!(text.starts_with("blocked:"), "{output}");
+        assert!(text.contains("run_script"), "{output}");
+        // The recursion guard fires before the call budget is spent.
+        assert_eq!(output["tool_calls"], 0);
+
+        let uncaught = run_script(
+            Path::new("."),
+            &json!({ "script": "return await call(\"run_script\", {});" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uncaught["ok"], false, "{uncaught}");
+        assert!(uncaught["error"]
+            .as_str()
+            .unwrap()
+            .contains("run_script cannot be called"));
+    }
+
+    #[tokio::test]
+    async fn run_script_enforces_the_tool_call_budget() {
+        let script = r#"
+let calls = 0;
+let message = "";
+try {
+  while (true) {
+    await call("describe_tools", {});
+    calls += 1;
+  }
+} catch (error) {
+  message = error.message;
+}
+return { calls, message };
+"#;
+        let output = run_script(Path::new("."), &json!({ "script": script }))
+            .await
+            .unwrap();
+        assert_eq!(output["ok"], true, "{output}");
+        assert_eq!(output["tool_calls"], MAX_CODE_MODE_TOOL_CALLS as u64);
+        assert_eq!(output["result"]["calls"], MAX_CODE_MODE_TOOL_CALLS as u64);
+        assert!(output["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tool call limit"));
+    }
+
+    #[tokio::test]
+    async fn run_script_rejects_oversized_source_before_execution() {
+        let mut script = String::from("return 1;");
+        script.push_str(&" ".repeat(MAX_SCRIPT_BYTES));
+        let error = run_script(Path::new("."), &json!({ "script": script }))
+            .await
+            .unwrap_err();
+        assert_eq!(response_error_code(&error), -32602);
+        assert!(error.to_string().contains("limit"));
+        assert!(error.to_string().contains(&MAX_SCRIPT_BYTES.to_string()));
+
+        // Exactly at the bound is accepted.
+        let mut at_bound = String::from("return 1;");
+        at_bound.push_str(&" ".repeat(MAX_SCRIPT_BYTES - at_bound.len()));
+        let output = run_script(Path::new("."), &json!({ "script": at_bound }))
+            .await
+            .unwrap();
+        assert_eq!(output["ok"], true, "{output}");
+    }
+
+    #[tokio::test]
+    async fn run_script_reports_errors_and_exposes_no_runtime_globals() {
+        let syntax = run_script(Path::new("."), &json!({ "script": "function (" }))
+            .await
+            .unwrap();
+        assert_eq!(syntax["ok"], false, "{syntax}");
+        assert!(syntax["error"].is_string());
+        assert!(syntax["diagnostic"]["kind"].is_string());
+
+        let runtime_error = run_script(Path::new("."), &json!({ "script": "return missingName;" }))
+            .await
+            .unwrap();
+        assert_eq!(runtime_error["ok"], false, "{runtime_error}");
+        assert!(runtime_error["diagnostic"]["line"].is_number());
+        assert!(runtime_error["diagnostic"]["column"].is_number());
+
+        let script = r#"
+return {
+  require: typeof require,
+  fetch: typeof fetch,
+  process: typeof process,
+  fs: typeof fs,
+  fsPromises: typeof fsPromises,
+  childProcess: typeof child_process,
+  net: typeof net,
+  http: typeof http,
+  call: typeof call,
+};
+"#;
+        let globals = run_script(Path::new("."), &json!({ "script": script }))
+            .await
+            .unwrap();
+        assert_eq!(globals["ok"], true, "{globals}");
+        let result = globals["result"].as_object().unwrap();
+        for name in [
+            "require",
+            "fetch",
+            "process",
+            "fs",
+            "fsPromises",
+            "childProcess",
+            "net",
+            "http",
+        ] {
+            assert_eq!(result[name], "undefined", "{name} must not exist");
+        }
+        assert_eq!(result["call"], "function");
+        assert_eq!(globals["tool_calls"], 0);
+    }
 }

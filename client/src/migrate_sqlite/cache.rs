@@ -205,10 +205,18 @@ async fn read_files(pool: &sqlx::SqlitePool) -> Result<BTreeMap<String, Migratio
         journal::col_exists(pool, "local_files", "mode").await?,
     );
     let q = match (hd, hm) {
-        (true, true) => "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,mode,hydrated,deleted_at FROM local_files",
-        (true, false) => "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,0 AS mode,hydrated,deleted_at FROM local_files",
-        (false, true) => "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,mode,hydrated,CAST(NULL AS INTEGER) AS deleted_at FROM local_files",
-        (false, false) => "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,0 AS mode,hydrated,CAST(NULL AS INTEGER) AS deleted_at FROM local_files",
+        (true, true) => {
+            "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,mode,hydrated,deleted_at FROM local_files"
+        }
+        (true, false) => {
+            "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,0 AS mode,hydrated,deleted_at FROM local_files"
+        }
+        (false, true) => {
+            "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,mode,hydrated,CAST(NULL AS INTEGER) AS deleted_at FROM local_files"
+        }
+        (false, false) => {
+            "SELECT path,plaintext_hash,encrypted_hash,size,mtime,server_mtime,0 AS mode,hydrated,CAST(NULL AS INTEGER) AS deleted_at FROM local_files"
+        }
     };
     let rows = sqlx::query(q).fetch_all(pool).await?;
     let mut m = BTreeMap::new();

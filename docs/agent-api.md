@@ -425,6 +425,45 @@ the flat form `{"kind":"accept","reason":…}` as well as the nested
 callable through `tools/call`; `tools/list` always exposes the 17 compact
 tools.
 
+### Code mode (`feanorfs mcp --code-mode`)
+
+`--code-mode` keeps the same stdio server but advertises two meta-tools
+instead of the 17 schemas:
+
+| Tool | Arguments | Result |
+|------|-----------|--------|
+| `run_script` | `{"script": "…"}`, at most 32 KiB | bounded `{ok, result, logs, warnings, tool_calls, truncated}` |
+| `describe_tools` | `{}` | the 17 compact tool schemas, identical to the default `tools/list` |
+
+Inside `run_script`, `call(tool, args)` runs any of the 17 compact tools with
+its normal strict argument contract and returns its JSON result:
+
+```js
+const disk = await call("disk", {});
+const flow = await call("flow", {});
+return { total: disk.total_bytes, nodes: flow.nodes.length };
+```
+
+`call` throws an ordinary JavaScript `Error` when a tool rejects its arguments
+or fails, so scripts can catch it. `call("run_script", …)` is always refused,
+and each invocation is capped at 32 tool calls.
+
+The interpreter is a zero-filesystem, zero-network JavaScript runtime: its
+builtins are plain JavaScript with no `fetch`, `process`, or filesystem
+globals, its module loader is removed (so `require` is undefined), and the
+only host global is `call`. This is an interpreter-level boundary, not OS or
+process isolation: every tool still runs with the CLI's own permissions.
+
+Each run is bounded to a 32 KiB script, 15 s wall time, 2 s between host
+calls, a 16 MiB heap, value depth 32, and 256 KiB of retained output. An
+oversized script or a tool call past the budget fails cleanly, and output past
+256 KiB reports a bound error instead of the value.
+
+The default server is unchanged: without `--code-mode`, `tools/list` returns
+the 17 compact tools and `run_script` / `describe_tools` are unknown tools
+(JSON-RPC `-32602`). The compact tools also stay directly callable when
+`--code-mode` is on.
+
 `send` and `inbox` (legacy `agent_send` / `agent_inbox`) delegate to agent-core:
 
 - `agent_send(from?, to, kind, body, about_snapshot?, about_workspace?, reply_to?)` with

@@ -16,9 +16,84 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Reads a surface that may be a single file or a split module directory.
+///
+/// A split module can be addressed as either `path/to/module` or
+/// `path/to/module.rs`; both forms are read when present (a mid-split module
+/// can have a root file plus a sibling directory), and directories are read
+/// recursively so the matrix survives `foo.rs` becoming `foo/`.
 fn surface(root: &Path, rel: &str) -> String {
-    std::fs::read_to_string(root.join(rel))
-        .unwrap_or_else(|error| panic!("surface {rel} unreadable: {error}"))
+    // Read both forms when a module is mid-split: `agent.rs` may still be the
+    // module root while `agent/` holds submodules, or vice versa.
+    let mut candidates = vec![root.join(rel)];
+    if let Some(stripped) = rel.strip_suffix(".rs") {
+        candidates.push(root.join(stripped));
+    } else {
+        candidates.push(root.join(format!("{rel}.rs")));
+    }
+
+    let mut parts = Vec::new();
+    for path in candidates {
+        if path.is_dir() {
+            parts.push(read_rs_dir(&path));
+        } else if path.is_file() {
+            parts.push(
+                std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                    panic!("surface {} unreadable: {error}", path.display())
+                }),
+            );
+        }
+    }
+    if parts.is_empty() {
+        panic!("surface {rel} unreadable: no file or directory exists");
+    }
+    parts.join("\n")
+}
+
+fn read_rs_dir(dir: &Path) -> String {
+    fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("surface {} unreadable: {error}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("read surface entry").path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(dir, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|file| {
+            std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("surface {} unreadable: {error}", file.display()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every CLI file the operation matrix treats as one surface.
+fn cli_sources(root: &Path) -> String {
+    [
+        surface(root, "client/src/cli/agent"),
+        surface(root, "client/src/cli/conflicts.rs"),
+        surface(root, "client/src/cli/integrator.rs"),
+        surface(root, "client/src/cli/history.rs"),
+        surface(root, "client/src/cli/work.rs"),
+        surface(root, "client/src/cli/resolution.rs"),
+        surface(root, "client/src/cli/workspace/mod.rs"),
+        surface(root, "client/src/cli/workspace/commands.rs"),
+    ]
+    .concat()
+}
+
+fn all_operations() -> impl Iterator<Item = &'static Operation> {
+    CORE_OPERATIONS.iter().chain(COORDINATION_OPERATIONS.iter())
 }
 
 /// Compile-time proof that the Rust SDK still exposes every baseline
@@ -138,9 +213,8 @@ struct Operation {
     cli: Option<&'static str>,
 }
 
-/// The frozen baseline matrix. New operations extend this matrix in the same
-/// change that adds their surfaces.
-const OPERATIONS: &[Operation] = &[
+/// Core engine operations: always compiled, no `coordination` feature needed.
+const CORE_OPERATIONS: &[Operation] = &[
     Operation {
         name: "list_agents",
         ffi: Some("ffs_agent_list"),
@@ -235,7 +309,7 @@ const OPERATIONS: &[Operation] = &[
         events: Some("\"agent_message\""),
         docs: "Send signal",
         skill: Some("feanorfs agent send"),
-        cli: Some("run_agent_send"),
+        cli: Some("SendSignalArgs"),
     },
     Operation {
         name: "agent_inbox",
@@ -247,7 +321,7 @@ const OPERATIONS: &[Operation] = &[
         events: Some("\"agent_message_cursor_reset\""),
         docs: "Inbox",
         skill: Some("feanorfs agent inbox"),
-        cli: Some("run_agent_inbox"),
+        cli: Some("AgentInboxQuery {"),
     },
     Operation {
         name: "log",
@@ -309,6 +383,10 @@ const OPERATIONS: &[Operation] = &[
         skill: Some("conflicts materialize"),
         cli: Some("Materialize {"),
     },
+];
+
+/// Coordination operations gated behind the `coordination` feature.
+const COORDINATION_OPERATIONS: &[Operation] = &[
     Operation {
         name: "integrator_assign",
         ffi: Some("ffs_integrator_assign"),
@@ -706,19 +784,9 @@ fn every_baseline_operation_stays_exposed_on_every_required_surface() {
     let events = surface(&root, "client/src/cli/events.rs");
     let docs = surface(&root, "docs/agent-api.md");
     let skill = surface(&root, "skills/feanorfs-collaboration/SKILL.md");
-    let cli_sources = [
-        surface(&root, "client/src/cli/agent.rs"),
-        surface(&root, "client/src/cli/conflicts.rs"),
-        surface(&root, "client/src/cli/integrator.rs"),
-        surface(&root, "client/src/cli/history.rs"),
-        surface(&root, "client/src/cli/work.rs"),
-        surface(&root, "client/src/cli/resolution.rs"),
-        surface(&root, "client/src/cli/workspace/mod.rs"),
-        surface(&root, "client/src/cli/workspace/commands.rs"),
-    ]
-    .concat();
+    let cli_sources = cli_sources(&root);
 
-    for operation in OPERATIONS {
+    for operation in all_operations() {
         if let Some(marker) = operation.ffi {
             check_marker(operation.name, "C header", &header, marker);
         }
@@ -745,6 +813,86 @@ fn every_baseline_operation_stays_exposed_on_every_required_surface() {
             check_marker(operation.name, "CLI", &cli_sources, marker);
         }
     }
+}
+
+#[test]
+fn core_and_coordination_tiers_partition_operations_without_overlap() {
+    assert!(
+        !CORE_OPERATIONS.is_empty(),
+        "the core operation tier must not be empty"
+    );
+    assert!(
+        !COORDINATION_OPERATIONS.is_empty(),
+        "the coordination operation tier must not be empty"
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    for operation in all_operations() {
+        assert!(
+            seen.insert(operation.name),
+            "operation `{}` appears in more than one tier",
+            operation.name
+        );
+    }
+
+    let core: Vec<&str> = CORE_OPERATIONS.iter().map(|op| op.name).collect();
+    assert_eq!(
+        core,
+        [
+            "list_agents",
+            "agent_spawn",
+            "agent_status",
+            "agent_refresh",
+            "agent_land",
+            "agent_clean",
+            "agent_path",
+            "agent_send",
+            "agent_inbox",
+            "log",
+            "undo",
+            "conflicts_keep",
+            "conflicts_list",
+            "conflict_materialize",
+        ]
+    );
+
+    let coordination: Vec<&str> = COORDINATION_OPERATIONS.iter().map(|op| op.name).collect();
+    assert_eq!(
+        coordination,
+        [
+            "integrator_assign",
+            "integrator_status",
+            "integrator_revoke",
+            "integrator_resume",
+            "work_propose",
+            "work_decide",
+            "work_amend",
+            "work_yield",
+            "work_settle",
+            "work_complete",
+            "work_block",
+            "work_status",
+            "resolution_prepare",
+            "resolution_status",
+            "resolution_submit",
+            "resolution_apply",
+            "resolution_materialize",
+            "resolution_put",
+            "resolution_answer",
+            "resolution_defer",
+            "resolution_protocol_status",
+            "resolution_assign",
+            "resolution_reply",
+            "resolution_revoke",
+            "resolution_publish_answer",
+            "coordination_status",
+            "guard",
+            "integrator_reply",
+            "capabilities",
+            "claim",
+            "done",
+        ]
+    );
 }
 
 #[test]

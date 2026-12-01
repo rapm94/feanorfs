@@ -10,15 +10,18 @@
 //! authorized.
 
 use anyhow::{ensure, Context as _, Result};
+#[cfg(feature = "coordination")]
 use feanorfs_common::{
-    evaluate_scope_overlap, is_valid_hash, is_valid_task_id, parse_work_profile,
-    validate_work_scope, WorkIntentProfile, WorkOverlap, WorkOverlapAcceptance, WorkProfile,
-    WorkProposalStatus, WorkScope, WorkStatusResult, WorkTaskState, WorkTaskStatus,
+    evaluate_scope_overlap, parse_work_profile, WorkIntentProfile, WorkOverlap,
+    WorkOverlapAcceptance, WorkProfile, WorkProposalStatus, WorkStatusResult, WorkTaskState,
+    WorkTaskStatus,
 };
+use feanorfs_common::{is_valid_hash, is_valid_task_id, validate_work_scope, WorkScope};
 use serde::{Deserialize, Serialize};
 
 use super::diff::compute_agent_diff;
 use crate::ctx::SyncCtx;
+#[cfg(feature = "coordination")]
 use crate::work::WorkStateFile;
 
 /// One bounded, versioned accepted-work identity bound into the runner
@@ -206,10 +209,12 @@ pub fn message_fingerprint(message: &feanorfs_common::AgentMessage) -> String {
     .to_string()
 }
 
+#[cfg(feature = "coordination")]
 fn find_task<'a>(projection: &'a WorkStatusResult, task_id: &str) -> Option<&'a WorkTaskStatus> {
     projection.tasks.iter().find(|task| task.task_id == task_id)
 }
 
+#[cfg(feature = "coordination")]
 fn find_proposal<'a>(
     task: &'a WorkTaskStatus,
     intent_message_id: &str,
@@ -219,10 +224,12 @@ fn find_proposal<'a>(
         .find(|proposal| proposal.intent_message_id == intent_message_id)
 }
 
+#[cfg(feature = "coordination")]
 fn causal_base_of(proposal: &WorkProposalStatus) -> Option<&str> {
     proposal.causal_refs.first().map(String::as_str)
 }
 
+#[cfg(feature = "coordination")]
 fn overlap_claim_matches(claim: &WorkOverlapAcceptance, derived: &WorkOverlap) -> bool {
     claim.kind == derived.kind
         && claim.path_a == derived.path_a
@@ -230,6 +237,7 @@ fn overlap_claim_matches(claim: &WorkOverlapAcceptance, derived: &WorkOverlap) -
         && claim.concern == derived.concern
 }
 
+#[cfg(feature = "coordination")]
 /// Whether another accepted nonterminal proposal blocks this one through an
 /// overlap the coordinator did not explicitly accept. Same-`(task, agent)`
 /// proposals with a lower sequence are superseded by this intent and never
@@ -276,6 +284,7 @@ fn blocking_overlap(
     false
 }
 
+#[cfg(feature = "coordination")]
 /// Whether a newer generation for the same `(task, agent)` supersedes
 /// this proposal. Any newer generation in a live or terminal state
 /// ({Proposed, Accepted, Yielded, Settled, Completed, Blocked}) supersedes
@@ -310,6 +319,7 @@ fn superseded_by_newer(
 /// yields identical results for identical observations. The bounded
 /// observation cache (`seen`) never satisfies admission.
 #[allow(clippy::result_large_err)]
+#[cfg(feature = "coordination")]
 pub fn resolve_request_admission(
     projection: &WorkStatusResult,
     _work_state: &WorkStateFile,
@@ -407,6 +417,7 @@ pub fn resolve_request_admission(
     }))
 }
 
+#[cfg(feature = "coordination")]
 /// Whether the accepted scope stays within the grant the request itself
 /// declared: every accepted path is covered by a declared path entry, and
 /// every accepted concern/dependency was declared. Anything outside is an
@@ -485,7 +496,7 @@ pub(crate) fn filter_diff_by_scope(
     diff
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordination"))]
 mod tests {
     use super::*;
     use crate::work::WorkStateFile;

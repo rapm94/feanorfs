@@ -206,7 +206,7 @@ pub async fn undo(ctx: &SyncCtx<'_>, selector: &str) -> Result<UndoResult> {
             SwapHeadResult::Conflict(None) => {
                 return Err(crate::agent::continuous::retryable_volatility_failure(
                     "workspace head disappeared during undo",
-                ))
+                ));
             }
         }
     }

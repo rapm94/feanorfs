@@ -322,7 +322,7 @@ async fn activate_prepared_downloads(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    continue
+                    continue;
                 }
                 Err(error) => return Err(error.into()),
             };

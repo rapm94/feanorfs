@@ -523,6 +523,41 @@ pub(super) fn compact_tool_list() -> Value {
     })
 }
 
+/// The compact `--code-mode` surface: one script runner plus a discovery
+/// helper that returns [`compact_tool_list`] on demand.
+pub(super) fn code_mode_tool_list() -> Value {
+    json!({
+        "tools": [
+            tool(
+                "run_script",
+                "Run one bounded JavaScript program that calls FeanorFS tools through `call(tool, args)`; \
+                 `tool` is any of the 17 compact tools (`describe_tools` lists them) and `args` is its JSON \
+                 argument object. Use `return` for the result value. The interpreter is a zero-filesystem, \
+                 zero-network JavaScript sandbox: no files, network, process, or environment globals, and no \
+                 nested `run_script`. Limits per call: 32 KiB script, 32 tool calls, 15 s, 256 KiB output.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "script": {
+                            "type": "string",
+                            "minLength": 1,
+                            // Matches MAX_SCRIPT_BYTES in code_mode.rs.
+                            "maxLength": 32768,
+                            "description": "JavaScript source; top-level `await call(...)` and `return` are supported"
+                        }
+                    },
+                    "required": ["script"]
+                }),
+            ),
+            tool(
+                "describe_tools",
+                "List the 17 compact FeanorFS tools with their full JSON schemas. Read-only.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+        ]
+    })
+}
+
 fn tool(name: &str, description: &str, mut schema: Value) -> Value {
     if let Some(object) = schema.as_object_mut() {
         object.insert("additionalProperties".into(), Value::Bool(false));

@@ -34,9 +34,9 @@ Consolidate background processes, automate linked-peer monitoring and onboarding
   - Publish secret-free per-workspace heartbeats via `watch-all-status.json` ([client/src/watch/multiplex.rs](../client/src/watch/multiplex.rs)), project `SupervisorStatus.watch_all` plus truthful per-workspace `Running`/`Backoff` states in [client/src/cli/supervisor/](../client/src/cli/supervisor/), and ensure orphan cleanup reaps only the single `watch-all` process when active.
 - [x] **B2 — Background `peer watch` inside multiplexed watcher *(Wave 7)*:**
   - Run fail-soft, backoff-guarded `wait_for_head_change` → `diff_tree_roots` → glob-filtered `record_peer_event` tasks for linked peers inside `run_multiplexed_watch` so cross-repo WIP awareness is zero-config under the supervisor.
-- [ ] **B3 — Auto-link sibling peers on `feanorfs fleet join` *(Wave 8)*:**
+- [x] **B3 — Auto-link sibling peers on `feanorfs fleet join` *(Wave 8)*:**
   - Automatically link matching locally configured workspaces (matching manifest `workspace_id`) and accept `--link <alias=path-or-fnr1>` flags during `fleet join` while keeping `fleet-manifest.json` strictly secret-free.
-- [ ] **B4 — Modularize the remaining large production monoliths *(Wave 8)*:**
+- [x] **B4 — Modularize the remaining large production monoliths *(Wave 8)*:**
   - Split `client/src/cli/peer.rs`, `client/src/cli/agent.rs`, `client/src/cli/agent_live/controller.rs`, and `agent-core/src/workspace_state_registry.rs` into focused submodules without altering public CLI/API behavior.
 
 ---
@@ -45,20 +45,20 @@ Consolidate background processes, automate linked-peer monitoring and onboarding
 
 Quarantine heavy optional coordination protocols and server/legacy SQLite dependencies, and streamline the multi-surface operation matrix.
 
-- [ ] **C1 — Feature-gate `coordination` (~18.4k LOC) *(Wave 8)*:**
+- [x] **C1 — Feature-gate `coordination` (~18.4k LOC) *(Wave 8)*:**
   - Gate `work`, `integrator`, `resolution`, and `resolution_protocol` behind a default-on `coordination` Cargo feature on `feanorfs-common` and `feanorfs-agent-core` (and verify `--no-default-features` builds cleanly).
-- [ ] **C2 — Feature-gate `serve` (`feanorfs-server` + `sqlx` + `migrate_sqlite/`) *(Wave 8)*:**
+- [x] **C2 — Feature-gate `serve` (`feanorfs-server` + `sqlx` + `migrate_sqlite/`) *(Wave 8)*:**
   - Gate `feanorfs-server`, `sqlx`, and `migrate_sqlite/` behind a default-on `serve` Cargo feature on `feanorfs-client` (`[[bin]] name = "feanorfs" required-features = ["serve"]`), allowing `cargo check -p feanorfs-client --lib --no-default-features` without compiling SQLite.
-- [ ] **C3 — Tier `operation_matrix.rs` & unify core JSON dispatch *(Wave 8)*:**
+- [x] **C3 — Tier `operation_matrix.rs` & unify core JSON dispatch *(Wave 8)*:**
   - Split [client/tests/operation_matrix.rs](../client/tests/operation_matrix.rs) into explicit `CORE_OPERATIONS` vs `COORDINATION_OPERATIONS`, and introduce a shared typed `CoreOperation` JSON dispatch helper in `agent-core/src/dispatch.rs`.
-- [ ] **C4 — Dependency audit & post-`F5` legacy tracking *(Wave 8)*:**
+- [x] **C4 — Dependency audit & post-`F5` legacy tracking *(Wave 8)*:**
   - Audit and trim removable duplicate Cargo dependencies (`Cargo.toml` / `Cargo.lock`) and document unavoidable external holds (`spake2 0.4`, `tokio-tungstenite 0.29`); keep `F5`-gated format-v1 XOR / `migrate_sqlite` deletion tracked in [TODO.md](../TODO.md).
 
 ---
 
 ## Track D — Hardening & MCP Code Mode (Wave 8)
 
-- [ ] **D1 — Optional sandboxed `feanorfs mcp --code-mode` *(Wave 8)*:**
+- [x] **D1 — Optional sandboxed `feanorfs mcp --code-mode` *(Wave 8)*:**
   - Add opt-in `--code-mode` to `feanorfs mcp` backed by `psychoscript 0.1.3` (zero-FS, zero-net JS sandbox dispatching into existing compact MCP handlers with bounded steps, calls, and output size) while keeping the default 17 compact MCP tools unchanged.
-- [ ] **D2 — Cross-platform jail CI coverage, `AI-12` diagnostics & DOX closeout *(Wave 8)*:**
+- [x] **D2 — Cross-platform jail CI coverage, `AI-12` diagnostics & DOX closeout *(Wave 8)*:**
   - Ensure Linux and macOS CI workflows exercise `client/tests/agent_jail.rs`, investigate and harden `AI-12` Windows dropped-upload retry diagnostics (`agent-core/src/api/tests.rs`), and run a final DOX pass across `AGENTS.md`, crate `AGENTS.md` files, and `TODO.md`.

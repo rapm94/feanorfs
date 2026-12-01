@@ -1,0 +1,387 @@
+//! Outbound land, inbound refresh, and bounded final reconciliation.
+
+use feanorfs_agent_core::{
+    land_agent_continuous, land_agent_continuous_scoped, land_agent_runner_owned,
+    land_agent_runner_owned_scoped, partition_agent_scope, refresh_agent_continuous,
+    refresh_agent_runner_owned, verify_agent_worktree,
+};
+use feanorfs_common::{ContinuousAttention, ContinuousPhase, WORK_MAX_PATHS};
+use std::time::Duration;
+
+use super::policy::LandGuard;
+use super::{bounded_detail, ControllerCore, LiveFinalOutcome, Owner};
+
+impl ControllerCore {
+    /// Outbound: publish one quiet local generation through the existing land
+    /// engine with `clean=false` and `propose=false`.
+    pub(super) async fn do_land(&mut self) {
+        if self.attention.is_some() {
+            return;
+        }
+        if let Err(error) = verify_agent_worktree(&self.base, &self.agent) {
+            self.enter_attention(ContinuousAttention {
+                reason: "unsafe_path".to_string(),
+                detail: bounded_detail(&error),
+            });
+            return;
+        }
+        // Filesystem notifications are only hints. Refresh writes and editor
+        // temp files can produce events without changing the agent tree, so
+        // establish an authoritative diff before publishing a snapshot.
+        let probe = match self.probe_authoritative_state().await {
+            Ok(probe) => probe,
+            Err(error) => {
+                self.settled_snapshot = None;
+                self.classify_operation_error(&error);
+                return;
+            }
+        };
+        self.apply_probe(probe);
+        if !self.pending_local {
+            self.set_phase(self.pending_phase());
+            return;
+        }
+
+        // Accepted-work guard: enforced scopes partition the outbound diff;
+        // out-of-scope changes stay local and unlanded.
+        let Some(guard) = self.land_guard().await else {
+            return;
+        };
+        match guard {
+            LandGuard::AllPath => {
+                self.land_all_path().await;
+            }
+            LandGuard::Skip => {
+                // Enforced runner with no active accepted work: nothing may
+                // publish. Keep the local generation queued; a later admitted
+                // request binds a scope that guards it.
+                self.set_phase(self.pending_phase());
+            }
+            LandGuard::Refused { reason, detail } => {
+                // Fail-closed: no land; the conflict/worktree stays
+                // untouched and automatic mutation pauses until explicit
+                // action.
+                self.enter_attention(ContinuousAttention { reason, detail });
+            }
+            LandGuard::Scoped {
+                scope,
+                task_id,
+                intent_message_id,
+                coordinator,
+            } => {
+                let ctx = self.sync_ctx();
+                let partition = match partition_agent_scope(&ctx, &self.agent, &scope).await {
+                    Ok(partition) => partition,
+                    Err(error) => {
+                        self.classify_operation_error(&error);
+                        return;
+                    }
+                };
+                if !partition.out_of_scope.is_empty() {
+                    let count = partition.out_of_scope.len().min(WORK_MAX_PATHS) as u32;
+                    self.handle_out_of_scope(
+                        &LandGuard::Scoped {
+                            scope: scope.clone(),
+                            task_id,
+                            intent_message_id,
+                            coordinator,
+                        },
+                        &partition.out_of_scope,
+                        &partition.out_of_scope_changes,
+                        count,
+                    )
+                    .await;
+                    // Keep the local generation queued and stay visible until
+                    // an accepted amendment brings the paths in scope.
+                    self.set_phase(self.pending_phase());
+                    return;
+                }
+                if partition.in_scope_changes == 0 {
+                    self.set_phase(self.pending_phase());
+                    return;
+                }
+                self.land_scoped(&scope).await;
+            }
+        }
+    }
+
+    /// Outbound land without a scope guard (legacy/advisory behavior).
+    async fn land_all_path(&mut self) {
+        self.set_phase(ContinuousPhase::ReconcilingLocal);
+        let result = match &self.owner {
+            Owner::Interactive(lock) => {
+                land_agent_continuous(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    lock,
+                )
+                .await
+            }
+            Owner::Runner(ownership) => {
+                land_agent_runner_owned(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    ownership,
+                )
+                .await
+            }
+        };
+        self.settle_land_result(result).await;
+    }
+
+    /// Outbound land guarded by one accepted scope.
+    async fn land_scoped(&mut self, scope: &feanorfs_common::WorkScope) {
+        self.set_phase(ContinuousPhase::ReconcilingLocal);
+        let result = match &self.owner {
+            Owner::Interactive(lock) => {
+                land_agent_continuous_scoped(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    lock,
+                    scope,
+                )
+                .await
+            }
+            Owner::Runner(ownership) => {
+                land_agent_runner_owned_scoped(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    ownership,
+                    Some(scope),
+                )
+                .await
+            }
+        };
+        self.settle_land_result(result).await;
+    }
+
+    async fn settle_land_result(
+        &mut self,
+        result: anyhow::Result<feanorfs_common::AgentLandResult>,
+    ) {
+        match result {
+            Ok(landed) => {
+                self.offline_failures = 0;
+                self.retry_at = None;
+                let conflicts = landed.conflicts.len();
+                if conflicts > 0 {
+                    // The land engine already registered the encrypted
+                    // conflicts and materialized the legs; pause automatic
+                    // mutation until explicit resolution.
+                    self.enter_attention(ContinuousAttention {
+                        reason: "pending_conflicts".to_string(),
+                        detail: format!("{conflicts} path(s) overlap and need explicit resolution"),
+                    });
+                    return;
+                }
+                self.pending_local = false;
+                self.deferred_count = 0;
+                if let Some(id) = landed.snapshot_id.clone() {
+                    // Advance the observed head/tree to our own publication;
+                    // a later observation of the same head is a no-op.
+                    self.observed_head = Some(id.clone());
+                    let ctx = self.sync_ctx();
+                    let engine = feanorfs_agent_core::SnapshotEngine::new(&ctx);
+                    match engine.load_snapshot(&id).await {
+                        Ok(snapshot) => self.observed_tree = Some(snapshot.root),
+                        Err(error) => tracing::warn!(?error, "read landed snapshot tree"),
+                    }
+                    self.observer.acknowledge(self.observed_head.clone());
+                }
+                // Even a successful land may have incorporated untouched
+                // remote paths into the shared head. Do not call that head
+                // settled until an inbound refresh and authoritative probe
+                // prove the agent base carries the same tree.
+                self.pending_remote = true;
+                self.settled_snapshot = None;
+                // Land publishes into the shared folder and advances the agent
+                // base, but never writes remote paths into the agent worktree.
+                // Follow with an inbound pass so untouched remote paths reach
+                // the agent; it is a no-op when nothing is pending.
+                self.do_refresh().await;
+            }
+            Err(error) => self.classify_operation_error(&error),
+        }
+    }
+
+    /// Inbound: bring the shared worktree and the agent worktree current.
+    pub(in crate::cli::agent_live) async fn do_refresh(&mut self) {
+        if self.attention.is_some() {
+            return;
+        }
+        if let Err(error) = verify_agent_worktree(&self.base, &self.agent) {
+            self.enter_attention(ContinuousAttention {
+                reason: "unsafe_path".to_string(),
+                detail: bounded_detail(&error),
+            });
+            return;
+        }
+        // This flag is deliberately cleared only by the verified post-refresh
+        // probe. A retryable sync/refresh error must leave inbound work queued.
+        self.pending_remote = true;
+        self.settled_snapshot = None;
+        self.set_phase(ContinuousPhase::RefreshingRemote);
+        // 1. Shared main worktree current through the existing sync engine.
+        if let Err(error) = feanorfs_client::commands::do_sync(
+            &self.api,
+            &self.db,
+            &self.base,
+            &self.workspace_id,
+            self.password.as_deref(),
+            false,
+        )
+        .await
+        {
+            self.classify_operation_error(&error);
+            return;
+        }
+        // 2. Agent worktree refresh with safe defaults; never --replace.
+        let result = match &self.owner {
+            Owner::Interactive(lock) => {
+                refresh_agent_continuous(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    lock,
+                )
+                .await
+            }
+            Owner::Runner(ownership) => {
+                refresh_agent_runner_owned(
+                    &self.base,
+                    &self.db,
+                    &self.api,
+                    &self.workspace_id,
+                    &self.agent,
+                    self.password.as_deref(),
+                    ownership,
+                )
+                .await
+            }
+        };
+        match result {
+            Ok(refreshed) => {
+                self.offline_failures = 0;
+                self.retry_at = None;
+                self.deferred_count = refreshed.deferred.len() as u32;
+                match self.probe_authoritative_state().await {
+                    Ok(probe) => self.apply_probe(probe),
+                    Err(error) => {
+                        self.classify_operation_error(&error);
+                        return;
+                    }
+                }
+                // Deferred paths are agent-local overlaps. The authoritative
+                // probe normally sees them as local/remote work too, but keep
+                // the explicit result as a conservative lower bound.
+                self.pending_local |= !refreshed.deferred.is_empty();
+                self.update_settlement();
+                self.set_phase(self.pending_phase());
+            }
+            Err(error) => self.classify_operation_error(&error),
+        }
+    }
+
+    /// One bounded attempt to reconcile remaining local work.
+    ///
+    /// `deactivate` marks the controller stopped (final outcome); runner
+    /// flushes keep the controller live for the worker lifetime.
+    pub(super) async fn flush_local(
+        &mut self,
+        budget: Duration,
+        deactivate: bool,
+    ) -> LiveFinalOutcome {
+        if deactivate {
+            self.set_phase(ContinuousPhase::Stopping);
+        }
+
+        let deadline = tokio::time::Instant::now() + budget;
+        if self.attention.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, self.probe_authoritative_state()).await {
+                Ok(Ok(probe)) => self.apply_probe(probe),
+                Ok(Err(error)) => {
+                    // A failed final probe means the current remote state is
+                    // unknown. Never report the previously observed snapshot
+                    // as settled merely because no local event was queued.
+                    self.pending_remote = true;
+                    self.settled_snapshot = None;
+                    self.classify_operation_error(&error);
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "final reconciliation probe exceeded its budget");
+                    self.pending_remote = true;
+                    self.settled_snapshot = None;
+                    self.offline_failures = self.offline_failures.saturating_add(1);
+                    self.retry_at = Some(tokio::time::Instant::now());
+                    self.set_phase(ContinuousPhase::Offline);
+                }
+            }
+        }
+
+        // Bound retries even if a concurrently advancing head keeps producing
+        // new work. A successful land already performs its own inbound pass.
+        for _ in 0..4 {
+            if self.attention.is_some() || !self.has_pending_work() || self.retry_at.is_some() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let operation = async {
+                if self.pending_local {
+                    self.do_land().await;
+                } else {
+                    self.do_refresh().await;
+                }
+            };
+            if let Err(error) = tokio::time::timeout(remaining, operation).await {
+                tracing::warn!(?error, "reconciliation exceeded its budget");
+                self.pending_remote = true;
+                self.settled_snapshot = None;
+                self.offline_failures = self.offline_failures.saturating_add(1);
+                self.retry_at = Some(tokio::time::Instant::now());
+                self.set_phase(ContinuousPhase::Offline);
+                break;
+            }
+        }
+
+        self.update_settlement();
+        let outcome = LiveFinalOutcome {
+            settled: self.is_settled(),
+            offline: self.attention.is_none() && !self.is_settled(),
+            attention: self.attention.clone(),
+            settled_snapshot: self.settled_snapshot.clone(),
+            deferred_count: self.deferred_count,
+            child_exit: None,
+        };
+        if deactivate {
+            self.active = false;
+            self.phase = ContinuousPhase::Stopping;
+            self.publish_status();
+        } else {
+            self.set_phase(self.pending_phase());
+        }
+        outcome
+    }
+}

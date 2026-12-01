@@ -280,7 +280,7 @@ async fn recover_activating_materialization(
                         format!(
                             "local path {path} changed during interrupted materialization recovery"
                         ),
-                    ))
+                    ));
                 }
             }
         }
@@ -519,7 +519,7 @@ async fn recover_activating_materialization(
                         format!(
                             "local path {path} changed during interrupted materialization recovery"
                         ),
-                    ))
+                    ));
                 }
                 Err(error)
                     if matches!(
@@ -715,7 +715,7 @@ pub(crate) async fn rollback_materialization(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    continue
+                    continue;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -771,7 +771,7 @@ pub(crate) async fn rollback_materialization(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    continue
+                    continue;
                 }
                 Err(error) => return Err(error.into()),
             };

@@ -422,13 +422,33 @@ const fn retryable_server_status(status: http::StatusCode) -> bool {
 }
 
 /// An established connection broke while the request was in flight. An
-/// unreachable or silent hub is not included: those fail without waiting.
+/// unreachable, refused, or silent hub is not included: those fail without
+/// retrying, even when a reset or timeout appears elsewhere in the chain.
 pub(crate) fn connection_dropped(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-            (error.is_request() || error.is_body()) && !error.is_connect() && !error.is_timeout()
-        })
-    })
+    let mut dropped = false;
+    for cause in error.chain() {
+        if let Some(reqwest) = cause.downcast_ref::<reqwest::Error>() {
+            if reqwest.is_connect() || reqwest.is_timeout() {
+                return false;
+            }
+            if reqwest.is_request() || reqwest.is_body() {
+                dropped = true;
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused => {
+                    return false;
+                }
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof => dropped = true,
+                _ => {}
+            }
+        }
+    }
+    dropped
 }
 
 /// Delay before busy retry `attempt` (from 0): a random point in the upper half

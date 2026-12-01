@@ -427,7 +427,7 @@ pub async fn integrator_observe(
                 cursor: None,
                 cursor_reset: false,
                 action: "none".to_string(),
-            })
+            });
         }
     };
 

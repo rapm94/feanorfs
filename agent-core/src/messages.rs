@@ -45,7 +45,7 @@ pub enum HeadConditionalSendResult {
 /// references, offline transport, or repeated concurrent head changes.
 pub async fn send_message(
     ctx: &SyncCtx<'_>,
-    mut input: AgentMessageInput,
+    #[cfg_attr(not(feature = "coordination"), allow(unused_mut))] mut input: AgentMessageInput,
 ) -> Result<AgentSendResult> {
     ensure_signal_format(ctx)?;
     let routed_to = match input
@@ -53,9 +53,17 @@ pub async fn send_message(
         .strip_prefix(feanorfs_common::CAPABILITY_RECIPIENT_PREFIX)
     {
         Some(capability) => {
-            let agent = crate::coordination::resolve_capability(ctx, capability).await?;
-            input.to.clone_from(&agent);
-            Some(agent)
+            #[cfg(feature = "coordination")]
+            {
+                let agent = crate::coordination::resolve_capability(ctx, capability).await?;
+                input.to.clone_from(&agent);
+                Some(agent)
+            }
+            #[cfg(not(feature = "coordination"))]
+            {
+                let _ = capability;
+                anyhow::bail!("capability recipients require the coordination feature")
+            }
         }
         None => None,
     };
@@ -87,7 +95,7 @@ pub async fn send_message(
                     message_id: candidate,
                     about_snapshot: prepared.about_snapshot,
                     routed_to,
-                })
+                });
             }
             SwapHeadResult::Conflict(current) => expected = current,
         }

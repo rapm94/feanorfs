@@ -8,9 +8,11 @@ feanorfs_test_support::isolate_test_process!();
 
 pub mod agent;
 pub mod api;
+#[cfg(feature = "coordination")]
 pub mod claim;
 pub mod conflict_artifacts;
 pub mod conflicts;
+#[cfg(feature = "coordination")]
 pub mod coordination;
 pub mod crypto;
 pub mod ctx;
@@ -24,6 +26,7 @@ pub mod head;
 pub mod history;
 pub mod hub;
 mod hub_state;
+#[cfg(feature = "coordination")]
 pub mod integrator;
 pub mod large_file;
 pub mod local;
@@ -34,7 +37,9 @@ mod object_gc;
 pub mod objects;
 pub mod paths;
 mod prepared_tree;
+#[cfg(feature = "coordination")]
 pub mod resolution;
+#[cfg(feature = "coordination")]
 pub mod resolution_protocol;
 mod signal_index;
 pub mod snapshot;
@@ -44,11 +49,14 @@ pub mod sync_pass;
 mod tree_reconcile;
 pub mod tunnel;
 mod upload_registry;
+#[cfg(feature = "coordination")]
 pub mod work;
 pub mod workspace_layout;
 pub mod workspace_read;
 pub mod workspace_state_registry;
 
+#[cfg(feature = "coordination")]
+pub use agent::resolve_request_admission;
 pub use agent::{
     build_status, check_agent, classify_continuous_error, clean_agent, commit_agent,
     hibernate_agent, land_agent, land_agent_continuous, land_agent_continuous_scoped,
@@ -57,19 +65,21 @@ pub use agent::{
     live_reconciliation_health, partition_agent_scope, probe_agent_state, prune_idle_agents,
     read_continuous_status, refresh_agent, refresh_agent_continuous, refresh_agent_guarded,
     refresh_agent_runner_owned, refresh_agent_with_options, remove_configured,
-    resolve_request_admission, runner_process_metadata, runner_status, spawn_agent,
-    verify_agent_worktree, write_continuous_status, AcceptedWorkDescriptor, ContinuousErrorClass,
-    ContinuousOwnerLock, ContinuousProbe, HibernateResult, LiveReconciliationHealth,
-    RefreshOptions, RunnerAdmission, RunnerAdmissionReject, RunnerAttention, RunnerConfig,
-    RunnerExecutionMode, RunnerExecutionSession, RunnerInvocation, RunnerLaunch, RunnerOwnership,
-    RunnerPhase, RunnerProcessMetadata, RunnerScopeMode, RunnerStatus, RunnerStore, RunnerWorkWait,
+    runner_process_metadata, runner_status, spawn_agent, verify_agent_worktree,
+    write_continuous_status, AcceptedWorkDescriptor, ContinuousErrorClass, ContinuousOwnerLock,
+    ContinuousProbe, HibernateResult, LiveReconciliationHealth, RefreshOptions, RunnerAdmission,
+    RunnerAdmissionReject, RunnerAttention, RunnerConfig, RunnerExecutionMode,
+    RunnerExecutionSession, RunnerInvocation, RunnerLaunch, RunnerOwnership, RunnerPhase,
+    RunnerProcessMetadata, RunnerScopeMode, RunnerStatus, RunnerStore, RunnerWorkWait,
     RunnerWorkWaitKind, ScopeChangePublishState, ScopeChangeRequestKey,
     ACCEPTED_WORK_SCHEMA_VERSION,
 };
 pub use api::{ApiClient, MIN_SUPPORTED_SERVER_VERSION};
+#[cfg(feature = "coordination")]
 pub use claim::{bounded_wait, claim_scope, coordinate_pass, finish_work};
 pub use conflict_artifacts::{resolve_artifact, ArtifactRole};
 pub use conflicts::{resolve_conflict, ResolveKeep};
+#[cfg(feature = "coordination")]
 pub use coordination::{
     agent_identity, capabilities, capability_roster, coordination_status, coordination_status_wait,
     guard_paths,
@@ -95,12 +105,14 @@ pub use head::{
 };
 pub use history::{log, undo};
 pub use hub::LocalHub;
+#[cfg(feature = "coordination")]
 pub use integrator::{
     active_integrator_status, integrator_assign, integrator_observe, integrator_offers,
     integrator_reply, integrator_resume, integrator_revoke, integrator_status,
     materialize_conflicts, IntegratorObserveOptions, IntegratorStateFile, IntegratorStore,
     PersistedIntegratorAssignment,
 };
+#[cfg(feature = "coordination")]
 pub use integrator::{
     designate_conflict_owner, DesignationRefusal, DesignationRefusalKind, OwnerDesignation,
     OwnerDesignationEvidence, OwnerDesignationMethod,
@@ -114,6 +126,7 @@ pub use messages::{inbox, send_message, signals_since};
 pub use objects::{is_peer_secret_path, ObjectStore, VirtualGrepBudget, VirtualGrepMatch};
 pub use paths::legacy_policy_for_config;
 pub use paths::{agent_dir, agent_runner_dir, agents_dir, conflicts_dir, validate_name};
+#[cfg(feature = "coordination")]
 pub use resolution::{
     answer_resolution, apply_resolution_job, candidate_path_for, defer_resolution,
     materialize_resolution_legs, prepare_resolution_job, put_resolution_candidate,
@@ -127,6 +140,7 @@ pub use workspace_state_registry::{
     TombstoneRecord,
 };
 
+#[cfg(feature = "coordination")]
 pub use resolution_protocol::{
     resolution_protocol_status, send_human_answer, send_resolution_assignment,
     send_resolution_result, send_resolution_revoke, ProtocolAssignmentState,
@@ -134,6 +148,7 @@ pub use resolution_protocol::{
 };
 pub use snapshot::SnapshotEngine;
 pub use snapshot_diff::TreeDiffStats;
+#[cfg(feature = "coordination")]
 pub use work::{
     work_amend, work_block, work_complete, work_decide, work_propose, work_settle, work_status,
     work_yield,
@@ -394,6 +409,7 @@ impl Workspace {
     }
 
     /// Assigns one bounded batch to a randomly ranked integrator.
+    #[cfg(feature = "coordination")]
     pub fn integrator_assign(
         &self,
         input: feanorfs_common::IntegratorAssignInput,
@@ -403,6 +419,7 @@ impl Workspace {
     }
 
     /// Reads the current integrator assignment status.
+    #[cfg(feature = "coordination")]
     pub fn integrator_status(
         &self,
         assignment_id: Option<&str>,
@@ -413,6 +430,7 @@ impl Workspace {
     }
 
     /// Explicitly revokes the active integrator assignment.
+    #[cfg(feature = "coordination")]
     pub fn integrator_revoke(
         &self,
         assignment_id: &str,
@@ -424,6 +442,7 @@ impl Workspace {
     }
 
     /// Resumes dispatcher observation after a restart (crash-safe).
+    #[cfg(feature = "coordination")]
     pub fn integrator_resume(
         &self,
         options: IntegratorObserveOptions,
@@ -435,6 +454,7 @@ impl Workspace {
 
     /// Sends one typed candidate-side integrator reply (accept, result, or
     /// blocker); the engine binds every protocol field from the offer.
+    #[cfg(feature = "coordination")]
     pub fn integrator_reply(
         &self,
         input: feanorfs_common::IntegratorReplyInput,
@@ -447,6 +467,7 @@ impl Workspace {
 
     /// Unified coordination lifecycle and prefilled next actions for one
     /// agent identity (defaults to `FEANORFS_AGENT`, then `human`).
+    #[cfg(feature = "coordination")]
     pub fn coordination_status(
         &self,
         agent: Option<&str>,
@@ -459,6 +480,7 @@ impl Workspace {
 
     /// Announces an agent's capability set (when `input.announce` is set)
     /// and returns the capability roster.
+    #[cfg(feature = "coordination")]
     pub fn capabilities(
         &self,
         input: feanorfs_common::CapabilitiesInput,
@@ -471,6 +493,7 @@ impl Workspace {
 
     /// Claims scope in one call: returns at once when already covered,
     /// otherwise proposes and waits for the coordinator's decision.
+    #[cfg(feature = "coordination")]
     pub fn claim(
         &self,
         input: feanorfs_common::ClaimInput,
@@ -488,6 +511,7 @@ impl Workspace {
 
     /// Finishes in one call: waits for the agent's edits to land, then
     /// settles and completes every task it holds.
+    #[cfg(feature = "coordination")]
     pub fn done(&self, input: feanorfs_common::DoneInput) -> Result<feanorfs_common::DoneResult> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         let agent = coordination::agent_identity(input.agent.as_deref());
@@ -501,6 +525,7 @@ impl Workspace {
     }
 
     /// Evaluates whether an agent may write the given workspace paths.
+    #[cfg(feature = "coordination")]
     pub fn guard(
         &self,
         input: feanorfs_common::GuardInput,
@@ -516,6 +541,7 @@ impl Workspace {
     }
 
     /// Materializes the encrypted conflict triple for a snapshot (read-only).
+    #[cfg(feature = "coordination")]
     pub fn materialize_conflicts(
         &self,
         about_snapshot: &str,
@@ -530,6 +556,7 @@ impl Workspace {
     }
 
     /// Proposes one `ffwork1` work intent (sends an encrypted signal).
+    #[cfg(feature = "coordination")]
     pub fn work_propose(
         &self,
         input: feanorfs_common::WorkProposeInput,
@@ -539,6 +566,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` coordinator decision for an exact proposal.
+    #[cfg(feature = "coordination")]
     pub fn work_decide(
         &self,
         input: feanorfs_common::WorkDecideInput,
@@ -548,6 +576,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` scope amendment against an accepted intent.
+    #[cfg(feature = "coordination")]
     pub fn work_amend(
         &self,
         input: feanorfs_common::WorkAmendInput,
@@ -557,6 +586,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` explicit yield relinquishing accepted overlap.
+    #[cfg(feature = "coordination")]
     pub fn work_yield(
         &self,
         input: feanorfs_common::WorkYieldInput,
@@ -566,6 +596,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` settled profile with verification evidence.
+    #[cfg(feature = "coordination")]
     pub fn work_settle(
         &self,
         input: feanorfs_common::WorkSettleInput,
@@ -575,6 +606,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` terminal completion.
+    #[cfg(feature = "coordination")]
     pub fn work_complete(
         &self,
         input: feanorfs_common::WorkCompleteInput,
@@ -584,6 +616,7 @@ impl Workspace {
     }
 
     /// Sends one `ffwork1` terminal blocker.
+    #[cfg(feature = "coordination")]
     pub fn work_block(
         &self,
         input: feanorfs_common::WorkBlockInput,
@@ -594,6 +627,7 @@ impl Workspace {
 
     /// Observes signals through the `ffwork1` reducer and reports the
     /// bounded projection (cursor-reset rebuilds are marked incomplete).
+    #[cfg(feature = "coordination")]
     pub fn work_status(
         &self,
         input: feanorfs_common::WorkStatusInput,
@@ -607,6 +641,7 @@ impl Workspace {
     /// typed prevention-exhausted/violated reason; refuses anything else.
     /// Prepare never mutates the worktree, conflict registry, artifacts, or
     /// head.
+    #[cfg(feature = "coordination")]
     pub fn resolution_prepare(
         &self,
         path: &str,
@@ -622,6 +657,7 @@ impl Workspace {
     /// fingerprint, and the immutable candidate, then records the result
     /// without mutating the worktree, registry, artifacts, or head. Apply is
     /// a separate explicit operation.
+    #[cfg(feature = "coordination")]
     pub fn resolution_submit(
         &self,
         job_id: &str,
@@ -637,6 +673,7 @@ impl Workspace {
     /// descriptor immediately before a single CAS; a lost CAS restarts
     /// complete validation. The current conflict survives unchanged for any
     /// typed stale outcome.
+    #[cfg(feature = "coordination")]
     pub fn resolution_apply(&self, job_id: &str) -> Result<resolution::ResolutionApplyOutcome> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt
@@ -646,6 +683,7 @@ impl Workspace {
     /// Reads the bounded resolution status projection (ids/state/counts
     /// only; never paths or bodies). Read-only and constant-cost; first
     /// converges any crash-left publication-uncertain records.
+    #[cfg(feature = "coordination")]
     pub fn resolution_status(
         &self,
         job_id: Option<&str>,
@@ -659,6 +697,7 @@ impl Workspace {
     /// bounded byte stream (create-new, no-follow, fsync'd) and returns its
     /// plaintext descriptor. Allowed while the job is active and carries no
     /// candidate-bearing result.
+    #[cfg(feature = "coordination")]
     pub fn resolution_put_candidate(
         &self,
         job_id: &str,
@@ -673,6 +712,7 @@ impl Workspace {
     /// keep_unresolved record terminal states without publication;
     /// submit_candidate records a `candidate_ready` result that a later
     /// guarded apply publishes.
+    #[cfg(feature = "coordination")]
     pub fn resolution_answer(
         &self,
         answer: feanorfs_common::resolution_contract::HumanResolutionAnswer,
@@ -684,6 +724,7 @@ impl Workspace {
 
     /// Records the terminal `Deferred` state for one assignment without any
     /// publication; the conflict is preserved for later manual action.
+    #[cfg(feature = "coordination")]
     pub fn resolution_defer(&self, job_id: &str) -> Result<()> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt.block_on(resolution::defer_resolution(&ctx, job_id))
@@ -693,6 +734,7 @@ impl Workspace {
     /// the engine-owned job directory (create-new, no-follow, fsync'd) so a
     /// designated machine can reconstruct the conflict context by ID and
     /// fingerprint.
+    #[cfg(feature = "coordination")]
     pub fn resolution_materialize_legs(
         &self,
         job_id: &str,
@@ -705,6 +747,7 @@ impl Workspace {
     /// Observes the encrypted signal stream through the deterministic
     /// `ffres1` reducer and returns the bounded metadata-only projection.
     /// `rebuild` resets the cursor and re-observes the bounded window.
+    #[cfg(feature = "coordination")]
     pub fn resolution_protocol_status(
         &self,
         rebuild: bool,
@@ -718,6 +761,7 @@ impl Workspace {
 
     /// Publishes the `ffres1` assignment profile (with the complete
     /// immutable job) for one locally prepared job.
+    #[cfg(feature = "coordination")]
     pub fn resolution_assign(&self, job_id: &str) -> Result<String> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt
@@ -727,6 +771,7 @@ impl Workspace {
     }
 
     /// Publishes the `ffres1` result profile for one locally submitted job.
+    #[cfg(feature = "coordination")]
     pub fn resolution_reply(&self, job_id: &str) -> Result<String> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt
@@ -734,6 +779,7 @@ impl Workspace {
     }
 
     /// Publishes the `ffres1` revoke/supersede profile for one local job.
+    #[cfg(feature = "coordination")]
     pub fn resolution_revoke(&self, job_id: &str, superseded: bool) -> Result<String> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt
@@ -743,6 +789,7 @@ impl Workspace {
     }
 
     /// Publishes one typed human answer as an `ffres1` profile.
+    #[cfg(feature = "coordination")]
     pub fn resolution_publish_answer(
         &self,
         answer: &feanorfs_common::resolution_contract::HumanResolutionAnswer,
@@ -755,6 +802,7 @@ impl Workspace {
     /// Converges every crash-left publication-uncertain record (bookkeeping
     /// completes when the CAS won; otherwise the record fails closed to
     /// stale). Returns the number of uncertain records recovered.
+    #[cfg(feature = "coordination")]
     pub fn resolution_recover(&self) -> Result<usize> {
         let ctx = SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)?;
         self.rt

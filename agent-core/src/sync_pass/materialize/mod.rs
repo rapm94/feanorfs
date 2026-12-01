@@ -400,7 +400,7 @@ pub(crate) async fn ensure_materialization_ancestors(
             }
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("create materialization directory {relative}"))
+                    .with_context(|| format!("create materialization directory {relative}"));
             }
         }
     }
@@ -482,7 +482,7 @@ pub(crate) async fn validate_worktree_ancestors(base: &Path, path: &str) -> Resu
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                break
+                break;
             }
             Err(error) => return Err(error.into()),
         }

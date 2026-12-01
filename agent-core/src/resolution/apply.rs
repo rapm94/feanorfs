@@ -737,7 +737,7 @@ async fn read_publication_journal(dir: &Path) -> Result<Option<PublicationPendin
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("read publication-pending journal {}", path.display()))
+                .with_context(|| format!("read publication-pending journal {}", path.display()));
         }
     };
     ensure!(

@@ -40,10 +40,11 @@ pub use runner::{
     RunnerStore, RunnerWorkWait, RunnerWorkWaitKind, ScopeChangePublishState,
     ScopeChangeRequestKey,
 };
+#[cfg(feature = "coordination")]
+pub use scope::resolve_request_admission;
 pub use scope::{
-    partition_agent_scope, resolve_request_admission, validate_accepted_work,
-    AcceptedWorkDescriptor, AgentScopePartition, RunnerAdmissionReject,
-    ACCEPTED_WORK_SCHEMA_VERSION,
+    partition_agent_scope, validate_accepted_work, AcceptedWorkDescriptor, AgentScopePartition,
+    RunnerAdmissionReject, ACCEPTED_WORK_SCHEMA_VERSION,
 };
 pub use spawn::spawn_agent;
 
