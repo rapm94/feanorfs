@@ -13,7 +13,7 @@ Own CI, security analysis, fuzzing, the multi-agent eval gate, dependency update
 - `workflows/tray-release.yml`, `workflows/desktop-release.yml` — reusable signed macOS and Linux/Windows product jobs called by the generated graph (`desktop-release.yml` verifies `git rev-parse HEAD` in Windows jobs and orders signed installer smoke before finalizing/attesting `FeanorFS-windows-x86_64.verification.txt`).
 - `workflows/validate-release-assets.yml` — final exact-manifest and checksum gate before announcement.
 - `workflows/relay-image.yml` — trusted-tag amd64/arm64 relay image with SBOM and provenance.
-- `workflows/unsigned-desktop-release.yml` — manual, prerelease-only, conspicuously named unsigned previews pinned to Rust `1.88.0`, verifying `git rev-parse HEAD` and `upload-guard/check-unsigned-release.sh` in both macOS and Windows publish jobs with `--clobber` forbidden; never a trusted fallback.
+- `workflows/unsigned-desktop-release.yml` — manual, prerelease-only, conspicuously named unsigned previews pinned to Rust `1.100.1`, verifying `git rev-parse HEAD` and `upload-guard/check-unsigned-release.sh` in both macOS and Windows publish jobs with `--clobber` forbidden; never a trusted fallback.
 - `workflows/npm-release.yml` — manual dry-run Node package assembly; publication disabled.
 - `dependabot.yml`, `CODEOWNERS`, `actionlint.yaml`.
 

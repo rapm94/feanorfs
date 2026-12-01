@@ -644,12 +644,11 @@ async fn migrates_root_and_two_agent_caches() {
             .await
             .unwrap();
         sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").execute(&pool).await.unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO local_files VALUES ('{name}.txt','ph','eh',1,1,1,0,1,NULL)"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO local_files VALUES (?,'ph','eh',1,1,1,0,1,NULL)")
+            .bind(format!("{name}.txt"))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
     migrate_workspace_stores_with_fault(&root, Fault::None)

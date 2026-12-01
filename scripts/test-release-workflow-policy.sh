@@ -40,7 +40,7 @@ for workflow in \
     require_text "$workflow" 'ref: ${{ steps.release.outputs.sha }}'
     require_text "$workflow" 'ref: ${{ needs.verify-release.outputs.sha }}'
     require_text "$workflow" 'if: ${{ vars.RELEASE_SIGNING_ENABLED == '\''true'\'' }}'
-    require_text "$workflow" 'toolchain: 1.88.0'
+    require_text "$workflow" 'toolchain: 1.100.1'
 
     ! grep -Eq '^  (push|workflow_dispatch):' "$workflow" || \
         fail "$workflow must run only as a cargo-dist reusable workflow"
@@ -71,7 +71,7 @@ require_text "$validator" 'expected_count=30'
 require_text "$validator" 'expected_count=45'
 require_text "$validator" 'sha256sum -c sha256.sum'
 
-require_text dist-workspace.toml 'rust-toolchain-version = "1.88.0"'
+require_text dist-workspace.toml 'rust-toolchain-version = "1.100.1"'
 require_text dist-workspace.toml 'local-artifacts-jobs = ["./tray-release", "./desktop-release"]'
 require_text dist-workspace.toml 'publish-jobs = ["./validate-release-assets"]'
 require_text dist-workspace.toml 'github-release = "announce"'
@@ -109,8 +109,8 @@ fi
 if grep -F -- 'toolchain: stable' "$unsigned" >/dev/null; then
     fail "$unsigned must pin the tested Rust toolchain"
 fi
-test "$(grep -Fc 'toolchain: 1.88.0' "$unsigned")" -eq 2 || \
-    fail "$unsigned must pin toolchain 1.88.0 in both build and publish jobs"
+test "$(grep -Fc 'toolchain: 1.100.1' "$unsigned")" -eq 2 || \
+    fail "$unsigned must pin toolchain 1.100.1 in both build and publish jobs"
 test "$(grep -Fc 'bash upload-guard/check-unsigned-release.sh' "$unsigned")" -eq 2 || \
     fail "$unsigned must revalidate the upload guard before each publish job uploads"
 

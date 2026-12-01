@@ -185,7 +185,7 @@ jobs:
       - name: Build relay binary natively against the runtime ABI
         env:
           OCI_ARCH: ${{ matrix.oci_arch }}
-          RUST_BUILDER: docker.io/library/rust:1.88.0-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89
+          RUST_BUILDER: docker.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         run: |
           docker run --rm --platform "linux/$OCI_ARCH" \
             --user "$(id -u):$(id -g)" \

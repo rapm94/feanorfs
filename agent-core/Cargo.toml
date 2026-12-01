@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -28,7 +27,6 @@ axum = { workspace = true }
 http = { workspace = true }
 urlencoding = { workspace = true }
 ignore = { workspace = true }
-reflink = { workspace = true }
 unicode-normalization = { workspace = true }
 diffy = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -47,6 +45,9 @@ zeroize = { workspace = true }
 getrandom = { workspace = true }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+reflink = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -185,12 +184,12 @@ pub(crate) async fn table_exists(pool: &sqlx::SqlitePool, name: &str) -> Result<
 }
 
 pub(crate) async fn col_exists(pool: &sqlx::SqlitePool, table: &str, col: &str) -> Result<bool> {
-    Ok(sqlx::query(&format!("PRAGMA table_info({table})"))
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .any(|r| {
-            let n: String = r.get("name");
-            n == col
-        }))
+    Ok(
+        sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(col)
+            .fetch_optional(pool)
+            .await?
+            .is_some(),
+    )
 }
