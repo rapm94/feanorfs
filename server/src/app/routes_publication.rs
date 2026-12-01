@@ -29,16 +29,30 @@ pub(super) async fn handle_manifest(
         .map_err(|_| (StatusCode::BAD_REQUEST, "manifest is not UTF-8".to_string()))?;
     let hashes = canonical_manifest_hashes(&query.snapshot_id, manifest)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid manifest".to_string()))?;
-    for hash in &hashes {
-        if !tokio::fs::try_exists(state.storage_dir.join("blobs").join(hash))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?
-        {
-            return Err((
-                StatusCode::PRECONDITION_FAILED,
-                format!("manifest references missing blob {hash}"),
-            ));
+    // One blocking hop for the whole closure instead of one async hop per hash.
+    let blobs_dir = state.storage_dir.join("blobs");
+    let (hashes, missing) = tokio::task::spawn_blocking(move || {
+        for (index, hash) in hashes.iter().enumerate() {
+            if !blobs_dir.join(hash).try_exists()? {
+                return Ok::<_, std::io::Error>((hashes, Some(index)));
+            }
         }
+        Ok((hashes, None))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(?error, "manifest blob existence task failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+    })?
+    .map_err(|error| {
+        tracing::error!(?error, "failed to check manifest blob existence");
+        (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+    })?;
+    if let Some(index) = missing {
+        return Err((
+            StatusCode::PRECONDITION_FAILED,
+            format!("manifest references missing blob {}", hashes[index]),
+        ));
     }
     let stored = state
         .db
@@ -63,7 +77,7 @@ pub(super) async fn handle_set_format(
     headers: HeaderMap,
     Query(query): Query<FormatQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let _publication_guard = state.publication_lock.write().await;
+    let guard = state.publication_lock.read().await;
     ensure_client_format(&state, &query.workspace_id, &headers)
         .await
         .map_err(|status| (status, String::new()))?;
@@ -76,6 +90,40 @@ pub(super) async fn handle_set_format(
             "only format version 3 is accepted".to_string(),
         ));
     }
+    // Re-stamping an already stamped workspace is a no-op, so read the marker
+    // under the shared lock instead of stalling every publisher behind an
+    // exclusive one. A pending migration fence keeps the write path: stamping
+    // again is what releases it atomically.
+    let current = state
+        .db
+        .workspace_format(&query.workspace_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "failed to read workspace format");
+            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        })?;
+    let fenced = state
+        .db
+        .migration_token(&query.workspace_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "failed to read workspace migration fence");
+            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        })?
+        .is_some();
+    if current == query.format_version && !fenced {
+        return Ok(StatusCode::OK);
+    }
+    drop(guard);
+    let _write_guard = state.publication_lock.write().await;
+    // Re-run admission after the upgrade: the format or migration fence may
+    // have changed while only the shared lock was held.
+    ensure_client_format(&state, &query.workspace_id, &headers)
+        .await
+        .map_err(|status| (status, String::new()))?;
+    ensure_migration_access(&state, &query.workspace_id, &headers)
+        .await
+        .map_err(|status| (status, String::new()))?;
     state
         .db
         .set_workspace_format(&query.workspace_id, query.format_version)

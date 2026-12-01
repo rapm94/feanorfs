@@ -697,6 +697,55 @@ fn orphan_cleanup_is_runner(cleanup: &PendingOrphanCleanup) -> bool {
     matches!(cleanup.spec.kind, ChildKind::Runner(_))
 }
 
+/// Durable orphan-cleanup projection for one recorded child.
+pub(super) type OrphanExpectation = (Option<u32>, u64, ChildState, Option<String>, OrphanIdentity);
+
+/// Workspace/watch-all entries that need startup orphan cleanup.
+///
+/// When the previous snapshot names the shared `watch-all` child, every
+/// per-workspace entry projects from that same process, so enqueueing it once
+/// is both sufficient and mandatory: per-path `run` cleanups would target the
+/// shared PID repeatedly with the wrong argv.
+pub(super) fn workspace_orphans(status: &SupervisorStatus) -> Vec<OrphanExpectation> {
+    if let Some(child) = status.watch_all.clone() {
+        return vec![(
+            child.pid,
+            child.since,
+            child.state,
+            child.executable_identity,
+            OrphanIdentity::Worker {
+                subcommand: "watch-all",
+                operand: String::new(),
+                process_start_id: child.process_start_id,
+                job_owned: child.job_owned,
+            },
+        )];
+    }
+    status
+        .workspaces
+        .iter()
+        .map(|(workspace, child)| {
+            let (subcommand, operand) = if workspace == WATCH_ALL_PLACEHOLDER {
+                ("watch-all", String::new())
+            } else {
+                ("run", workspace.clone())
+            };
+            (
+                child.pid,
+                child.since,
+                child.state,
+                child.executable_identity.clone(),
+                OrphanIdentity::Worker {
+                    subcommand,
+                    operand,
+                    process_start_id: child.process_start_id.clone(),
+                    job_owned: child.job_owned,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Inspect the previous status snapshot and return every child whose cleanup
 /// is not proven complete. In particular, runner entries are retained even
 /// when their PID is already dead so `finish_runner_workspace_exit` runs under
@@ -708,8 +757,11 @@ async fn reap_orphaned_children() -> BTreeMap<String, PendingOrphanCleanup> {
     let Ok(program) = std::env::current_exe() else {
         return BTreeMap::new();
     };
-    let mut expected = Vec::<(Option<u32>, u64, ChildState, Option<String>, OrphanIdentity)>::new();
-    if let (Some(child), Ok(data_dir)) = (status.hub, crate::cli::hub_service::default_data_dir()) {
+    let mut expected = Vec::<OrphanExpectation>::new();
+    if let (Some(child), Ok(data_dir)) = (
+        status.hub.clone(),
+        crate::cli::hub_service::default_data_dir(),
+    ) {
         expected.push((
             child.pid,
             child.since,
@@ -723,25 +775,7 @@ async fn reap_orphaned_children() -> BTreeMap<String, PendingOrphanCleanup> {
             },
         ));
     }
-    for (workspace, child) in status.workspaces {
-        let (subcommand, operand) = if workspace == WATCH_ALL_PLACEHOLDER {
-            ("watch-all", String::new())
-        } else {
-            ("run", workspace)
-        };
-        expected.push((
-            child.pid,
-            child.since,
-            child.state,
-            child.executable_identity,
-            OrphanIdentity::Worker {
-                subcommand,
-                operand,
-                process_start_id: child.process_start_id,
-                job_owned: child.job_owned,
-            },
-        ));
-    }
+    expected.extend(workspace_orphans(&status));
     for (workspace, child) in status.runners {
         expected.push((
             child.pid,
@@ -880,6 +914,11 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
     let mut last_tls_leaf = hub_tls_leaf_stamp();
     let mut reconcile_generation = 0_u64;
     let mut last_registry_digest = None::<String>;
+    // The multiplexed watcher writes its own per-workspace heartbeat. Republish
+    // supervisor status whenever it changes so `service start/stop/status`
+    // observes workspace additions, backoff transitions, and removals within a
+    // poll, not only when the desired child set changes.
+    let mut last_watch_all_digest = None::<String>;
     // Retain signal registration across all retries, including failed reads.
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -979,12 +1018,18 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
                 ),
             }
         }
+        let watch_all_digest = children
+            .contains_key(WATCH_ALL_CHILD_KEY)
+            .then(super::status::watch_all_status_digest)
+            .flatten();
+        let watch_all_changed = watch_all_digest != last_watch_all_digest;
+        last_watch_all_digest = watch_all_digest;
         // Publish on every state change (including the very first reconcile,
         // which spawns the children) so `service install|start|stop` waits can
         // observe Running/Stopped promptly instead of racing a heartbeat.
         // Liveness of the supervisor itself is read from status.pid, so an
         // idle supervisor writes nothing (no 5-second disk churn).
-        if changed || has_pending_startup_gates(&children) {
+        if changed || watch_all_changed || has_pending_startup_gates(&children) {
             match publish_status(&children, started_at) {
                 Ok(()) => {
                     if let Err(error) = release_startup_gates(&mut children) {

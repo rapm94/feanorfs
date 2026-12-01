@@ -8,19 +8,19 @@
 
 Eliminate redundant Merkle rebuilds, double encryption, synchronous state rewrites, hub global write-lock stalls, and fixed-floor watcher waits on single-file and multi-agent edits.
 
-- [ ] **A1 — Single-pass Merkle preparation, parallel uploads, `O(k · depth)` splice & session caches:**
+- [x] **A1 — Single-pass Merkle preparation, parallel uploads, `O(k · depth)` splice & session caches:**
   - Retain `(id, ciphertext)` in `PreparedTreeBundle` ([agent-core/src/prepared_tree.rs](../agent-core/src/prepared_tree.rs)) so `ObjectStore::put_prepared_bundle` ([agent-core/src/objects/store.rs](../agent-core/src/objects/store.rs)) skips re-encryption and uploads missing tree objects in parallel via `.buffer_unordered(4)` (alongside parallel `publish_manifest` missing-blob recovery).
   - Eliminate redundant tree builds and the duplicate `get_head` round trip across `run_sync_pass_once`, `validate_final_candidate`, and `finish_sync_pass` ([agent-core/src/sync_pass/](../agent-core/src/sync_pass/), [agent-core/src/snapshot.rs](../agent-core/src/snapshot.rs)).
   - Add incremental `O(k · depth)` Merkle splice (`ObjectStore::splice_dirty_paths`) for dirty-path syncs so small edits only load, update, encrypt, and upload touched ancestor directories.
   - Cache confirmed format-v3 workspaces on `ApiClient` (`ensure_workspace_format_v3` in [agent-core/src/api/](../agent-core/src/api/)) to stop posting `/api/workspace/format` on every pass.
   - Replace the 1-slot per-pass `SyncCtx::tree_memo` ([agent-core/src/ctx.rs](../agent-core/src/ctx.rs)) with a shared bounded multi-slot immutable tree LRU keyed by `(state_dir, root_id)`.
-- [ ] **A2 — Complete WAL writes and add a cross-process-safe state cache:**
+- [x] **A2 — Complete WAL writes and add a cross-process-safe state cache:**
   - Add `WalOp::SetServerMtimes` in [agent-core/src/state/durable.rs](../agent-core/src/state/durable.rs) and route `ClientDb::set_cache_server_mtimes` ([agent-core/src/local/cache.rs](../agent-core/src/local/cache.rs)) through `local_state.wal` instead of rewriting the full `local_state.json` after every upload pass.
   - Add an in-process generation-validated cache inside `DurableState` (validated under the OS lock using base file metadata and WAL length, with incremental WAL tail replay).
-- [ ] **A3 — Hub publication fast paths:**
+- [x] **A3 — Hub publication fast paths:**
   - Update `handle_set_format` ([server/src/app/routes_publication.rs](../server/src/app/routes_publication.rs)) to inspect existing workspace format under `publication_lock.read()` before upgrading to `publication_lock.write()`, avoiding global exclusive stalls and redundant SQLite `FULL` fsyncs on every pass.
   - Update `handle_manifest` to check blob existence inside a single `tokio::task::spawn_blocking` pass instead of sequential per-hash async `try_exists` hops.
-- [ ] **A4 — Adaptive bounded debounce:**
+- [x] **A4 — Adaptive bounded debounce:**
   - Replace the flat `500 ms` `DEBOUNCE_INTERVAL` in [client/src/watch/](../client/src/watch/) and [client/src/cli/agent_live/controller.rs](../client/src/cli/agent_live/controller.rs) with adaptive bounded coalescing (`120 ms` quiet settle, `500 ms` max burst cap) to slash single-save latency without starving continuous writes.
 
 ---
@@ -29,10 +29,10 @@ Eliminate redundant Merkle rebuilds, double encryption, synchronous state rewrit
 
 Consolidate background processes, automate linked-peer monitoring and onboarding, and split the remaining large production source files.
 
-- [ ] **B1 — Graduate multiplexed watcher (`service watch-all`) to default *(Wave 7)*:**
+- [x] **B1 — Graduate multiplexed watcher (`service watch-all`) to default *(Wave 7)*:**
   - Make `FEANORFS_MULTIPLEX_WATCHER` default-on in [client/src/cli/supervisor/child.rs](../client/src/cli/supervisor/child.rs) (`0`/`false`/`no`/`off` explicit opt-out).
   - Publish secret-free per-workspace heartbeats via `watch-all-status.json` ([client/src/watch/multiplex.rs](../client/src/watch/multiplex.rs)), project `SupervisorStatus.watch_all` plus truthful per-workspace `Running`/`Backoff` states in [client/src/cli/supervisor/](../client/src/cli/supervisor/), and ensure orphan cleanup reaps only the single `watch-all` process when active.
-- [ ] **B2 — Background `peer watch` inside multiplexed watcher *(Wave 7)*:**
+- [x] **B2 — Background `peer watch` inside multiplexed watcher *(Wave 7)*:**
   - Run fail-soft, backoff-guarded `wait_for_head_change` → `diff_tree_roots` → glob-filtered `record_peer_event` tasks for linked peers inside `run_multiplexed_watch` so cross-repo WIP awareness is zero-config under the supervisor.
 - [ ] **B3 — Auto-link sibling peers on `feanorfs fleet join` *(Wave 8)*:**
   - Automatically link matching locally configured workspaces (matching manifest `workspace_id`) and accept `--link <alias=path-or-fnr1>` flags during `fleet join` while keeping `fleet-manifest.json` strictly secret-free.

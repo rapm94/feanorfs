@@ -1,9 +1,10 @@
 use super::{
-    acquire_watcher_sync_guard, coalesce_watch_burst, dirty_scan_paths, event_can_change_scan,
-    event_paths_warrant_sync, event_paths_warrant_sync_under, event_warrants_sync,
-    event_warrants_sync_under, event_watch_signal, run_multiplexed_watch_with, wait_for_retry,
-    CompletedPass, DirtyCoalescer, PrunedWatch, SyncRetryGate, WatchRegistrar, WatchSignal,
-    WorkspaceRetryDelay, WorkspaceWatchRunner, MAX_DIRTY_PATHS, RESCAN_BACKSTOP, WATCH_BACKOFF,
+    acquire_watcher_sync_guard, coalesce_watch_burst, coalesce_watch_burst_bounded,
+    dirty_scan_paths, event_can_change_scan, event_paths_warrant_sync,
+    event_paths_warrant_sync_under, event_warrants_sync, event_warrants_sync_under,
+    event_watch_signal, run_multiplexed_watch_with, wait_for_retry, CompletedPass, DirtyCoalescer,
+    PrunedWatch, SyncRetryGate, WatchRegistrar, WatchSignal, WorkspaceRetryDelay,
+    WorkspaceWatchRunner, MAX_DIRTY_PATHS, RESCAN_BACKSTOP, WATCH_BACKOFF,
 };
 use feanorfs_agent_core::local::IgnoreRules;
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -306,6 +307,75 @@ async fn bulk_event_burst_coalesces_into_one_signal() {
     assert!(
         rx.try_recv().is_err(),
         "entire queued burst must be drained"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_save_settles_after_one_quiet_window() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tx.try_send(WatchSignal::DirtyPaths(vec!["src/main.rs".to_owned()]))
+        .expect("queue one save");
+    let first = rx.recv().await.expect("receive initial event");
+    let quiet = Duration::from_millis(120);
+    let max_wait = Duration::from_millis(500);
+
+    let started = tokio::time::Instant::now();
+    let signal = coalesce_watch_burst_bounded(first, &mut rx, quiet, max_wait).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= quiet,
+        "the quiet settle window must elapse before dispatching"
+    );
+    assert!(
+        elapsed < max_wait,
+        "a single save must not wait for the burst cap"
+    );
+    assert_eq!(
+        signal,
+        WatchSignal::DirtyPaths(vec!["src/main.rs".to_owned()])
+    );
+    drop(tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_event_stream_flushes_at_the_max_wait_cap() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    tx.try_send(WatchSignal::DirtyPaths(vec!["src/main.rs".to_owned()]))
+        .expect("queue first event");
+    let sender = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if tx
+                .send(WatchSignal::DirtyPaths(vec!["src/main.rs".to_owned()]))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let first = rx.recv().await.expect("receive initial event");
+    let quiet = Duration::from_millis(120);
+    let max_wait = Duration::from_millis(500);
+
+    let started = tokio::time::Instant::now();
+    let signal = coalesce_watch_burst_bounded(first, &mut rx, quiet, max_wait).await;
+    let elapsed = started.elapsed();
+    sender.abort();
+
+    assert!(
+        elapsed >= max_wait,
+        "a continuous burst must flush once the cap elapses"
+    );
+    assert!(
+        elapsed <= max_wait + quiet,
+        "the burst must not run past the cap by more than one quiet window"
+    );
+    assert_eq!(
+        signal,
+        WatchSignal::DirtyPaths(vec!["src/main.rs".to_owned()]),
+        "the whole burst collapses into one signal"
     );
 }
 

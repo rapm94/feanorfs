@@ -3,10 +3,24 @@ use crate::local::{ClientDb, Config};
 use crate::objects::LoadedTree;
 use anyhow::Result;
 use feanorfs_common::LegacyPolicy;
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static WARNED_EMPTY_PASSWORD: OnceLock<()> = OnceLock::new();
+
+/// Trees are immutable and shared by `last_synced`, `head`, and the candidate
+/// view within and across watcher passes. Sixteen entries keep the most recent
+/// roots without holding unbounded plaintext state.
+const TREE_CACHE_ENTRIES: usize = 16;
+/// `(state_dir, root_id, tree)` entry in the process-wide immutable-tree LRU.
+type TreeCacheEntry = (PathBuf, String, Arc<LoadedTree>);
+type TreeCache = Mutex<VecDeque<TreeCacheEntry>>;
+static TREE_CACHE: OnceLock<TreeCache> = OnceLock::new();
+
+fn tree_cache() -> &'static TreeCache {
+    TREE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
 
 /// Sync context passed through upload/download/conflict paths.
 pub struct SyncCtx<'a> {
@@ -17,10 +31,7 @@ pub struct SyncCtx<'a> {
     workspace_id: std::borrow::Cow<'a, str>,
     password: std::borrow::Cow<'a, str>,
     format_version: u32,
-    state_dir_cache: Mutex<Option<std::path::PathBuf>>,
-    /// Last tree resolved through this context. Trees are immutable, and one
-    /// pass reads the same head tree as base, server view, and candidate.
-    tree_memo: Mutex<Option<(String, Arc<LoadedTree>)>>,
+    state_dir_cache: Mutex<Option<PathBuf>>,
 }
 
 impl<'a> SyncCtx<'a> {
@@ -68,20 +79,36 @@ impl<'a> SyncCtx<'a> {
     }
 
     pub(crate) fn memoized_tree(&self, root: &str) -> Option<Arc<LoadedTree>> {
-        self.tree_memo
+        let state_dir = self.state_dir().ok()?;
+        let mut cache = tree_cache()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|(id, _)| id == root)
-            .map(|(_, tree)| Arc::clone(tree))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = cache
+            .iter()
+            .position(|(dir, id, _)| dir == &state_dir && id == root)?;
+        let entry = cache.remove(index)?;
+        let tree = Arc::clone(&entry.2);
+        cache.push_back(entry);
+        Some(tree)
     }
 
     pub(crate) fn memoize_tree(&self, root: &str, tree: &LoadedTree) {
-        *self
-            .tree_memo
+        let Ok(state_dir) = self.state_dir() else {
+            return;
+        };
+        let mut cache = tree_cache()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((root.to_string(), Arc::new(tree.clone())));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = cache
+            .iter()
+            .position(|(dir, id, _)| dir == &state_dir && id == root)
+        {
+            cache.remove(index);
+        }
+        cache.push_back((state_dir, root.to_string(), Arc::new(tree.clone())));
+        if cache.len() > TREE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
     }
 
     /// Build a context from an explicit policy.
@@ -103,7 +130,6 @@ impl<'a> SyncCtx<'a> {
             password: std::borrow::Cow::Owned(password.unwrap_or("").to_string()),
             format_version: 2,
             state_dir_cache: Mutex::new(None),
-            tree_memo: Mutex::new(None),
         }
     }
 
@@ -142,7 +168,6 @@ impl<'a> SyncCtx<'a> {
             ),
             format_version: config.format_version,
             state_dir_cache: Mutex::new(None),
-            tree_memo: Mutex::new(None),
         })
     }
 

@@ -17,9 +17,18 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
 
 use crate::cli::process_tree;
+#[cfg(test)]
+pub(super) use feanorfs_client::watch::WatchAllWorkspaceStatus;
+pub(super) use feanorfs_client::watch::{WatchAllStatus, WATCH_ALL_STATUS_FILE};
 use feanorfs_client::workspace_path::CanonicalWorkspacePath;
 
+use super::child::WATCH_ALL_PLACEHOLDER;
 use super::*;
+
+/// Clock-skew tolerance between the shared watcher's recorded process start
+/// and the `started_at` in its heartbeat. A heartbeat outside this window
+/// belongs to a different instance and must never drive status.
+const WATCH_ALL_START_SKEW_SECS: u64 = 3;
 
 /// State of a managed background component (the supervisor job, a workspace,
 /// the private hub, or the tray).
@@ -80,6 +89,10 @@ pub(crate) struct SupervisorStatus {
     pub(crate) workspaces: BTreeMap<String, ChildStatus>,
     #[serde(default)]
     pub(crate) runners: BTreeMap<String, ChildStatus>,
+    /// The single shared `service watch-all` child. Present only while the
+    /// multiplexed watcher is the active mode; older snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) watch_all: Option<ChildStatus>,
     pub(crate) hub: Option<ChildStatus>,
     pub(crate) tray: Option<ChildStatus>,
 }
@@ -502,6 +515,28 @@ pub(super) fn status_path() -> anyhow::Result<PathBuf> {
     Ok(feanorfs_agent_core::global_state_root()?.join(STATUS_FILE))
 }
 
+pub(super) fn watch_all_status_path() -> anyhow::Result<PathBuf> {
+    Ok(feanorfs_agent_core::global_state_root()?.join(WATCH_ALL_STATUS_FILE))
+}
+
+/// Reads the multiplexed watcher's heartbeat. Missing, unreadable, or
+/// malformed files are simply absent: status must never fail because an
+/// advisory heartbeat is unavailable.
+pub(super) fn read_watch_all_status() -> Option<WatchAllStatus> {
+    let path = watch_all_status_path().ok()?;
+    let content = fs::read(path).ok()?;
+    serde_json::from_slice(&content).ok()
+}
+
+/// Content digest of the heartbeat, used by the reconcile loop to publish
+/// status when a workspace appears, backs off, or is removed. The file is
+/// tiny and bounded by the registered workspace count.
+pub(super) fn watch_all_status_digest() -> Option<String> {
+    let path = watch_all_status_path().ok()?;
+    let content = fs::read(path).ok()?;
+    Some(blake3::hash(&content).to_hex().to_string())
+}
+
 pub(super) fn runner_ack_path() -> anyhow::Result<PathBuf> {
     Ok(feanorfs_agent_core::global_state_root()?.join(RUNNER_ACK_FILE))
 }
@@ -851,7 +886,11 @@ pub(super) fn publish_status(
     children: &BTreeMap<String, ManagedChild>,
     started_at: u64,
 ) -> anyhow::Result<()> {
-    let status = build_status(children, started_at);
+    let watch_all_status = children
+        .contains_key(super::child::WATCH_ALL_CHILD_KEY)
+        .then(read_watch_all_status)
+        .flatten();
+    let status = build_status_with_watch_all(children, started_at, watch_all_status.as_ref());
     let path = status_path()?;
     create_store_dir(&path)?;
     let content = serde_json::to_vec_pretty(&status)?;
@@ -914,9 +953,22 @@ pub(super) fn release_startup_gates(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_status(
     children: &BTreeMap<String, ManagedChild>,
     started_at: u64,
+) -> SupervisorStatus {
+    build_status_with_watch_all(children, started_at, None)
+}
+
+/// Builds the status projection. `watch_all_status` is the multiplexed
+/// watcher's own heartbeat, if one is present; callers that have no heartbeat
+/// (per-workspace mode, unit tests without `WATCH_ALL_CHILD_KEY`) get the
+/// deterministic projection of `children` alone.
+pub(super) fn build_status_with_watch_all(
+    children: &BTreeMap<String, ManagedChild>,
+    started_at: u64,
+    watch_all_status: Option<&WatchAllStatus>,
 ) -> SupervisorStatus {
     let mut status = SupervisorStatus {
         pid: Some(std::process::id()),
@@ -1019,6 +1071,9 @@ pub(super) fn build_status(
         match &managed.spec.kind {
             ChildKind::Hub => status.hub = Some(child),
             ChildKind::Tray => status.tray = Some(child),
+            ChildKind::Workspace(workspace) if workspace.as_str() == WATCH_ALL_PLACEHOLDER => {
+                status.watch_all = Some(child);
+            }
             ChildKind::Workspace(workspace) => {
                 status
                     .workspaces
@@ -1029,7 +1084,61 @@ pub(super) fn build_status(
             }
         }
     }
+    if let Some(watch_all) = status.watch_all.clone() {
+        project_watch_all_workspaces(&mut status, &watch_all, watch_all_status);
+    }
     status
+}
+
+/// Projects the multiplexed watcher's heartbeat into per-workspace child
+/// states. The heartbeat is authoritative only when it belongs to the exact
+/// live `watch-all` process (same PID, start time within clock-skew tolerance),
+/// so a stale file from a previous instance never claims a workspace is
+/// running. A workspace that the watcher has not reported yet is intentionally
+/// absent: `wait_for_workspace_child` then keeps waiting for the task to boot.
+fn project_watch_all_workspaces(
+    status: &mut SupervisorStatus,
+    watch_all: &ChildStatus,
+    heartbeat: Option<&WatchAllStatus>,
+) {
+    let Some(heartbeat) = heartbeat else {
+        return;
+    };
+    let belongs_to_watch_all = watch_all
+        .pid
+        .is_some_and(|pid| pid == heartbeat.pid && heartbeat.pid != 0)
+        && heartbeat.started_at.abs_diff(watch_all.since) <= WATCH_ALL_START_SKEW_SECS;
+    if !belongs_to_watch_all {
+        return;
+    }
+    for (workspace, entry) in &heartbeat.workspaces {
+        let state = match watch_all.state {
+            // A failed workspace task backs off inside the shared process; the
+            // process itself is still healthy.
+            ChildState::Running => {
+                if entry.running {
+                    ChildState::Running
+                } else {
+                    ChildState::Backoff
+                }
+            }
+            // The shared process is down: no workspace it reports is running.
+            other => other,
+        };
+        status.workspaces.insert(
+            workspace.clone(),
+            ChildStatus {
+                pid: watch_all.pid,
+                process_start_id: watch_all.process_start_id.clone(),
+                job_owned: watch_all.job_owned,
+                executable_identity: watch_all.executable_identity.clone(),
+                state,
+                restarts: entry.restarts,
+                last_exit: None,
+                since: watch_all.since,
+            },
+        );
+    }
 }
 
 pub(crate) fn read_status() -> anyhow::Result<Option<SupervisorStatus>> {

@@ -83,6 +83,7 @@ async fn finish_sync_pass(
     conflict_paths: &HashSet<String>,
     mode: SyncMode,
     negotiated_head: Option<&str>,
+    prepared: Option<crate::prepared_tree::PreparedTreeBundle>,
 ) -> Result<Option<String>> {
     if ctx.format_version() >= 3 {
         let current_files = agreed_view(local_files_before, response, mode);
@@ -111,45 +112,57 @@ async fn finish_sync_pass(
             }
             return Ok(expected);
         }
-        let mut candidate_files = current_files.clone();
-        for path in conflict_paths {
-            match head_files.get(path) {
-                Some(state) => {
-                    candidate_files.insert(path.clone(), state.clone());
-                }
-                None => {
-                    candidate_files.remove(path);
-                }
+        let committed = match prepared {
+            // `validate_final_candidate` built exactly this pass's candidate.
+            Some(prepared) if current_root.as_deref() == Some(prepared.root.as_str()) => {
+                expected.context("unchanged format v3 workspace has no head")?
             }
-        }
-        let root = snapshots.candidate_root(&candidate_files, &head_conflicts)?;
-        let committed = if current_root.as_deref() == Some(root.as_str()) {
-            expected.context("unchanged format v3 workspace has no head")?
-        } else {
-            let candidate = snapshots
-                .write(crate::snapshot::SnapshotInput {
-                    files: &candidate_files,
-                    conflicts: &head_conflicts,
-                    parents: expected.iter().cloned().collect(),
-                    author: "sync",
-                    message: crate::git_baseline::read_git_baseline(ctx.base)
-                        .map(|baseline| baseline.encode()),
-                })
-                .await?;
-            match ctx
-                .api
-                .swap_head(ctx.workspace_id(), expected.as_deref(), &candidate)
-                .await?
-            {
-                crate::SwapHeadResult::Swapped => candidate,
-                crate::SwapHeadResult::Conflict(_) => {
-                    return Err(crate::agent::continuous::retryable_volatility_failure(
-                        "workspace head changed during sync; retry",
-                    ))
+            Some(prepared) => {
+                let candidate = snapshots
+                    .write_prepared(
+                        prepared,
+                        expected.iter().cloned().collect(),
+                        "sync",
+                        crate::git_baseline::read_git_baseline(ctx.base)
+                            .map(|baseline| baseline.encode()),
+                        true,
+                    )
+                    .await?;
+                swap_candidate(ctx, expected.as_deref(), candidate).await?
+            }
+            None => {
+                let mut candidate_files = current_files.clone();
+                for path in conflict_paths {
+                    match head_files.get(path) {
+                        Some(state) => {
+                            candidate_files.insert(path.clone(), state.clone());
+                        }
+                        None => {
+                            candidate_files.remove(path);
+                        }
+                    }
+                }
+                let root = snapshots.candidate_root(&candidate_files, &head_conflicts)?;
+                if current_root.as_deref() == Some(root.as_str()) {
+                    expected.context("unchanged format v3 workspace has no head")?
+                } else {
+                    let candidate = snapshots
+                        .write(crate::snapshot::SnapshotInput {
+                            files: &candidate_files,
+                            conflicts: &head_conflicts,
+                            parents: expected.iter().cloned().collect(),
+                            author: "sync",
+                            message: crate::git_baseline::read_git_baseline(ctx.base)
+                                .map(|baseline| baseline.encode()),
+                        })
+                        .await?;
+                    swap_candidate(ctx, expected.as_deref(), candidate).await?
                 }
             }
         };
-        ctx.api.set_workspace_format(ctx.workspace_id(), 3).await?;
+        ctx.api
+            .ensure_workspace_format_v3(ctx.workspace_id())
+            .await?;
         if conflict_paths.is_empty() {
             snapshots.record_committed_refs(&committed).await?;
         } else {
@@ -202,6 +215,27 @@ async fn finish_sync_pass(
     snapshots.snapshot_local_view(&current_files, "you").await?;
     snapshots.publish_server_view(&server_files, "sync").await?;
     Ok(None)
+}
+
+/// Swaps the workspace head to a freshly written candidate, retrying the whole
+/// pass when another writer moved the head meanwhile.
+async fn swap_candidate(
+    ctx: &SyncCtx<'_>,
+    expected: Option<&str>,
+    candidate: String,
+) -> Result<String> {
+    match ctx
+        .api
+        .swap_head(ctx.workspace_id(), expected, &candidate)
+        .await?
+    {
+        crate::SwapHeadResult::Swapped => Ok(candidate),
+        crate::SwapHeadResult::Conflict(_) => {
+            Err(crate::agent::continuous::retryable_volatility_failure(
+                "workspace head changed during sync; retry",
+            ))
+        }
+    }
 }
 
 fn states_agree(local: Option<&FileState>, remote: Option<&FileState>) -> bool {
@@ -397,9 +431,14 @@ async fn run_sync_pass_once(
         None => crate::local::scan_local_directory(ctx.base, ctx.db, ctx.password()).await?,
     };
     tracing::debug!("Scanned {} entries", local_files.len());
-    crate::snapshot::SnapshotEngine::new(ctx)
-        .snapshot_local_view(&local_files, "you")
-        .await?;
+    // A format-v3 publish writes exactly the agreed view, so the pre-negotiation
+    // local ref is redundant there. Legacy transports and pulls use it to
+    // anchor the working copy before reconciling.
+    if ctx.format_version() < 3 || mode == SyncMode::Pull {
+        crate::snapshot::SnapshotEngine::new(ctx)
+            .snapshot_local_view(&local_files, "you")
+            .await?;
+    }
 
     let (mut response, mut blocked, negotiated_head) =
         conflicts::negotiate_sync_with_conflict_gate(ctx, &local_files, true).await?;
@@ -409,7 +448,16 @@ async fn run_sync_pass_once(
         promote_rollback_restores(&mut response, &local_files, &last_synced);
     }
     validate_cross_direction_structure(&response)?;
-    validate_final_candidate(ctx, mode, &local_files, &response, &blocked).await?;
+    let prepared = validate_final_candidate(
+        ctx,
+        mode,
+        &local_files,
+        &response,
+        &blocked,
+        negotiated_head.as_deref(),
+        dirty_paths,
+    )
+    .await?;
 
     tracing::debug!(
         "Diff: upload={}, download={}, delete_local={}",
@@ -496,6 +544,7 @@ async fn run_sync_pass_once(
         &blocked,
         mode,
         negotiated_head.as_deref(),
+        prepared,
     )
     .await?;
 

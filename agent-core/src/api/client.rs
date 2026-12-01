@@ -30,6 +30,7 @@ impl ApiClient {
             server_password: server_password.map(str::to_string),
             migration_token: None,
             upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
+            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -76,6 +77,7 @@ impl ApiClient {
             server_password: server_password.map(str::to_string),
             migration_token: None,
             upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
+            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         })
     }
 
@@ -124,6 +126,7 @@ impl ApiClient {
             server_password: server_password.map(str::to_string),
             migration_token: None,
             upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
+            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         })
     }
 
@@ -133,6 +136,7 @@ impl ApiClient {
             server_password,
             migration_token: None,
             upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
+            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 

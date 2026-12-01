@@ -6,13 +6,19 @@ use anyhow::{bail, ensure, Context, Result};
 use feanorfs_common::{
     canonical_manifest_hashes, hash_bytes, is_safe_rel_path, is_valid_hash, pack_bytes,
     unpack_bytes_with_policy, ConcurrentEdit, FileState, LegacyPolicy, Snapshot, Tree, TreeBundle,
-    TreeEntryKind, MANIFEST_MAX_ENTRIES, MAX_CANONICAL_OBJECT_BYTES, MAX_ENCRYPTED_OBJECT_BYTES,
-    MAX_TREE_DEPTH, MAX_TREE_OBJECTS, MAX_TREE_OUTPUT_PATHS, MAX_TREE_PATH_BYTES_TOTAL,
-    MAX_TREE_WORK_ITEMS,
+    TreeEntry, TreeEntryKind, EXECUTABLE_MODE, MANIFEST_MAX_ENTRIES, MAX_CANONICAL_OBJECT_BYTES,
+    MAX_ENCRYPTED_OBJECT_BYTES, MAX_TREE_DEPTH, MAX_TREE_OBJECTS, MAX_TREE_OUTPUT_PATHS,
+    MAX_TREE_PATH_BYTES_TOTAL, MAX_TREE_WORK_ITEMS,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use futures_util::StreamExt as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
+use std::sync::Arc;
 use tokio::fs;
+
+/// Same bounded concurrency as file uploads: the hub admits four protected
+/// upload bodies at once. Tree objects are independent CAS writes.
+const OBJECT_UPLOAD_CONCURRENCY: usize = 4;
 
 enum TreeStateWork {
     Enter {
@@ -51,10 +57,289 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     /// Returns an error for incomplete/cyclic bundles or failed object writes.
     pub async fn put_bundle(&self, bundle: &TreeBundle) -> Result<String> {
         let prepared = PreparedTreeBundle::new(bundle, self.ctx.password_str())?;
-        for tree in prepared.trees.values() {
-            self.put_tree(tree).await?;
+        self.put_prepared_bundle(&prepared).await
+    }
+
+    /// Caches and uploads an already sealed tree bundle without re-encrypting.
+    ///
+    /// Object cache entries are verified (a damaged one is rewritten) and
+    /// unknown objects upload with bounded concurrency.
+    ///
+    /// # Errors
+    /// Returns an error when a cache write or upload fails.
+    pub(crate) async fn put_prepared_bundle(
+        &self,
+        prepared: &PreparedTreeBundle,
+    ) -> Result<String> {
+        let state_dir = self.ctx.state_dir()?;
+        let workspace_id = self.ctx.workspace_id();
+        let work = prepared
+            .trees
+            .keys()
+            .map(|id| {
+                prepared
+                    .ciphertexts
+                    .get(id)
+                    .with_context(|| format!("prepared tree {id} is missing its ciphertext"))
+                    .map(|ciphertext| (id.clone(), Arc::clone(ciphertext)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut uploads = futures_util::stream::iter(work.into_iter().map(|(id, ciphertext)| {
+            let state_dir = state_dir.clone();
+            async move {
+                self.put_prepared_object(&id, ciphertext.as_slice()).await?;
+                if !crate::upload_registry::known(&state_dir, &id).await {
+                    self.ctx
+                        .api
+                        .upload_object(workspace_id, &id, ciphertext.as_ref().clone())
+                        .await?;
+                    crate::upload_registry::remember(&state_dir, &id);
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+        }))
+        .buffer_unordered(OBJECT_UPLOAD_CONCURRENCY);
+        while let Some(result) = uploads.next().await {
+            result?;
         }
-        Ok(prepared.root)
+        Ok(prepared.root.clone())
+    }
+
+    /// Writes one already sealed object to the cache unless an intact copy exists.
+    async fn put_prepared_object(&self, id: &str, ciphertext: &[u8]) -> Result<()> {
+        if cached_object(self.ctx, id, MAX_ENCRYPTED_OBJECT_BYTES)
+            .await?
+            .is_none()
+        {
+            self.cache(id, ciphertext).await?;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds only the ancestor directories of `dirty_paths` from
+    /// `base_root`, so a small edit costs `O(k · depth)` objects instead of a
+    /// whole-tree rebuild.
+    ///
+    /// `target_files` is the complete target view: a dirty path absent from it
+    /// (or marked deleted) is removed from the tree.
+    ///
+    /// Returns `Ok(None)` when the splice cannot be proven equivalent to a
+    /// full canonical rebuild — empty/unsafe paths, file/directory collisions,
+    /// a conflict entry in a touched directory, or a missing/corrupt ancestor —
+    /// so the caller falls back to `PreparedTreeBundle::new`.
+    pub(crate) async fn splice_dirty_paths(
+        &self,
+        base_root: &str,
+        dirty_paths: &[String],
+        target_files: &HashMap<String, FileState>,
+    ) -> Result<Option<PreparedTreeBundle>> {
+        let mut ops: BTreeMap<String, Option<FileState>> = BTreeMap::new();
+        for path in dirty_paths {
+            if !is_safe_rel_path(path)
+                || path.split('/').count() > MAX_TREE_DEPTH
+                || path.split('/').any(|part| part.is_empty() || part == ".")
+            {
+                return Ok(None);
+            }
+            ops.insert(
+                path.clone(),
+                target_files
+                    .get(path)
+                    .filter(|state| !state.deleted)
+                    .cloned(),
+            );
+        }
+        if ops.is_empty() || ops.len() > MAX_TREE_OUTPUT_PATHS {
+            return Ok(None);
+        }
+        // A file cannot replace an ancestor of another edit without a full
+        // canonical rebuild that resolves the file/directory transition.
+        for path in ops.keys() {
+            for (index, _) in path.match_indices('/') {
+                if ops.contains_key(&path[..index]) {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        dirs.insert(String::new());
+        for path in ops.keys() {
+            for (index, _) in path.match_indices('/') {
+                dirs.insert(path[..index].to_string());
+            }
+        }
+        if dirs.len() > MAX_TREE_OBJECTS {
+            return Ok(None);
+        }
+
+        // Resolve the base tree id for every touched directory. A path whose
+        // ancestor is a file or conflict needs the full rebuild.
+        let mut base_ids: HashMap<String, String> = HashMap::new();
+        let mut base_trees: HashMap<String, Tree> = HashMap::new();
+        let Ok(root_tree) = self.get_tree(base_root).await else {
+            return Ok(None);
+        };
+        if has_conflict(&root_tree) {
+            return Ok(None);
+        }
+        base_ids.insert(String::new(), base_root.to_string());
+        base_trees.insert(String::new(), root_tree);
+        let mut ascending = dirs.iter().cloned().collect::<Vec<_>>();
+        ascending.sort_by(|left, right| {
+            left.matches('/')
+                .count()
+                .cmp(&right.matches('/').count())
+                .then_with(|| left.cmp(right))
+        });
+        for dir in &ascending {
+            if dir.is_empty() {
+                continue;
+            }
+            let (parent, name) = parent_and_name(dir);
+            let Some(parent_tree) = base_trees.get(parent) else {
+                continue;
+            };
+            let Some(entry) = parent_tree.entries.iter().find(|entry| entry.name == name) else {
+                continue;
+            };
+            match entry.kind {
+                TreeEntryKind::Dir => {
+                    let Ok(tree) = self.get_tree(&entry.hash).await else {
+                        return Ok(None);
+                    };
+                    if has_conflict(&tree) {
+                        return Ok(None);
+                    }
+                    base_ids.insert(dir.clone(), entry.hash.clone());
+                    base_trees.insert(dir.clone(), tree);
+                }
+                TreeEntryKind::File | TreeEntryKind::Conflict { .. } => return Ok(None),
+            }
+        }
+
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for dir in &dirs {
+            if !dir.is_empty() {
+                children
+                    .entry(parent_and_name(dir).0.to_string())
+                    .or_default()
+                    .push(dir.clone());
+            }
+        }
+        let mut ops_by_dir: HashMap<String, Vec<String>> = HashMap::new();
+        for path in ops.keys() {
+            ops_by_dir
+                .entry(parent_and_name(path).0.to_string())
+                .or_default()
+                .push(path.clone());
+        }
+        let mut descending = dirs.iter().cloned().collect::<Vec<_>>();
+        descending.sort_by(|left, right| {
+            right
+                .matches('/')
+                .count()
+                .cmp(&left.matches('/').count())
+                .then_with(|| right.cmp(left))
+        });
+        let mut modified: HashMap<String, String> = HashMap::new();
+        let mut pruned = HashSet::new();
+        let mut trees: HashMap<String, Tree> = HashMap::new();
+        let mut ciphertexts: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+        for dir in &descending {
+            let mut entries: BTreeMap<String, TreeEntry> = base_trees
+                .get(dir)
+                .map(|tree| {
+                    tree.entries
+                        .iter()
+                        .cloned()
+                        .map(|entry| (entry.name.clone(), entry))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for child in children.get(dir).map(Vec::as_slice).unwrap_or_default() {
+                let name = parent_and_name(child).1;
+                if let Some(id) = modified.get(child) {
+                    entries.insert(
+                        name.to_string(),
+                        TreeEntry {
+                            name: name.to_string(),
+                            kind: TreeEntryKind::Dir,
+                            hash: id.clone(),
+                            size: 0,
+                            mode: 0,
+                        },
+                    );
+                } else if pruned.contains(child) {
+                    entries.remove(name);
+                }
+            }
+            for path in ops_by_dir.get(dir).map(Vec::as_slice).unwrap_or_default() {
+                let name = parent_and_name(path).1;
+                match ops.get(path).context("splice operation disappeared")? {
+                    Some(file) => {
+                        if file.mode != 0 && file.mode != EXECUTABLE_MODE {
+                            return Ok(None);
+                        }
+                        if entries
+                            .get(name)
+                            .is_some_and(|entry| entry.kind == TreeEntryKind::Dir)
+                        {
+                            return Ok(None);
+                        }
+                        entries.insert(
+                            name.to_string(),
+                            TreeEntry {
+                                name: name.to_string(),
+                                kind: TreeEntryKind::File,
+                                hash: file.hash.clone(),
+                                size: file.size,
+                                mode: file.mode,
+                            },
+                        );
+                    }
+                    None => {
+                        entries.remove(name);
+                    }
+                }
+            }
+            if entries.is_empty() && !dir.is_empty() {
+                pruned.insert(dir.clone());
+                continue;
+            }
+            let tree = Tree {
+                entries: entries.into_values().collect(),
+            };
+            if tree.validate().is_err() {
+                return Ok(None);
+            }
+            let ciphertext = pack_bytes(
+                &tree.to_canonical_bytes(),
+                self.ctx.password_str(),
+                OBJECT_DOMAIN,
+            )?;
+            let id = hash_bytes(&ciphertext);
+            if base_ids.get(dir) != Some(&id) {
+                trees.insert(id.clone(), tree);
+                ciphertexts.insert(id.clone(), Arc::new(ciphertext));
+            }
+            modified.insert(dir.clone(), id);
+        }
+        let Some(root) = modified.remove("") else {
+            return Ok(None);
+        };
+        if root == base_root {
+            // Nothing actually changed: publish nothing and touch no objects.
+            return Ok(Some(PreparedTreeBundle {
+                root,
+                trees: HashMap::new(),
+                ciphertexts: HashMap::new(),
+            }));
+        }
+        Ok(Some(PreparedTreeBundle {
+            root,
+            trees,
+            ciphertexts,
+        }))
     }
 
     /// Fetches, verifies, decrypts, and decodes one canonical tree.
@@ -616,15 +901,21 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
 
             let state_dir = self.ctx.state_dir()?;
             crate::upload_registry::clear(&state_dir).await?;
-            for hash in hashes {
-                if let Some(ciphertext) =
-                    cached_object(self.ctx, hash, MAX_ENCRYPTED_OBJECT_BYTES).await?
-                {
-                    self.ctx
-                        .api
-                        .upload_object(self.ctx.workspace_id(), hash, ciphertext)
-                        .await?;
-                }
+            let mut uploads =
+                futures_util::stream::iter(hashes.iter().cloned().map(|hash| async move {
+                    if let Some(ciphertext) =
+                        cached_object(self.ctx, &hash, MAX_ENCRYPTED_OBJECT_BYTES).await?
+                    {
+                        self.ctx
+                            .api
+                            .upload_object(self.ctx.workspace_id(), &hash, ciphertext)
+                            .await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }))
+                .buffer_unordered(OBJECT_UPLOAD_CONCURRENCY);
+            while let Some(result) = uploads.next().await {
+                result?;
             }
             self.ctx
                 .api
@@ -730,6 +1021,19 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             .await
             .with_context(|| format!("cache object {id}"))
     }
+}
+
+/// Splits a `/`-normalized relative path into its parent prefix and name.
+fn parent_and_name(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// A directory carrying conflict entries cannot be spliced: the visible leg
+/// would be replaced by a plain file entry.
+fn has_conflict(tree: &Tree) -> bool {
+    tree.entries
+        .iter()
+        .any(|entry| matches!(entry.kind, TreeEntryKind::Conflict { .. }))
 }
 
 /// Reads a verified ciphertext object from the local object cache when
@@ -930,5 +1234,261 @@ fn conflict_leg(path: &str, hash: String, size: u64, mode: u32) -> FileState {
         mtime: 0,
         deleted: false,
         mode,
+    }
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::*;
+    use crate::api::ApiClient;
+    use crate::ctx::SyncCtx;
+    use crate::hub::LocalHub;
+    use crate::local::ClientDb;
+    use feanorfs_common::flat_to_tree;
+
+    const PW: &str = "splice-test-password";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        base: std::path::PathBuf,
+        api: ApiClient,
+        db: ClientDb,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("ws");
+            std::fs::create_dir_all(&base).unwrap();
+            let state = crate::workspace_layout::ensure_workspace_state(&base).unwrap();
+            let hub = LocalHub::open(dir.path().join("hub-data"), None)
+                .await
+                .unwrap();
+            Self {
+                _dir: dir,
+                base,
+                api: ApiClient::local(hub, None),
+                db: ClientDb::new(state).await.unwrap(),
+            }
+        }
+
+        fn ctx(&self) -> SyncCtx<'_> {
+            SyncCtx::new(
+                &self.api,
+                &self.db,
+                &self.base,
+                "splice-ws",
+                Some(PW),
+                LegacyPolicy::Reject,
+            )
+        }
+    }
+
+    fn file(path: &str, content: &str) -> FileState {
+        FileState {
+            path: path.to_string(),
+            hash: hash_bytes(content.as_bytes()),
+            size: content.len() as u64,
+            mtime: 0,
+            deleted: false,
+            mode: 0,
+        }
+    }
+
+    fn view(files: &[FileState]) -> HashMap<String, FileState> {
+        files
+            .iter()
+            .map(|state| (state.path.clone(), state.clone()))
+            .collect()
+    }
+
+    async fn base_root(store: &ObjectStore<'_, '_>, files: &[FileState]) -> String {
+        store
+            .put_bundle(&flat_to_tree(&view(files)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn canonical_root(files: &[FileState]) -> String {
+        PreparedTreeBundle::new(&flat_to_tree(&view(files)).unwrap(), PW)
+            .unwrap()
+            .root
+    }
+
+    async fn splice(
+        store: &ObjectStore<'_, '_>,
+        root: &str,
+        dirty: &[&str],
+        target: &[FileState],
+    ) -> Option<PreparedTreeBundle> {
+        let dirty = dirty
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect::<Vec<_>>();
+        store
+            .splice_dirty_paths(root, &dirty, &view(target))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn splice_matches_full_rebuild_for_a_modification() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let before = [
+            file("a/x.txt", "one"),
+            file("a/y.txt", "two"),
+            file("b/z.txt", "three"),
+        ];
+        let root = base_root(&store, &before).await;
+        let mut target = before.to_vec();
+        target[0] = file("a/x.txt", "changed");
+
+        let prepared = splice(&store, &root, &["a/x.txt"], &target).await.unwrap();
+        assert_eq!(prepared.root, canonical_root(&target));
+        // Only the touched ancestor chain was rebuilt: root and `a`.
+        assert_eq!(prepared.trees.len(), 2, "untouched `b` subtree is reused");
+    }
+
+    #[tokio::test]
+    async fn splice_matches_full_rebuild_for_an_add_in_a_nested_directory() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let before = [file("keep.txt", "keep")];
+        let root = base_root(&store, &before).await;
+        let mut target = before.to_vec();
+        target.push(file("c/d/e.txt", "new"));
+
+        let prepared = splice(&store, &root, &["c/d/e.txt"], &target)
+            .await
+            .unwrap();
+        assert_eq!(prepared.root, canonical_root(&target));
+        // root, `c`, and `c/d`; the new path is a file, not a directory.
+        assert_eq!(prepared.trees.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn splice_matches_full_rebuild_when_deleting_prunes_an_empty_directory() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let before = [
+            file("a/x.txt", "one"),
+            file("a/y.txt", "two"),
+            file("b/z.txt", "three"),
+        ];
+        let root = base_root(&store, &before).await;
+        let target = [file("b/z.txt", "three")];
+
+        let prepared = splice(&store, &root, &["a/x.txt", "a/y.txt"], &target)
+            .await
+            .unwrap();
+        assert_eq!(prepared.root, canonical_root(&target));
+        // `a` became empty and is pruned; only the root changed.
+        assert_eq!(prepared.trees.len(), 1);
+        let tree = prepared.trees.values().next().unwrap();
+        assert!(tree.entries.iter().all(|entry| entry.name != "a"));
+    }
+
+    #[tokio::test]
+    async fn splice_matches_full_rebuild_for_multiple_edits() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let before = [
+            file("a/x.txt", "one"),
+            file("a/y.txt", "two"),
+            file("c/k.txt", "old"),
+            file("b/z.txt", "three"),
+        ];
+        let root = base_root(&store, &before).await;
+        let target = [
+            file("a/x.txt", "changed"),
+            file("b/z.txt", "three"),
+            file("d/n/q.txt", "nested"),
+        ];
+
+        let prepared = splice(
+            &store,
+            &root,
+            &["a/x.txt", "a/y.txt", "c/k.txt", "d/n/q.txt"],
+            &target,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.root, canonical_root(&target));
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_for_unsafe_or_empty_input() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let before = [file("a/x.txt", "one")];
+        let root = base_root(&store, &before).await;
+
+        assert!(splice(&store, &root, &[], &before).await.is_none());
+        assert!(splice(&store, &root, &["../escape"], &before)
+            .await
+            .is_none());
+        assert!(splice(&store, &root, &["a/"], &before).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_an_ancestor_is_a_file() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let root = base_root(&store, &[file("a", "file")]).await;
+        let target = [file("a/b.txt", "child")];
+
+        assert!(splice(&store, &root, &["a/b.txt"], &target).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_the_base_tree_is_unavailable() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let target = [file("a/x.txt", "one")];
+        let missing = "0".repeat(64);
+
+        assert!(splice(&store, &missing, &["a/x.txt"], &target)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_a_touched_directory_has_a_conflict() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let ordinary = file("dir/conflicted.txt", "ours");
+        let theirs = FileState {
+            hash: hash_bytes(b"theirs"),
+            ..ordinary.clone()
+        };
+        let conflict = ConcurrentEdit::new(
+            ordinary.path.clone(),
+            Some(ordinary.clone()),
+            Some(ordinary.clone()),
+            Some(theirs),
+        );
+        let bundle = feanorfs_common::flat_to_tree_with_conflicts(
+            &view(&[file("dir/other.txt", "other")]),
+            &[conflict],
+        )
+        .unwrap();
+        let root = store.put_bundle(&bundle).await.unwrap();
+        let target = [
+            file("dir/other.txt", "changed"),
+            file("dir/conflicted.txt", "ours"),
+        ];
+
+        assert!(splice(&store, &root, &["dir/other.txt"], &target)
+            .await
+            .is_none());
     }
 }

@@ -24,7 +24,13 @@ use std::time::{Duration, Instant};
 pub use multiplex::{run_multiplexed_watch, MULTIPLEX_REFRESH_INTERVAL};
 #[cfg(test)]
 pub(crate) use multiplex::{run_multiplexed_watch_with, WorkspaceRetryDelay, WorkspaceWatchRunner};
-pub(crate) use pruned::{coalesce_watch_burst, dirty_scan_paths, event_watch_signal, PrunedWatch};
+#[doc(hidden)]
+pub use multiplex::{WatchAllStatus, WatchAllWorkspaceStatus, WATCH_ALL_STATUS_FILE};
+#[cfg(test)]
+pub(crate) use pruned::coalesce_watch_burst;
+pub(crate) use pruned::{
+    coalesce_watch_burst_bounded, dirty_scan_paths, event_watch_signal, PrunedWatch,
+};
 pub use pruned::{
     event_can_change_scan, event_paths_warrant_sync, event_paths_warrant_sync_under,
     event_warrants_sync, event_warrants_sync_under, WatchSignal, MAX_DIRTY_PATHS,
@@ -33,7 +39,10 @@ pub use pruned::{
 pub(crate) use pruned::{DirtyCoalescer, WatchRegistrar};
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(45);
-const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
+/// A lone save settles after this much quiet; a continuous burst of writes is
+/// flushed once `DEBOUNCE_MAX_WAIT` elapses, so it never starves the watcher.
+const DEBOUNCE_QUIET_INTERVAL: Duration = Duration::from_millis(120);
+const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// Longest a watcher trusts filesystem events and head waits alone. A pass is
 /// a full scan, so this only covers events the operating system dropped.
@@ -171,7 +180,9 @@ pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
                     break;
                 };
                 dirty = true;
-                let signal = coalesce_watch_burst(first, &mut rx, DEBOUNCE_INTERVAL).await;
+                let signal =
+                    coalesce_watch_burst_bounded(first, &mut rx, DEBOUNCE_QUIET_INTERVAL, DEBOUNCE_MAX_WAIT)
+                        .await;
                 ignore_rules.refresh();
                 // New directories must be watched before later passes, or
                 // their events would only surface at the periodic backstop.
@@ -288,14 +299,14 @@ pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
             }
             // Pause markers live outside the watched worktree. Poll only
             // pending work so resume converges even without another FS/head event.
-            _ = tokio::time::sleep(DEBOUNCE_INTERVAL), if dirty && retry.ready() => {
+            _ = tokio::time::sleep(DEBOUNCE_MAX_WAIT), if dirty && retry.ready() => {
                 if !is_paused(current_dir) {
                     retry.postpone(Duration::ZERO);
                 }
             }
             _ = wait_for_retry(retry.deadline()) => {
                 if is_paused(current_dir) {
-                    retry.postpone(DEBOUNCE_INTERVAL);
+                    retry.postpone(DEBOUNCE_MAX_WAIT);
                     continue;
                 }
                 match sync_once(

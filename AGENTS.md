@@ -39,7 +39,7 @@ products wait on founder credentials ([TODO.md](TODO.md) F1).
 5. **Agents:** `agent spawn` clones a worktree with one base snapshot ref; land commits through head CAS; conflicts persist in encrypted tree entries plus private artifacts. Agent workspaces isolate data, not processes.
 6. **Coordination:** signals are no-file-change snapshots; reducers project work intent, integrator assignment, and resolution; `agent next` derives one lifecycle with prefilled actions; `agent guard` checks writes; `cap:<capability>` routes requests.
 7. **History:** `log` walks reachable parents; `undo` appends a two-parent snapshot; complete reachability manifests drive server and local GC, each extending its ancestors' accepted closures, cut at a recorded `history-floor` where the hub already pruned older history and at the oldest snapshots past the manifest limits.
-8. **Lifecycle:** one supervisor job (`com.feanorfs.agent`) spawns the private hub, one watcher per workspace, configured runners, and the tray. Workers receive only canonical paths; keys, tokens, invites, and passphrases never appear in argv, environment, logs, or discovery.
+8. **Lifecycle:** one supervisor job (`com.feanorfs.agent`) spawns the private hub, the shared multiplexed workspace watcher (`service watch-all`, opt-out via `FEANORFS_MULTIPLEX_WATCHER=0`), configured runners, and the tray. Workers receive only canonical paths; keys, tokens, invites, and passphrases never appear in argv, environment, logs, or discovery.
 9. **Pairing and reachability:** SPAKE2 + AEAD pairing (`fnp1` LAN, `fnp2` relay rendezvous); signed mesh candidates race ahead of mDNS; the opaque relay forwards inner TLS only.
 10. **Recovery and credentials:** Argon2id + XChaCha20-Poly1305 workspace kits and hub identity bundles; OS credential stores with protected-file fallback that never spills back once migrated.
 11. **Local-only data:** catch-up summaries send paths, never contents; predictive-hydration weights never leave the client; workspace state is never deleted by age, absence, or name inference (only `retire`).
@@ -99,7 +99,7 @@ scripts/       installers, packaging, smoke tests
 ## Anti-patterns
 
 - **DO NOT** scan `.git`, `.jj`, legacy metadata, or global state as project content.
-- **DO NOT** sync on every raw filesystem event; debounce 500 ms.
+- **DO NOT** sync on every raw filesystem event; use adaptive debounce (120 ms quiet settle, 500 ms max burst cap).
 - **DO NOT** download bytes during a `--lazy` sync.
 - **DO NOT** add a hub endpoint when objects, manifests, and head CAS already express the operation.
 - **DO NOT** send file contents or the E2EE key to a remote LLM (`--summarize` gets paths and metadata only).

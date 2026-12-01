@@ -42,6 +42,9 @@ pub struct ApiClient {
     /// The hub admits four upload bodies; waiting here prevents locally
     /// generated concurrency from being misclassified as a remote outage.
     upload_requests: Arc<tokio::sync::Semaphore>,
+    /// Workspaces this client already confirmed as format v3, so the format
+    /// endpoint is not posted on every sync pass.
+    confirmed_format_v3: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

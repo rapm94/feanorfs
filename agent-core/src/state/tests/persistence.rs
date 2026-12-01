@@ -504,6 +504,133 @@ fn wal_ignores_torn_invalid_utf8_tail() {
     assert_eq!(entries, vec!["a.txt".to_string(), "b.txt".to_string()]);
 }
 
+#[tokio::test]
+async fn server_mtime_batch_appends_to_wal_without_rewriting_base() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let db = crate::local::ClientDb::new(dir.path())
+        .await
+        .expect("open ClientDb");
+    db.upsert_cache_entry(&client_entry("a.txt", 3))
+        .await
+        .expect("seed entry");
+    let wal_path = dir.path().join("local_state.wal");
+    let base_path = dir.path().join("local_state.json");
+    let base_before = fs::read(&base_path).expect("read base before mtime batch");
+    let wal_before = fs::metadata(&wal_path).expect("stat WAL before").len();
+
+    db.set_cache_server_mtimes(&[("a.txt".to_string(), 4242), ("missing".to_string(), 7)])
+        .await
+        .expect("record server mtimes");
+
+    assert_eq!(
+        fs::read(&base_path).expect("read base after mtime batch"),
+        base_before,
+        "server-mtime batches must not rewrite local_state.json"
+    );
+    let wal = fs::read_to_string(&wal_path).expect("read WAL");
+    assert!(
+        wal.contains("\"set_server_mtimes\""),
+        "the batch must be a WAL record: {wal}"
+    );
+    assert!(
+        u64::try_from(wal.len()).unwrap_or(u64::MAX) > wal_before,
+        "the WAL must have grown"
+    );
+    let entries = db.get_cache_entries().await.expect("read replayed cache");
+    assert_eq!(entries.get("a.txt").expect("entry").server_mtime, 4242);
+}
+
+#[cfg(unix)]
+#[test]
+fn repeated_reads_hit_the_in_process_cache() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .with_write(|state| {
+            state
+                .local_files
+                .insert("a.txt".into(), cache_entry("a", 42));
+            Ok(())
+        })
+        .expect("write entry");
+    let first = state_store
+        .with_read(LocalStateV1::to_json)
+        .expect("first read");
+
+    // Corrupt the on-disk base but keep its generation signature. A cached
+    // read must still return the exact committed state.
+    corrupt_base_preserving_signature(state_store.state_path());
+
+    let second = state_store
+        .with_read(LocalStateV1::to_json)
+        .expect("cached read");
+    assert_eq!(first, second);
+    assert!(second.contains("a.txt"));
+}
+
+#[test]
+fn second_handle_writes_are_observed_by_the_first() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let first = DurableState::new(dir.path()).expect("open first");
+    let second = DurableState::new(dir.path()).expect("open second");
+    first.with_read(LocalStateV1::to_json).expect("warm first");
+    second
+        .with_read(LocalStateV1::to_json)
+        .expect("warm second");
+
+    second
+        .append_cache_delta(&[("wal.txt".into(), cache_entry("w", 1))], &[])
+        .expect("append from second");
+    assert!(
+        first
+            .with_read(|state| Ok(state.local_files.contains_key("wal.txt")))
+            .expect("first observes the WAL append"),
+        "a WAL append from another handle must be visible immediately"
+    );
+
+    second
+        .with_write(|state| {
+            state
+                .local_files
+                .insert("base.txt".into(), cache_entry("b", 2));
+            Ok(())
+        })
+        .expect("compact from second");
+    let keys = first
+        .with_read(|state| Ok(state.local_files.keys().cloned().collect::<Vec<_>>()))
+        .expect("first observes the base rewrite");
+    assert_eq!(keys, vec!["base.txt".to_string(), "wal.txt".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn incremental_wal_replay_observes_another_handles_append() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let first = DurableState::new(dir.path()).expect("open first");
+    let second = DurableState::new(dir.path()).expect("open second");
+    second
+        .append_cache_delta(&[("seed.txt".into(), cache_entry("seed", 1))], &[])
+        .expect("seed WAL");
+    assert!(first
+        .with_read(|state| Ok(state.local_files.contains_key("seed.txt")))
+        .expect("warm first"));
+    assert!(second
+        .with_read(|state| Ok(state.local_files.contains_key("seed.txt")))
+        .expect("warm second"));
+
+    // Corrupt the base while preserving its signature: only the incremental
+    // WAL-tail path can still produce the committed state from here.
+    corrupt_base_preserving_signature(first.state_path());
+    second
+        .append_cache_delta(&[("tail.txt".into(), cache_entry("tail", 2))], &[])
+        .expect("append tail from second");
+
+    let keys = first
+        .with_read(|state| Ok(state.local_files.keys().cloned().collect::<Vec<_>>()))
+        .expect("first replays the appended tail");
+    assert_eq!(keys, vec!["seed.txt".to_string(), "tail.txt".to_string()]);
+}
+
 #[test]
 fn wal_without_base_state_fails_closed() {
     let dir = tempfile::tempdir().expect("create temp dir");
@@ -516,6 +643,36 @@ fn wal_without_base_state_fails_closed() {
 
     let error = DurableState::new(dir.path()).expect_err("missing base must fail");
     assert!(error.to_string().contains("local_state.json is missing"));
+}
+
+fn client_entry(path: &str, size: u64) -> crate::local::CacheEntry {
+    crate::local::CacheEntry {
+        path: path.into(),
+        plaintext_hash: format!("plaintext-{path}"),
+        encrypted_hash: format!("encrypted-{path}"),
+        size,
+        mtime: i64::try_from(size).unwrap_or(i64::MAX),
+        server_mtime: i64::try_from(size).unwrap_or(i64::MAX),
+        mode: 0,
+        hydrated: true,
+        deleted_at: None,
+    }
+}
+
+#[cfg(unix)]
+fn corrupt_base_preserving_signature(path: &std::path::Path) {
+    let metadata = fs::metadata(path).expect("stat base state");
+    let modified = metadata.modified().expect("read base mtime");
+    let len = usize::try_from(metadata.len()).expect("base length");
+    // Truncate-and-write keeps the same inode; restoring the mtime keeps the
+    // full `FileSig` identical while the bytes stop being valid JSON.
+    fs::write(path, vec![b'#'; len]).expect("corrupt base in place");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("reopen corrupted base");
+    file.set_times(fs::FileTimes::new().set_modified(modified))
+        .expect("restore base mtime");
 }
 
 fn temporary_state_files(directory: &std::path::Path) -> Vec<std::ffi::OsString> {
