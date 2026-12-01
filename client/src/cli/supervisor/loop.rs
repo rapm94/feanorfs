@@ -22,6 +22,37 @@ use feanorfs_client::workspace_path::CanonicalWorkspacePath;
 
 use super::*;
 
+/// Hub TLS leaf refreshed in place by `feanorfs start --host`. Unlike
+/// `relay.json` and `listen-port`, no other hub configuration file changes.
+const HUB_TLS_LEAF: &str = "tls/server-cert.pem";
+
+/// Identity of one hub TLS leaf. mtime alone can miss an atomic replacement
+/// that lands inside the filesystem timestamp quantum, so track size too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HubTlsLeafStamp {
+    mtime_ms: u64,
+    len: u64,
+}
+
+pub(super) fn hub_tls_leaf_stamp_at(data_dir: &Path) -> Option<HubTlsLeafStamp> {
+    let metadata = fs::metadata(data_dir.join(HUB_TLS_LEAF)).ok()?;
+    Some(HubTlsLeafStamp {
+        mtime_ms: metadata
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64,
+        len: metadata.len(),
+    })
+}
+
+fn hub_tls_leaf_stamp() -> Option<HubTlsLeafStamp> {
+    crate::cli::hub_service::default_data_dir()
+        .ok()
+        .and_then(|dir| hub_tls_leaf_stamp_at(&dir))
+}
+
 pub(super) async fn reconcile(
     children: &mut BTreeMap<String, ManagedChild>,
     desired: &BTreeMap<String, ChildSpec>,
@@ -83,8 +114,8 @@ pub(super) async fn reconcile(
         }
     }
 
-    // A hub configuration change (relay route or listen port) restarts the hub
-    // worker immediately, without crash backoff.
+    // A hub configuration change (relay route, listen port, or TLS leaf)
+    // restarts the hub worker immediately, without crash backoff.
     if restart_hub {
         if let Some(hub) = children.get_mut(HUB_CHILD_KEY) {
             if let Err(error) = terminate_child(hub).await {
@@ -830,6 +861,7 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
     };
     let mut last_relay_mtime = hub_config_mtime("relay.json");
     let mut last_port_mtime = hub_config_mtime("listen-port");
+    let mut last_tls_leaf = hub_tls_leaf_stamp();
     let mut reconcile_generation = 0_u64;
     let mut last_registry_digest = None::<String>;
     // Retain signal registration across all retries, including failed reads.
@@ -859,10 +891,13 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
         };
         let relay_mtime = hub_config_mtime("relay.json");
         let port_mtime = hub_config_mtime("listen-port");
+        let tls_leaf = hub_tls_leaf_stamp();
         let relay_changed = relay_mtime != last_relay_mtime;
         let port_changed = port_mtime != last_port_mtime;
+        let tls_leaf_changed = tls_leaf != last_tls_leaf;
         last_relay_mtime = relay_mtime;
         last_port_mtime = port_mtime;
+        last_tls_leaf = tls_leaf;
 
         let desired = match desired_specs(&registry, &tray_program) {
             Ok(desired) => desired,
@@ -877,9 +912,14 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
             }
         };
         // Workspace registry changes are handled by the desired-set diff below;
-        // only hub configuration changes (relay route, listen port) restart the
-        // hub worker itself.
-        let changed = match reconcile(&mut children, &desired, relay_changed || port_changed).await
+        // only hub configuration changes (relay route, listen port, or TLS
+        // leaf) restart the hub worker itself.
+        let changed = match reconcile(
+            &mut children,
+            &desired,
+            relay_changed || port_changed || tls_leaf_changed,
+        )
+        .await
         {
             Ok(changed) => changed,
             Err(error) => {

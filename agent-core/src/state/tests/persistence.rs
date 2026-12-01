@@ -1,8 +1,10 @@
 use std::fs;
+use std::io::Write as _;
 use std::sync::{Arc, Barrier};
 
 use super::super::{
     check_no_legacy_db, DurableState, LocalStateV1, CURRENT_SCHEMA_VERSION, MAX_LOCAL_STATE_BYTES,
+    MAX_LOCAL_STATE_RECORDS,
 };
 use super::cache_entry;
 
@@ -256,6 +258,263 @@ fn durable_state_read_fails_on_missing_state_file() {
         .with_read(|_| Ok(()))
         .expect_err("missing state should fail");
 
+    assert!(error.to_string().contains("local_state.json is missing"));
+}
+
+#[test]
+fn wal_append_replays_to_the_compacted_state() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(
+            &[
+                ("a.txt".into(), cache_entry("a", 1)),
+                ("b.txt".into(), cache_entry("b", 2)),
+            ],
+            &[],
+        )
+        .expect("append WAL batch");
+    assert!(state_store.wal_path().exists());
+    assert!(!fs::read_to_string(state_store.state_path())
+        .expect("read base")
+        .contains("a.txt"));
+
+    let replayed = state_store
+        .with_read(LocalStateV1::to_json)
+        .expect("replay WAL");
+    state_store
+        .with_write(|_| Ok(()))
+        .expect("compact WAL into JSON");
+    assert!(!state_store.wal_path().exists(), "with_write removes WAL");
+    let compacted = state_store
+        .with_read(LocalStateV1::to_json)
+        .expect("read compacted state");
+
+    assert_eq!(replayed, compacted);
+}
+
+#[test]
+fn wal_ignores_a_torn_trailing_line_and_recovers_on_append() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(&[("a.txt".into(), cache_entry("a", 1))], &[])
+        .expect("append committed record");
+    let mut wal = fs::OpenOptions::new()
+        .append(true)
+        .open(state_store.wal_path())
+        .expect("open WAL for torn record");
+    wal.write_all(br#"{"op":"delete_cache","path":"torn"#)
+        .expect("write torn record");
+    drop(wal);
+
+    let replayed = state_store
+        .with_read(|state| Ok(state.local_files.keys().cloned().collect::<Vec<_>>()))
+        .expect("torn tail is ignored");
+    assert_eq!(replayed, vec!["a.txt".to_string()]);
+
+    state_store
+        .append_cache_delta(&[("b.txt".into(), cache_entry("b", 2))], &[])
+        .expect("append after torn tail");
+    let recovered = state_store
+        .with_read(|state| Ok(state.local_files.keys().cloned().collect::<Vec<_>>()))
+        .expect("append truncates the torn tail");
+    assert_eq!(recovered, vec!["a.txt".to_string(), "b.txt".to_string()]);
+}
+
+#[test]
+fn wal_malformed_middle_line_fails_closed() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(&[("a.txt".into(), cache_entry("a", 1))], &[])
+        .expect("append committed record");
+    let mut wal = fs::read(state_store.wal_path()).expect("read committed WAL");
+    wal.extend_from_slice(b"not json\n");
+    fs::write(state_store.wal_path(), wal).expect("write malformed WAL");
+
+    let error = state_store
+        .with_read(|_| Ok(()))
+        .expect_err("malformed committed line must fail");
+    assert!(error.to_string().contains("parse local state WAL"));
+    drop(state_store);
+
+    let error = DurableState::new(dir.path()).expect_err("open rejects malformed WAL");
+    assert!(error.to_string().contains("parse local state WAL"));
+}
+
+#[test]
+fn wal_auto_compacts_at_the_byte_threshold() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    let path = "x".repeat(300 * 1024);
+
+    state_store
+        .append_cache_delta(&[(path.clone(), cache_entry("large", 1))], &[])
+        .expect("append large record");
+
+    assert!(
+        !state_store.wal_path().exists(),
+        "byte threshold must compact the WAL into JSON"
+    );
+    let entries = state_store
+        .with_read(|state| Ok(state.local_files.clone()))
+        .expect("read compacted state");
+    assert!(entries.contains_key(&path));
+}
+
+#[test]
+fn wal_auto_compacts_at_the_record_threshold() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    for index in 0..511 {
+        state_store
+            .append_cache_delta(
+                &[(format!("file_{index:03}.txt"), cache_entry("r", index))],
+                &[],
+            )
+            .expect("append below the record threshold");
+    }
+    assert!(
+        state_store.wal_path().exists(),
+        "WAL stays below 512 records"
+    );
+
+    state_store
+        .append_cache_delta(&[("file_511.txt".into(), cache_entry("r", 511))], &[])
+        .expect("append at the record threshold");
+
+    assert!(
+        !state_store.wal_path().exists(),
+        "record threshold must compact the WAL into JSON"
+    );
+    let entries = state_store
+        .with_read(|state| Ok(state.local_files.clone()))
+        .expect("read compacted state");
+    assert_eq!(entries.len(), 512);
+}
+
+#[test]
+fn wal_rejects_an_oversized_file_before_reading_it() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    let file = fs::File::create(state_store.wal_path()).expect("create sparse WAL");
+    file.set_len((MAX_LOCAL_STATE_BYTES + 1) as u64)
+        .expect("size sparse WAL");
+    drop(state_store);
+
+    let error = DurableState::new(dir.path()).expect_err("oversized WAL should fail");
+    assert!(error.to_string().contains("local_state.wal exceeds"));
+}
+
+#[test]
+fn wal_rejects_more_than_the_record_bound() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    let base_hash =
+        feanorfs_common::hash_bytes(&fs::read(state_store.state_path()).expect("read base state"));
+    let line = format!(
+        "{{\"base_hash\":\"{base_hash}\",\"op\":{{\"op\":\"delete_cache\",\"path\":\"\"}}}}\n"
+    );
+    let mut wal = String::with_capacity((MAX_LOCAL_STATE_RECORDS + 1) * line.len());
+    for _ in 0..=MAX_LOCAL_STATE_RECORDS {
+        wal.push_str(&line);
+    }
+    fs::write(state_store.wal_path(), wal).expect("write oversized record count");
+    drop(state_store);
+
+    let error = DurableState::new(dir.path()).expect_err("record bound should fail");
+    assert!(error.to_string().contains("too many records"));
+}
+
+#[test]
+fn stale_wal_after_compaction_does_not_roll_back_writes() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(&[("shared.txt".into(), cache_entry("old", 1))], &[])
+        .expect("append old WAL value");
+    let stale_wal = fs::read(state_store.wal_path()).expect("capture WAL before compaction");
+    state_store
+        .with_write(|state| {
+            state
+                .local_files
+                .insert("shared.txt".into(), cache_entry("new", 99));
+            state
+                .local_files
+                .insert("written.txt".into(), cache_entry("written", 2));
+            Ok(())
+        })
+        .expect("compact with a newer mutation");
+    assert!(!state_store.wal_path().exists());
+    // Simulate a crash between the atomic base rewrite and the WAL unlink.
+    fs::write(state_store.wal_path(), &stale_wal).expect("restore pre-unlink WAL");
+
+    let entries = state_store
+        .with_read(|state| Ok(state.local_files.clone()))
+        .expect("stale WAL is ignored");
+    assert_eq!(
+        entries.get("shared.txt").expect("shared entry").size,
+        99,
+        "stale WAL must not restore the old value"
+    );
+    assert!(entries.contains_key("written.txt"));
+
+    state_store
+        .append_cache_delta(&[("new.txt".into(), cache_entry("new", 3))], &[])
+        .expect("append replaces the stale WAL");
+    let entries = state_store
+        .with_read(|state| Ok(state.local_files.clone()))
+        .expect("new base generation replays");
+    assert_eq!(entries.get("shared.txt").expect("shared entry").size, 99);
+    assert!(entries.contains_key("written.txt"));
+    assert!(entries.contains_key("new.txt"));
+    let base_hash = feanorfs_common::hash_bytes(
+        &fs::read(state_store.state_path()).expect("read current base"),
+    );
+    let wal = fs::read_to_string(state_store.wal_path()).expect("read replaced WAL");
+    assert!(
+        wal.contains(&base_hash),
+        "replacement WAL must bind the current base hash"
+    );
+}
+
+#[test]
+fn wal_ignores_torn_invalid_utf8_tail() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(&[("a.txt".into(), cache_entry("a", 1))], &[])
+        .expect("append first record");
+    state_store
+        .append_cache_delta(&[("b.txt".into(), cache_entry("b", 2))], &[])
+        .expect("append second record");
+    let mut wal = fs::OpenOptions::new()
+        .append(true)
+        .open(state_store.wal_path())
+        .expect("open WAL for torn tail");
+    // Truncated 4-byte UTF-8 sequence: invalid on its own and at EOF.
+    wal.write_all(&[0xF0, 0x9F, 0x92])
+        .expect("write torn invalid UTF-8");
+    drop(wal);
+
+    let entries = state_store
+        .with_read(|state| Ok(state.local_files.keys().cloned().collect::<Vec<_>>()))
+        .expect("torn invalid UTF-8 tail is ignored");
+    assert_eq!(entries, vec!["a.txt".to_string(), "b.txt".to_string()]);
+}
+
+#[test]
+fn wal_without_base_state_fails_closed() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let state_store = DurableState::new(dir.path()).expect("open durable state");
+    state_store
+        .append_cache_delta(&[("a.txt".into(), cache_entry("a", 1))], &[])
+        .expect("append record");
+    fs::remove_file(state_store.state_path()).expect("delete base state");
+    drop(state_store);
+
+    let error = DurableState::new(dir.path()).expect_err("missing base must fail");
     assert!(error.to_string().contains("local_state.json is missing"));
 }
 

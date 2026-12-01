@@ -223,6 +223,16 @@ const RECENT_STDOUT_LIMIT: usize = 1024 * 1024;
 const UPDATE_STDOUT_LIMIT: usize = 16 * 1024;
 /// Bound for the interactive join preview line.
 const JOIN_PREVIEW_LIMIT: usize = 65_536;
+/// Bound for the complete interactive-join stdout (preview + typed tail).
+const JOIN_STDOUT_LIMIT: usize = JOIN_PREVIEW_LIMIT + SETUP_RESULT_STDOUT_LIMIT;
+/// The CLI must produce the safe preview before this deadline.
+const JOIN_PREVIEW_TIMEOUT: Duration = Duration::from_secs(120);
+/// The complete join after the preview must finish within this deadline.
+const JOIN_TOTAL_TIMEOUT: Duration = Duration::from_secs(900);
+/// Poll interval for bounded non-blocking interactive pipe drains.
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Bound after the child exits while descendants still hold its pipes.
+const JOIN_POST_EXIT_DRAIN: Duration = Duration::from_secs(1);
 /// Bound for the pairing ready event line.
 const PAIR_LINE_LIMIT: usize = 1024;
 
@@ -1154,6 +1164,27 @@ struct JoinPathGroup {
 }
 
 fn join_workspace_interactive(path: &Path, pairing_code: Zeroizing<String>) -> JoinOutcome {
+    join_workspace_interactive_with(
+        path,
+        pairing_code,
+        &feanorfs_bin(),
+        JOIN_PREVIEW_TIMEOUT,
+        JOIN_TOTAL_TIMEOUT,
+        None,
+    )
+}
+
+/// Interactive join with bounded, non-blocking drains for both pipes. There
+/// are no reader threads to leak: one owner polls stdout and stderr, stops the
+/// child's process tree on timeout/cancellation, and detaches nothing.
+fn join_workspace_interactive_with(
+    path: &Path,
+    pairing_code: Zeroizing<String>,
+    binary: &str,
+    preview_timeout: Duration,
+    total_timeout: Duration,
+    cancel: Option<&Receiver<()>>,
+) -> JoinOutcome {
     let canceled_failure = |canceled: bool, detail: &str| JoinOutcome {
         canceled,
         result: SetupResult::generic(detail),
@@ -1164,7 +1195,7 @@ fn join_workspace_interactive(path: &Path, pairing_code: Zeroizing<String>) -> J
             "The pairing capability cannot contain line breaks or NUL characters.",
         );
     }
-    let mut command = Command::new(feanorfs_bin());
+    let mut command = Command::new(binary);
     command
         .args(tray_join_args(path))
         .current_dir(home_dir())
@@ -1197,27 +1228,39 @@ fn join_workspace_interactive(path: &Path, pairing_code: Zeroizing<String>) -> J
     }
     drop(pairing_code);
 
-    let stdout = child.stdout.take().expect("join stdout is piped");
-    let mut stdout = BufReader::new(stdout);
-    let mut event_line = String::new();
-    let bytes = match std::io::Read::by_ref(&mut stdout)
-        .take(JOIN_PREVIEW_LIMIT as u64 + 1)
-        .read_line(&mut event_line)
+    let mut stdout_pipe = child.stdout.take().expect("join stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("join stderr is piped");
+    if let Err(error) = stdout_pipe
+        .prepare_capture()
+        .and_then(|()| stderr_pipe.prepare_capture())
     {
-        Ok(bytes) => bytes,
-        Err(error) => {
+        stop_child(&mut child);
+        return canceled_failure(false, &format!("prepare secure join output: {error}"));
+    }
+    let mut capture = JoinCapture::new();
+    if let Err(error) = wait_for_join_preview(
+        &mut child,
+        &mut stdout_pipe,
+        &mut stderr_pipe,
+        &mut capture,
+        preview_timeout,
+        cancel,
+    ) {
+        let canceled = matches!(&error, JoinDrainError::Canceled);
+        stop_child(&mut child);
+        return canceled_failure(canceled, &join_drain_message(error, "preview"));
+    }
+    let line_end = capture
+        .preview_line_end()
+        .expect("successful preview wait found a line");
+    let line = match std::str::from_utf8(&capture.stdout.bytes[..line_end]) {
+        Ok(line) => line,
+        Err(_) => {
             stop_child(&mut child);
-            return canceled_failure(false, &format!("read secure join preview: {error}"));
+            return canceled_failure(false, "FeanorFS returned an invalid safe join preview.");
         }
     };
-    if bytes == 0 || bytes as usize > JOIN_PREVIEW_LIMIT || !event_line.ends_with('\n') {
-        stop_child(&mut child);
-        return canceled_failure(
-            false,
-            "FeanorFS ended before the safe join preview was ready.",
-        );
-    }
-    let event: JoinPreviewEvent = match serde_json::from_str(event_line.trim_end()) {
+    let event: JoinPreviewEvent = match serde_json::from_str(line) {
         Ok(event) => event,
         Err(_) => {
             stop_child(&mut child);
@@ -1255,33 +1298,35 @@ fn join_workspace_interactive(path: &Path, pairing_code: Zeroizing<String>) -> J
     }
     drop(stdin);
 
-    // Drain stderr concurrently so the child never blocks on a full pipe.
-    let stderr = child.stderr.take().expect("join stderr is piped");
-    let stderr_thread =
-        std::thread::spawn(move || BoundedBytes::read(stderr, DEFAULT_STDERR_LIMIT));
-
     // The typed setup result is the final stdout line of the join protocol;
-    // the preview line and any human progress precede it. Read to EOF so the
-    // child can never block, then classify from the typed tail.
-    let tail = BoundedBytes::read(
-        std::io::Read::by_ref(&mut stdout),
-        SETUP_RESULT_STDOUT_LIMIT,
-    );
-    let status = match child.wait() {
+    // the preview line and any human progress precede it. Both pipes stay
+    // drained to EOF so the child can never block, then classify the tail.
+    let status = match drain_join_output(
+        &mut child,
+        &mut stdout_pipe,
+        &mut stderr_pipe,
+        &mut capture,
+        total_timeout,
+        cancel,
+    ) {
         Ok(status) => status,
         Err(error) => {
-            let _ = stderr_thread.join();
-            return canceled_failure(false, &format!("wait for secure workspace join: {error}"));
+            let canceled = matches!(&error, JoinDrainError::Canceled);
+            stop_child(&mut child);
+            return canceled_failure(canceled, &join_drain_message(error, "finish"));
         }
     };
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let tail = BoundedBytes {
+        bytes: capture.stdout.bytes[line_end + 1..].to_vec(),
+        truncated: capture.stdout.truncated,
+    };
     if let Some(result) = last_setup_result_line(&tail) {
         return JoinOutcome {
             canceled: false,
             result,
         };
     }
-    let detail = stderr_detail(&stderr).unwrap_or_else(|| {
+    let detail = stderr_detail(&capture.stderr).unwrap_or_else(|| {
         if status.success() {
             "secure workspace join returned no typed setup result".to_string()
         } else {
@@ -1289,6 +1334,162 @@ fn join_workspace_interactive(path: &Path, pairing_code: Zeroizing<String>) -> J
         }
     });
     canceled_failure(false, &truncate_error(&detail))
+}
+
+struct JoinCapture {
+    stdout: BoundedBytes,
+    stderr: BoundedBytes,
+    stdout_done: bool,
+    stderr_done: bool,
+}
+
+impl JoinCapture {
+    fn new() -> Self {
+        Self {
+            stdout: BoundedBytes::default(),
+            stderr: BoundedBytes::default(),
+            stdout_done: false,
+            stderr_done: false,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        stdout: &mut impl CapturePipe,
+        stderr: &mut impl CapturePipe,
+    ) -> std::io::Result<()> {
+        if !self.stdout_done {
+            self.stdout_done = drain_capture_pipe(stdout, &mut self.stdout, JOIN_STDOUT_LIMIT)?;
+        }
+        if !self.stderr_done {
+            self.stderr_done = drain_capture_pipe(stderr, &mut self.stderr, DEFAULT_STDERR_LIMIT)?;
+        }
+        Ok(())
+    }
+
+    fn is_done(&self) -> bool {
+        self.stdout_done && self.stderr_done
+    }
+
+    fn preview_line_end(&self) -> Option<usize> {
+        self.stdout.bytes.iter().position(|byte| *byte == b'\n')
+    }
+}
+
+enum JoinDrainError {
+    Io(String),
+    TimedOut,
+    Canceled,
+    Ended,
+    PreviewOverLimit,
+}
+
+fn join_drain_message(error: JoinDrainError, phase: &str) -> String {
+    match error {
+        JoinDrainError::Io(error) => {
+            format!("read secure join output while waiting to {phase}: {error}")
+        }
+        JoinDrainError::TimedOut => {
+            "FeanorFS did not finish the secure workspace join in time and was stopped.".into()
+        }
+        JoinDrainError::Canceled => {
+            "Join canceled. No FeanorFS setup or workspace files were changed.".into()
+        }
+        JoinDrainError::Ended => "FeanorFS ended before the safe join preview was ready.".into(),
+        JoinDrainError::PreviewOverLimit => {
+            "FeanorFS returned an oversized safe join preview.".into()
+        }
+    }
+}
+
+fn wait_for_join_preview(
+    child: &mut Child,
+    stdout: &mut impl CapturePipe,
+    stderr: &mut impl CapturePipe,
+    capture: &mut JoinCapture,
+    timeout: Duration,
+    cancel: Option<&Receiver<()>>,
+) -> Result<(), JoinDrainError> {
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drain_deadline = None;
+    loop {
+        capture
+            .poll(stdout, stderr)
+            .map_err(|error| JoinDrainError::Io(format!("{error}")))?;
+        if let Some(end) = capture.preview_line_end() {
+            return if end > JOIN_PREVIEW_LIMIT {
+                Err(JoinDrainError::PreviewOverLimit)
+            } else {
+                Ok(())
+            };
+        }
+        if capture.stdout.bytes.len() > JOIN_PREVIEW_LIMIT || capture.stdout.truncated {
+            return Err(JoinDrainError::PreviewOverLimit);
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+                    drain_deadline = Some(Instant::now() + JOIN_POST_EXIT_DRAIN);
+                }
+                Ok(None) => {}
+                Err(error) => return Err(JoinDrainError::Io(format!("{error}"))),
+            }
+        }
+        if status.is_some() && capture.stdout_done {
+            return Err(JoinDrainError::Ended);
+        }
+        if cancel.is_some_and(|cancel| cancel.try_recv().is_ok()) {
+            return Err(JoinDrainError::Canceled);
+        }
+        let now = Instant::now();
+        if now >= deadline || drain_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(JoinDrainError::TimedOut);
+        }
+        std::thread::sleep(JOIN_POLL_INTERVAL);
+    }
+}
+
+fn drain_join_output(
+    child: &mut Child,
+    stdout: &mut impl CapturePipe,
+    stderr: &mut impl CapturePipe,
+    capture: &mut JoinCapture,
+    timeout: Duration,
+    cancel: Option<&Receiver<()>>,
+) -> Result<std::process::ExitStatus, JoinDrainError> {
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drain_deadline = None;
+    loop {
+        capture
+            .poll(stdout, stderr)
+            .map_err(|error| JoinDrainError::Io(format!("{error}")))?;
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+                    drain_deadline = Some(Instant::now() + JOIN_POST_EXIT_DRAIN);
+                }
+                Ok(None) => {}
+                Err(error) => return Err(JoinDrainError::Io(format!("{error}"))),
+            }
+        }
+        if let Some(exited) = status {
+            if capture.is_done() {
+                return Ok(exited);
+            }
+        }
+        if cancel.is_some_and(|cancel| cancel.try_recv().is_ok()) {
+            return Err(JoinDrainError::Canceled);
+        }
+        let now = Instant::now();
+        if now >= deadline || drain_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(JoinDrainError::TimedOut);
+        }
+        std::thread::sleep(JOIN_POLL_INTERVAL);
+    }
 }
 
 fn join_confirmation_copy(preview: &JoinPreview) -> String {
@@ -2063,6 +2264,111 @@ mod tests {
 
         assert!(saw_ready);
         assert_eq!(done, Some((false, true, None)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const JOIN_PREVIEW_JSON: &str = r#"{"event":"join_preview","preview":{"local_only":{"count":0,"examples":[]},"remote_only":{"count":0,"examples":[]},"same":{"count":0,"examples":[]},"conflicts":{"count":0,"examples":[]},"large_files":{"count":0,"examples":[]},"ignore_policy_known":true,"ignore_policy_differs":false}}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn join_drains_both_pipes_and_parses_typed_tail_after_large_output() {
+        let root = fake_cli_dir("join-drain");
+        let script = root.join("fake-feanorfs");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nIFS= read -r _code\nprintf '%s\\n' '{preview}'\nIFS= read -r confirm\n[ \"$confirm\" = CONFIRM ] || exit 1\nhead -c 100000 /dev/zero | tr '\\0' 'x'\nhead -c 100000 /dev/zero | tr '\\0' 'e' >&2\nprintf '\\n%s\\n' '{{\"stage\":\"initial_sync\",\"committed\":{{\"workspace_configured\":true,\"initial_sync_completed\":true,\"background_service_installed\":false,\"tray_registered\":false}},\"retryable\":true,\"recovery\":\"retry_start\",\"detail\":\"joined\"}}'\n",
+                preview = JOIN_PREVIEW_JSON
+            ),
+        );
+
+        let started = Instant::now();
+        let outcome = join_workspace_interactive_with(
+            &root,
+            Zeroizing::new("fnp1-test-capability".to_string()),
+            script.to_str().unwrap(),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "both pipes must drain without blocking"
+        );
+        assert!(!outcome.canceled);
+        assert_eq!(outcome.result.stage, SetupStage::InitialSync);
+        assert_eq!(outcome.result.detail.as_deref(), Some("joined"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_cancellation_stops_a_child_that_never_previews() {
+        let root = fake_cli_dir("join-cancel");
+        let script = root.join("fake-feanorfs");
+        write_executable_script(
+            &script,
+            "#!/bin/sh\nIFS= read -r _code\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+        );
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        cancel_tx.send(()).unwrap();
+
+        let started = Instant::now();
+        let outcome = join_workspace_interactive_with(
+            &root,
+            Zeroizing::new("fnp1-test-capability".to_string()),
+            script.to_str().unwrap(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Some(&cancel_rx),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation must stop the child instead of blocking on a pipe"
+        );
+        assert!(outcome.canceled);
+        assert!(outcome
+            .result
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("canceled"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_timeout_stops_a_child_holding_both_pipes() {
+        let root = fake_cli_dir("join-timeout");
+        let script = root.join("fake-feanorfs");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nIFS= read -r _code\nprintf '%s\\n' '{preview}'\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+                preview = JOIN_PREVIEW_JSON
+            ),
+        );
+
+        let started = Instant::now();
+        let outcome = join_workspace_interactive_with(
+            &root,
+            Zeroizing::new("fnp1-test-capability".to_string()),
+            script.to_str().unwrap(),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+            None,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timeout must stop the child instead of blocking on a pipe"
+        );
+        assert!(!outcome.canceled);
+        assert!(outcome
+            .result
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("did not finish"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

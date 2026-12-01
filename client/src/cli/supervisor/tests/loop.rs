@@ -525,6 +525,30 @@ fn pending_orphan_status_preserves_process_identity_and_start_time() {
 }
 
 #[test]
+fn tls_leaf_stamp_tracks_a_refreshed_server_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls = dir.path().join("tls");
+    std::fs::create_dir_all(&tls).unwrap();
+    assert_eq!(
+        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()),
+        None
+    );
+
+    let leaf = tls.join("server-cert.pem");
+    std::fs::write(&leaf, b"first-leaf").unwrap();
+    let first =
+        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()).expect("leaf stamp after refresh");
+
+    // Even when the filesystem timestamp quantum collapses both writes into
+    // one mtime, the size component still proves the leaf changed and the
+    // supervisor restarts the hub worker.
+    std::fs::write(&leaf, b"second-leaf-with-more-bytes").unwrap();
+    let second =
+        super::super::r#loop::hub_tls_leaf_stamp_at(dir.path()).expect("leaf stamp after replace");
+    assert_ne!(first, second);
+}
+
+#[test]
 fn supervisor_lock_is_exclusive_and_reusable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("supervisor.lock");

@@ -110,40 +110,35 @@ before editing; false positives and compatibility constraints need evidence.
   cleanup-only. All five migration integration tests passed locally.
 - [ ] Complete contract/reducer review and compatibility handling. Two reducer
   test compile errors repaired and independently reviewed. Resolution producer
-  now hashes the 32-hex job ID before recording verification input digests;
-  all 35 resolution tests pass. Older persisted evidence containing raw job
-  IDs still requires explicit compatibility handling before release.
+  now hashes the 32-hex job ID before recording verification input digests, and
+  `ResolutionStore::load`/submit/answer normalize legacy raw 32-hex `job_id`
+  evidence before validation (regression tests pass for both modern and legacy
+  records; broader contract release review remains open).
 - [ ] Complete transport/embedded-hub fixes after interrupted agent execution.
 - [ ] Finish independent review and native Windows cleanup/verification for
-  bounded tray capture; separate interactive join pipes remain unfixed.
-  `CapturedCommand` now polls both streams without reader threads and bounds
+  bounded tray capture; interactive join pipes now also share the non-blocking
+  bounded `JoinCapture` poller (70/70 tray tests pass locally).
+  `CapturedCommand` polls both streams without reader threads and bounds
   post-exit draining; Unix retains process-group termination, while Windows
-  stops only the direct child. Main session reported successful
-  `cargo check -p feanorfs-tray --locked --offline` and
-  `cargo test -p feanorfs-tray --locked --offline`: 67/67 tests passed,
-  including inherited-pipe timeout, cancellation, and over-limit coverage.
-  Exact inherited-pipe regression passes in 0.17 s; an isolated reproduction
-  of the old join ordering fails after 4.02 s (not a full old-revision run).
-  Tray/common Clippy pass with warnings denied; all 181 common tests pass.
-  The two equivalent common size-guard rewrites received independent approval.
-  No native Windows runtime verification is claimed.
+  stops only the direct child. All 173+ common unit tests pass and common/tray
+  Clippy pass with warnings denied. No native Windows runtime verification is
+  claimed.
 - [ ] Revalidate/fix staged desktop release evidence ordering, Windows checkout,
   unsigned release provenance/overwrite policy, and installer PATH removal.
   Zig example finding is resolved: sentinel-terminated fopen path; checked
   fputs/fclose before land. Independent review approved; Zig 0.16 build and
   isolated local-hub run verified exact task.txt bytes and zig1 cleanup.
 - [ ] Run final formatting, Clippy, cross-crate tests, independent review, and
-  DOX pass. Latest agent-core unit run: 432 passed, 0 failed, 5 ignored;
-  migration integration subset: 5 passed. Mesh compiler warnings remain.
-  Server follow-up review still identifies GC cancellation ownership,
-  metadata-bearing GC logs, and timing-dependent waiter tests; its repair
-  agent was cancelled. Cross-crate and platform acceptance remain pending.
-  Do not treat these focused green runs as final acceptance.
-- [ ] Refresh the supervised hub after a TLS leaf change (minor, accepted,
-  from review S18): `start --host` updates the leaf in-process, but the
-  supervisor watches only `relay.json`/`listen-port`, so raw-IP clients can
-  fail until a natural restart. Also `refresh_installation` still reports the
-  tray Running after the user quits it because the supervisor job is up.
+  platform acceptance. Server GC cooperative `watch` shutdown, aggregate-only
+  GC logs, and deterministic `waiting_count()` waiter sync landed (95 server
+  lib + 4 integration tests pass). Mesh compiler warnings and cross-platform /
+  native CI acceptance remain pending; do not treat local macOS runs as final
+  cross-platform release proof.
+- [x] Refresh the supervised hub after a TLS leaf change (minor, accepted,
+  from review S18): supervisor now watches `tls/server-cert.pem`
+  (`HubTlsLeafStamp`) alongside `relay.json`/`listen-port`, and `refresh_installation`
+  / `service status` report real tray state (`tray_state_at` / `tray_is_running`)
+  rather than supervisor job liveness.
 
 Done when every confirmed finding has executable acceptance evidence or an
 explicit compatibility/platform blocker. Native Windows, Wayland, signing,

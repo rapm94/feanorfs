@@ -7,8 +7,8 @@
 //! or malformed profiles stay ordinary message text.
 
 use crate::{
-    is_valid_agent_name, is_valid_capability, is_valid_hash, is_valid_scope_entry,
-    AGENT_MESSAGE_MAX_BODY_BYTES,
+    is_safe_rel_path, is_valid_agent_name, is_valid_capability, is_valid_hash,
+    is_valid_scope_entry, AGENT_MESSAGE_MAX_BODY_BYTES,
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -226,6 +226,29 @@ fn validate_service_scope(scope: &[String]) -> Result<()> {
     ensure!(
         total <= FLEET_MAX_SERVICE_SCOPE_BYTES,
         "service scope exceeds {FLEET_MAX_SERVICE_SCOPE_BYTES} aggregate bytes"
+    );
+    Ok(())
+}
+
+/// Validates a set of canonical workspace-relative paths carried by a
+/// presence heartbeat or flow-signal profile.
+fn validate_presence_paths(paths: &[String]) -> Result<()> {
+    ensure_sorted_unique(paths, "presence paths", FLEET_MAX_SERVICE_SCOPE)?;
+    let mut total = 0usize;
+    for entry in paths {
+        ensure!(
+            is_safe_rel_path(entry),
+            "presence path {entry:?} is not a canonical workspace-relative path"
+        );
+        ensure!(
+            entry.len() <= FLEET_MAX_SERVICE_PATH_BYTES,
+            "presence path {entry:?} exceeds {FLEET_MAX_SERVICE_PATH_BYTES} bytes"
+        );
+        total = total.saturating_add(entry.len());
+    }
+    ensure!(
+        total <= FLEET_MAX_SERVICE_SCOPE_BYTES,
+        "presence paths exceed {FLEET_MAX_SERVICE_SCOPE_BYTES} aggregate bytes"
     );
     Ok(())
 }
@@ -449,6 +472,9 @@ pub struct PresenceEntry {
     pub workspace: String,
     pub heartbeat_ms: i64,
     pub ttl_ms: i64,
+    /// Canonical workspace-relative paths this alias is touching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 impl PresenceEntry {
@@ -508,6 +534,7 @@ pub fn validate_presence_snapshot(snapshot: &PresenceSnapshot) -> Result<()> {
             (FLEET_MIN_PRESENCE_TTL_MS..=FLEET_MAX_PRESENCE_TTL_MS).contains(&entry.ttl_ms),
             "presence ttl_ms must be between {FLEET_MIN_PRESENCE_TTL_MS} and {FLEET_MAX_PRESENCE_TTL_MS}"
         );
+        validate_presence_paths(&entry.paths)?;
         ensure!(
             pairs.insert((entry.alias.as_str(), entry.workspace.as_str())),
             "presence snapshot contains duplicate alias/workspace pair"
@@ -547,6 +574,9 @@ pub struct FlowSignalProfile {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<i64>,
+    /// Canonical workspace-relative paths a presence heartbeat covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 /// Validates one flow-signal profile against its kind-specific shape.
@@ -584,6 +614,10 @@ pub fn validate_flow_signal(profile: &FlowSignalProfile) -> Result<()> {
                 profile.ttl_ms.is_none(),
                 "notify must not carry a presence ttl"
             );
+            ensure!(
+                profile.paths.is_empty(),
+                "notify must not carry presence paths"
+            );
         }
         FlowSignalKind::Ask => {
             ensure!(profile.topic.is_some(), "ask requires a topic");
@@ -592,6 +626,10 @@ pub fn validate_flow_signal(profile: &FlowSignalProfile) -> Result<()> {
                 profile.ttl_ms.is_none(),
                 "ask must not carry a presence ttl"
             );
+            ensure!(
+                profile.paths.is_empty(),
+                "ask must not carry presence paths"
+            );
         }
         FlowSignalKind::Answer => {
             ensure!(profile.topic.is_some(), "answer requires a topic");
@@ -599,6 +637,10 @@ pub fn validate_flow_signal(profile: &FlowSignalProfile) -> Result<()> {
             ensure!(
                 profile.ttl_ms.is_none(),
                 "answer must not carry a presence ttl"
+            );
+            ensure!(
+                profile.paths.is_empty(),
+                "answer must not carry presence paths"
             );
         }
         FlowSignalKind::Presence => {
@@ -615,6 +657,7 @@ pub fn validate_flow_signal(profile: &FlowSignalProfile) -> Result<()> {
                     && profile.about_snapshot.is_none(),
                 "presence must not carry topic, detail, or about_snapshot"
             );
+            validate_presence_paths(&profile.paths)?;
         }
     }
     Ok(())
@@ -670,6 +713,7 @@ mod tests {
             about_snapshot: Some("a".repeat(64)),
             detail: Some("build finished".to_string()),
             ttl_ms: None,
+            paths: Vec::new(),
         }
     }
 
@@ -682,6 +726,7 @@ mod tests {
             about_snapshot: None,
             detail: Some("who owns src/main.rs?".to_string()),
             ttl_ms: None,
+            paths: Vec::new(),
         }
     }
 
@@ -694,6 +739,7 @@ mod tests {
             about_snapshot: None,
             detail: Some("worker owns it".to_string()),
             ttl_ms: None,
+            paths: Vec::new(),
         }
     }
 
@@ -706,6 +752,7 @@ mod tests {
             about_snapshot: None,
             detail: None,
             ttl_ms: Some(FLEET_DEFAULT_PRESENCE_TTL_MS),
+            paths: Vec::new(),
         }
     }
 
@@ -1002,6 +1049,7 @@ mod tests {
             workspace: workspace.to_string(),
             heartbeat_ms,
             ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+            paths: Vec::new(),
         }
     }
 
@@ -1046,5 +1094,112 @@ mod tests {
             entries: vec![bad_ttl],
         })
         .is_err());
+    }
+
+    fn presence_entry_with_paths(
+        alias: &str,
+        workspace: &str,
+        heartbeat_ms: i64,
+        paths: &[&str],
+    ) -> PresenceEntry {
+        let mut entry = presence_entry(alias, workspace, heartbeat_ms);
+        entry.paths = paths.iter().map(|path| (*path).to_string()).collect();
+        entry
+    }
+
+    #[test]
+    fn presence_paths_roundtrip_and_omit_empty() {
+        let mut profile = presence();
+        profile.paths = vec!["src/lib.rs".to_string(), "src/main.rs".to_string()];
+        let encoded = encode_flow_signal(&profile).unwrap();
+        assert_eq!(parse_flow_signal(&encoded), Some(profile));
+
+        let entry =
+            presence_entry_with_paths("alpha", "fsw1-a", 1_000, &["src/lib.rs", "src/main.rs"]);
+        let snapshot = PresenceSnapshot {
+            entries: vec![entry],
+        };
+        assert!(validate_presence_snapshot(&snapshot).is_ok());
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let reparsed: PresenceSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(reparsed, snapshot);
+
+        // Old JSON without "paths" deserializes to an empty list and empty
+        // lists are omitted again on encode.
+        let old: PresenceEntry = serde_json::from_str(
+            r#"{"alias":"alpha","workspace":"fsw1-a","heartbeat_ms":1,"ttl_ms":60000}"#,
+        )
+        .unwrap();
+        assert!(old.paths.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("paths"));
+        let old_profile: FlowSignalProfile = serde_json::from_str(
+            r#"{"kind":"presence","alias":"worker","workspace":"fsw1-abc","ttl_ms":60000}"#,
+        )
+        .unwrap();
+        assert!(old_profile.paths.is_empty());
+        let legacy = parse_flow_signal(
+            r#"fflow1:{"kind":"presence","alias":"worker","workspace":"fsw1-abc","ttl_ms":60000}"#,
+        )
+        .expect("legacy presence without paths must still parse");
+        assert!(legacy.paths.is_empty());
+    }
+
+    #[test]
+    fn presence_paths_reject_non_presence_kinds() {
+        for mut profile in [notify(), ask(), answer()] {
+            profile.paths = vec!["src/main.rs".to_string()];
+            assert!(encode_flow_signal(&profile).is_err());
+        }
+    }
+
+    #[test]
+    fn presence_paths_reject_bad_shapes_and_bounds() {
+        let oversized_entry = vec!["a".repeat(250); 5].join("/");
+        assert!(oversized_entry.len() > FLEET_MAX_SERVICE_PATH_BYTES);
+        let aggregate = (b'a'..=b'e')
+            .map(|letter| {
+                let component = format!("{}{}", letter as char, "x".repeat(248));
+                vec![component; 4].join("/")
+            })
+            .collect::<Vec<_>>();
+        assert!(aggregate
+            .iter()
+            .all(|path| path.len() <= FLEET_MAX_SERVICE_PATH_BYTES));
+        assert!(aggregate.iter().map(String::len).sum::<usize>() > FLEET_MAX_SERVICE_SCOPE_BYTES);
+
+        let bad_sets: Vec<Vec<String>> = vec![
+            // Unsorted.
+            vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
+            // Duplicate.
+            vec!["src/main.rs".to_string(), "src/main.rs".to_string()],
+            // Unsafe spellings.
+            vec!["../escape".to_string()],
+            vec!["/absolute".to_string()],
+            vec!["src/*.rs".to_string()],
+            // Per-entry byte bound.
+            vec![oversized_entry],
+            // Aggregate byte bound.
+            aggregate,
+            // Entry count bound.
+            (0..=FLEET_MAX_SERVICE_SCOPE)
+                .map(|index| format!("p{index:03}"))
+                .collect(),
+        ];
+        for paths in bad_sets {
+            let mut profile = presence();
+            profile.paths = paths.clone();
+            assert!(encode_flow_signal(&profile).is_err(), "{paths:?}");
+            let entry = PresenceEntry {
+                alias: "alpha".to_string(),
+                workspace: "fsw1-a".to_string(),
+                heartbeat_ms: 1_000,
+                ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+                paths,
+            };
+            assert!(validate_presence_snapshot(&PresenceSnapshot {
+                entries: vec![entry],
+            })
+            .is_err());
+        }
     }
 }

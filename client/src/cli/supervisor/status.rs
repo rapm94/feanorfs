@@ -256,6 +256,15 @@ pub(super) fn status_supervisor_alive(status: &SupervisorStatus) -> bool {
     alive
 }
 
+impl SupervisorStatus {
+    /// True only while this supervisor and the exact tray child it launched
+    /// are both alive. A supervisor job that stays up after the user quits the
+    /// tray is not tray liveness.
+    pub(crate) fn tray_is_running(&self) -> bool {
+        component_is_running(self, &self.tray)
+    }
+}
+
 /// A child counts as running only when the reporting supervisor and the exact
 /// recorded child process instances are both alive.
 pub(super) fn child_is_running(status: &SupervisorStatus, key: &str) -> bool {

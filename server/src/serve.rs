@@ -130,26 +130,25 @@ impl GcDurations {
 }
 
 // Also abort on cancellation of the enclosing server future. Normal returns
-// additionally await termination before releasing the hub runtime guard.
-struct GcTask(tokio::task::JoinHandle<()>);
+// send a cooperative shutdown and await termination before releasing the hub
+// runtime guard, so no batch is abandoned mid-sweep.
+struct GcTask {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
 
 impl GcTask {
-    fn spawn(
-        runtime: std::sync::Arc<crate::HubRuntimeGuard>,
-        work: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Self {
-        Self(tokio::spawn(async move {
-            // Aborting a task is a request, not proof that it has stopped.
-            // Retain runtime ownership inside the worker until it really exits.
-            let _runtime = runtime;
-            work.await;
-        }))
+    async fn shutdown(mut self) {
+        let _ = self.shutdown.send(true);
+        // Aborting a task is a request, not proof that it has stopped.
+        // Retain runtime ownership inside the worker until it really exits.
+        let _ = (&mut self.handle).await;
     }
 }
 
 impl Drop for GcTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.handle.abort();
     }
 }
 
@@ -449,10 +448,24 @@ pub async fn run_http_server_guarded(
         let snapshot_retention = durations.snapshot_retention;
         let snapshot_keep_last = opts.snapshot_keep_last;
         let interval = Duration::from_secs(opts.gc_interval_secs);
-        Some(GcTask::spawn(runtime.clone(), async move {
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            // Retain runtime ownership inside the worker until it really exits.
+            let _runtime = runtime;
             loop {
-                tokio::time::sleep(interval).await;
-                match crate::gc::run_gc(
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                match crate::gc::run_gc_with_shutdown(
                     &db,
                     &data_dir,
                     grace,
@@ -460,27 +473,26 @@ pub async fn run_http_server_guarded(
                     snapshot_retention,
                     snapshot_keep_last,
                     &publication_lock,
+                    Some(&mut shutdown_rx),
                 )
                 .await
                 {
-                    Ok(s) => tracing::info!(
-                        "GC: deleted {} blobs ({} bytes), purged {} tombstones",
-                        s.blobs_deleted,
-                        s.bytes_freed,
-                        s.tombstones_purged
-                    ),
-                    Err(e) => tracing::error!("GC failed: {e}"),
+                    Ok(s) => tracing::info!("{}", crate::gc::summary(&s)),
+                    Err(_) => tracing::error!("{}", crate::gc::FAILURE_LOG),
+                }
+                if *shutdown_rx.borrow() {
+                    break;
                 }
             }
-        }))
+        });
+        Some(GcTask { shutdown, handle })
     } else {
         None
     };
 
     let result = server.await;
-    if let Some(mut task) = gc_task {
-        task.0.abort();
-        let _ = (&mut task.0).await;
+    if let Some(task) = gc_task {
+        task.shutdown().await;
     }
     result.map_err(Into::into)
 }
@@ -626,17 +638,43 @@ mod tests {
     async fn dropping_gc_task_aborts_background_work() {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = GcTask(tokio::spawn(async move {
-            let _done = done_tx;
-            ready_tx.send(()).unwrap();
-            std::future::pending::<()>().await;
-        }));
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = GcTask {
+            shutdown,
+            handle: tokio::spawn(async move {
+                let _done = done_tx;
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }),
+        };
         ready_rx.await.unwrap();
         drop(task);
         assert!(tokio::time::timeout(Duration::from_secs(2), done_rx)
             .await
             .unwrap()
             .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gc_task_cooperative_shutdown_drains_before_releasing_runtime() {
+        let data = tempfile::tempdir().unwrap();
+        let runtime = std::sync::Arc::new(crate::acquire_hub_runtime(data.path()).unwrap());
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = GcTask {
+            shutdown,
+            handle: tokio::spawn(async move {
+                let _runtime = runtime;
+                started_tx.send(()).unwrap();
+                let _ = shutdown_rx.changed().await;
+                let _done = done_tx;
+            }),
+        };
+        started_rx.await.unwrap();
+        task.shutdown().await;
+        assert!(done_rx.await.is_err(), "worker must run to completion");
+        assert!(crate::acquire_hub_runtime(data.path()).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -647,29 +685,35 @@ mod tests {
         let worker_publication = publication.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let task = GcTask::spawn(runtime.clone(), async move {
-            let _publication = worker_publication.write().await;
-            entered_tx.send(()).unwrap();
-            // Model the non-yielding unlink critical section. A finite receive
-            // avoids wedging test shutdown even if an assertion fails.
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            std::future::pending::<()>().await;
-        });
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = GcTask {
+            shutdown,
+            handle: tokio::spawn(async move {
+                let _runtime = runtime;
+                let _publication = worker_publication.write().await;
+                entered_tx.send(()).unwrap();
+                // Model the non-yielding unlink critical section. A finite receive
+                // avoids wedging test shutdown even if an assertion fails.
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::future::pending::<()>().await;
+            }),
+        };
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
             .await
             .unwrap()
             .unwrap();
         let mut task = task;
-        task.0.abort();
-        drop(runtime);
+        task.handle.abort();
         let runtime_still_locked = crate::acquire_hub_runtime(data.path()).is_err();
         let publication_still_locked = publication.try_read().is_err();
         release_tx.send(()).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(2), &mut task.0)
-            .await
-            .unwrap()
-            .unwrap_err()
-            .is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut task.handle)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
         assert!(
             runtime_still_locked,
             "runtime lock released before GC critical section ended"

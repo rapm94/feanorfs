@@ -47,27 +47,17 @@ impl ClientDb {
 
     pub async fn upsert_cache_entry(&self, entry: &CacheEntry) -> Result<()> {
         let stored = cache_to_v1(entry)?;
-        self.state.with_write(|state| {
-            state.local_files.insert(entry.path.clone(), stored);
-            Ok(())
-        })
+        self.state
+            .append_cache_delta(&[(entry.path.clone(), stored)], &[])
     }
 
     pub async fn delete_cache_entry(&self, path: &str) -> Result<()> {
-        let path = path.to_string();
-        self.state.with_write(|state| {
-            state.local_files.remove(&path);
-            Ok(())
-        })
+        self.state
+            .append_cache_delta(&[], std::slice::from_ref(&path.to_string()))
     }
 
     pub async fn delete_cache_entries(&self, paths: &[String]) -> Result<()> {
-        self.state.with_write(|state| {
-            for path in paths {
-                state.local_files.remove(path);
-            }
-            Ok(())
-        })
+        self.state.append_cache_delta(&[], paths)
     }
 
     pub async fn set_deleted_at(&self, path: &str, deleted_at: i64) -> Result<()> {
@@ -110,14 +100,7 @@ impl ClientDb {
     }
 
     pub async fn bulk_upsert_cache_entries(&self, entries: &[CacheEntry]) -> Result<()> {
-        self.state.with_write(|state| {
-            for entry in entries {
-                state
-                    .local_files
-                    .insert(entry.path.clone(), cache_to_v1(entry)?);
-            }
-            Ok(())
-        })
+        self.state.append_cache_delta(&cache_upserts(entries)?, &[])
     }
 
     pub(crate) async fn apply_cache_changes(
@@ -125,17 +108,8 @@ impl ClientDb {
         upserts: &[CacheEntry],
         deletes: &[String],
     ) -> Result<()> {
-        self.state.with_write(|state| {
-            for path in deletes {
-                state.local_files.remove(path);
-            }
-            for entry in upserts {
-                state
-                    .local_files
-                    .insert(entry.path.clone(), cache_to_v1(entry)?);
-            }
-            Ok(())
-        })
+        self.state
+            .append_cache_delta(&cache_upserts(upserts)?, deletes)
     }
 
     pub async fn drop_legacy_snapshot_tables(&self) -> Result<()> {
@@ -295,6 +269,13 @@ impl ClientDb {
             })
         })
     }
+}
+
+fn cache_upserts(entries: &[CacheEntry]) -> Result<Vec<(String, CacheEntryV1)>> {
+    entries
+        .iter()
+        .map(|entry| Ok((entry.path.clone(), cache_to_v1(entry)?)))
+        .collect()
 }
 
 fn cache_to_v1(entry: &CacheEntry) -> Result<CacheEntryV1> {

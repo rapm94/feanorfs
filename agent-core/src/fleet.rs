@@ -15,7 +15,7 @@ use feanorfs_common::{
     PresenceEntry, PresenceSnapshot, FLEET_MAX_PEERS, FLEET_MAX_PEER_EVENTS,
 };
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -290,6 +290,44 @@ pub fn check_presence_overlap(state_dir: &Path, now_ms: i64) -> Result<Vec<Strin
         .collect())
 }
 
+/// One workspace-relative path claimed by two or more live aliases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathPresenceOverlap {
+    pub workspace: String,
+    pub path: String,
+    pub aliases: Vec<String>,
+}
+
+/// Returns every `(workspace, path)` claimed by two or more aliases whose
+/// presence is still live at `now_ms`, sorted by workspace and path with
+/// sorted aliases.
+///
+/// # Errors
+/// Returns an error for an unreadable, malformed, or out-of-bounds snapshot.
+pub fn check_path_presence_overlap(
+    state_dir: &Path,
+    now_ms: i64,
+) -> Result<Vec<PathPresenceOverlap>> {
+    let mut claims: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for entry in active_presence(state_dir, now_ms)? {
+        for path in &entry.paths {
+            claims
+                .entry((entry.workspace.clone(), path.clone()))
+                .or_default()
+                .insert(entry.alias.clone());
+        }
+    }
+    Ok(claims
+        .into_iter()
+        .filter(|(_, aliases)| aliases.len() > 1)
+        .map(|((workspace, path), aliases)| PathPresenceOverlap {
+            workspace,
+            path,
+            aliases: aliases.into_iter().collect(),
+        })
+        .collect())
+}
+
 /// Stores one peer secret and updates the peer's opaque credential reference.
 ///
 /// The secret is written to the OS credential store when available and to the
@@ -429,7 +467,19 @@ mod tests {
             workspace: workspace.to_string(),
             heartbeat_ms,
             ttl_ms: FLEET_DEFAULT_PRESENCE_TTL_MS,
+            paths: Vec::new(),
         }
+    }
+
+    fn presence_with_paths(
+        alias: &str,
+        workspace: &str,
+        heartbeat_ms: i64,
+        paths: &[&str],
+    ) -> PresenceEntry {
+        let mut entry = presence(alias, workspace, heartbeat_ms);
+        entry.paths = paths.iter().map(|path| (*path).to_string()).collect();
+        entry
     }
 
     #[test]
@@ -558,5 +608,116 @@ mod tests {
             update_presence(dir.path(), presence("beta", "fsw1-a", later), later).unwrap();
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.entries[0].alias, "beta");
+    }
+
+    #[test]
+    fn path_presence_overlap_lists_only_shared_live_paths() {
+        let dir = store();
+        let now = 1_000;
+        update_presence(
+            dir.path(),
+            presence_with_paths("alpha", "fsw1-a", now, &["src/a.rs", "src/b.rs"]),
+            now,
+        )
+        .unwrap();
+        update_presence(
+            dir.path(),
+            presence_with_paths("beta", "fsw1-a", now, &["src/a.rs", "src/c.rs"]),
+            now,
+        )
+        .unwrap();
+        update_presence(
+            dir.path(),
+            presence_with_paths("gamma", "fsw1-a", now, &["src/b.rs"]),
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(
+            check_path_presence_overlap(dir.path(), now).unwrap(),
+            vec![
+                PathPresenceOverlap {
+                    workspace: "fsw1-a".to_string(),
+                    path: "src/a.rs".to_string(),
+                    aliases: vec!["alpha".to_string(), "beta".to_string()],
+                },
+                PathPresenceOverlap {
+                    workspace: "fsw1-a".to_string(),
+                    path: "src/b.rs".to_string(),
+                    aliases: vec!["alpha".to_string(), "gamma".to_string()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn path_presence_overlap_ignores_distinct_paths_and_workspaces() {
+        let dir = store();
+        let now = 1_000;
+        update_presence(
+            dir.path(),
+            presence_with_paths("alpha", "fsw1-a", now, &["src/a.rs"]),
+            now,
+        )
+        .unwrap();
+        // Same workspace, different path: no collision.
+        update_presence(
+            dir.path(),
+            presence_with_paths("beta", "fsw1-a", now, &["src/b.rs"]),
+            now,
+        )
+        .unwrap();
+        // Same path, different workspace: no collision.
+        update_presence(
+            dir.path(),
+            presence_with_paths("alpha", "fsw1-b", now, &["src/a.rs"]),
+            now,
+        )
+        .unwrap();
+        assert!(check_path_presence_overlap(dir.path(), now)
+            .unwrap()
+            .is_empty());
+
+        update_presence(
+            dir.path(),
+            presence_with_paths("beta", "fsw1-b", now, &["src/a.rs"]),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            check_path_presence_overlap(dir.path(), now).unwrap(),
+            vec![PathPresenceOverlap {
+                workspace: "fsw1-b".to_string(),
+                path: "src/a.rs".to_string(),
+                aliases: vec!["alpha".to_string(), "beta".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn path_presence_overlap_ignores_expired_entries() {
+        let dir = store();
+        let now = 1_000;
+        update_presence(
+            dir.path(),
+            presence_with_paths("alpha", "fsw1-a", now, &["src/a.rs"]),
+            now,
+        )
+        .unwrap();
+        update_presence(
+            dir.path(),
+            presence_with_paths("beta", "fsw1-a", now, &["src/a.rs"]),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            check_path_presence_overlap(dir.path(), now).unwrap().len(),
+            1
+        );
+
+        let expired_at = now + FLEET_DEFAULT_PRESENCE_TTL_MS;
+        assert!(check_path_presence_overlap(dir.path(), expired_at)
+            .unwrap()
+            .is_empty());
     }
 }

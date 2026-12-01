@@ -329,6 +329,18 @@ impl ResolutionStore {
                 "unsupported resolution store schema {}",
                 state.schema_version
             );
+            let mut state = state.clone();
+            for record in &mut state.jobs {
+                // Evidence persisted by older producers stored the raw 32-hex
+                // job id among `input_hashes`; current evidence stores
+                // `blake3(job_id)`. Normalize first so either spelling loads.
+                if let Some(result) = &mut record.result {
+                    normalize_result_evidence(result);
+                }
+                if let Some(answer) = &mut record.human_answer {
+                    normalize_answer_evidence(answer);
+                }
+            }
             // Fails closed on any corrupt or mixed-version record: a job or
             // stored result that no longer validates is never trusted.
             for record in &state.jobs {
@@ -358,7 +370,7 @@ impl ResolutionStore {
                     );
                 }
             }
-            Ok(state.clone())
+            Ok(state)
         })
     }
 
@@ -762,6 +774,8 @@ pub async fn submit_resolution_result(
 ) -> Result<ResolutionResult> {
     recover_uncertain_publications(ctx).await?;
     let _lock = SyncLock::acquire(ctx.base)?;
+    let mut result = result;
+    normalize_result_evidence(&mut result);
     validate_resolution_result(&result)?;
     ensure!(
         result.job_id == job_id,
@@ -785,7 +799,6 @@ pub async fn submit_resolution_result(
             && result.conflict_fingerprint == job.job.conflict_fingerprint,
         "result does not match the job's assignment/attempt/owner/fingerprint"
     );
-    let mut result = result;
     match result.outcome {
         ResolutionOutcome::CandidateReady => {
             let candidate = result
@@ -876,6 +889,36 @@ fn next_question_generation(state: &ResolutionStateFile, fingerprint: &str) -> u
         .max()
         .unwrap_or(0)
         .saturating_add(1)
+}
+
+/// Canonical evidence spelling for the job-id input: `blake3(job_id)`.
+fn job_id_input_hash(job_id: &str) -> String {
+    feanorfs_common::hash_bytes(job_id.as_bytes())
+}
+
+/// Rewrites the legacy spelling of one input hash. Evidence persisted before
+/// the canonical digest stored the raw 32-hex `job_id`; only that exact value
+/// is rewritten, so an unrelated 32-hex string still fails validation.
+fn normalize_legacy_input_hash(job_id: &str, input: &mut String) {
+    if input.len() == 32 && input == job_id {
+        *input = job_id_input_hash(job_id);
+    }
+}
+
+fn normalize_verification_input_hashes(job_id: &str, verification: &mut VerificationSummary) {
+    for input in &mut verification.input_hashes {
+        normalize_legacy_input_hash(job_id, input);
+    }
+}
+
+fn normalize_result_evidence(result: &mut ResolutionResult) {
+    normalize_verification_input_hashes(&result.job_id, &mut result.verification);
+}
+
+fn normalize_answer_evidence(answer: &mut HumanResolutionAnswer) {
+    if let Some(verification) = &mut answer.verification {
+        normalize_verification_input_hashes(&answer.job_id, verification);
+    }
 }
 
 /// Engine execution of the fixed inline verification policy for a
@@ -998,7 +1041,7 @@ fn inline_verify_candidate(
         policy_version: 1,
         tool_ref: None,
         input_hashes: vec![
-            feanorfs_common::hash_bytes(job.job_id.as_bytes()),
+            job_id_input_hash(&job.job_id),
             job.conflict_fingerprint.clone(),
         ],
         output_hash: Some(observed_hash),
@@ -1036,7 +1079,7 @@ fn inline_verify_no_candidate(
         policy_version: 1,
         tool_ref: None,
         input_hashes: vec![
-            feanorfs_common::hash_bytes(job.job_id.as_bytes()),
+            job_id_input_hash(&job.job_id),
             job.conflict_fingerprint.clone(),
         ],
         output_hash: None,
@@ -1886,6 +1929,8 @@ pub async fn answer_resolution(
 ) -> Result<HumanResolutionAnswer> {
     recover_uncertain_publications(ctx).await?;
     let _lock = SyncLock::acquire(ctx.base)?;
+    let mut answer = answer;
+    normalize_answer_evidence(&mut answer);
     validate_human_resolution_answer(&answer)?;
     let store = ResolutionStore::open(ctx.base)?;
     let job = store.load_job(&answer.job_id)?;
@@ -3463,6 +3508,125 @@ mod tests {
                 .downcast_ref::<StalePublication>()
                 .map(|stale| stale.kind),
             Some(ResolutionStaleKind::CandidateHashMismatch)
+        );
+    }
+
+    /// Persisted evidence must accept both spellings of the job-id input:
+    /// current records store `blake3(job_id)`, while older records stored the
+    /// raw 32-hex `job_id`. Both must validate and load.
+    #[tokio::test]
+    async fn persisted_result_evidence_accepts_legacy_raw_job_id() {
+        let h = setup().await;
+        let ctx = h.ctx();
+        let (_head, job) = prepared_job(&ctx, PATH).await;
+        write_candidate(&job, &ctx.state_dir().unwrap(), CANDIDATE);
+        submit_resolution_result(&ctx, &job.job_id, result_for(&job, CANDIDATE))
+            .await
+            .unwrap();
+
+        let canonical = hash_bytes(job.job_id.as_bytes());
+        let store = ResolutionStore::open(ctx.base).unwrap();
+        let modern = store.load().unwrap();
+        let record = modern
+            .jobs
+            .iter()
+            .find(|record| record.job.job_id == job.job_id)
+            .unwrap();
+        assert_eq!(
+            record.result.as_ref().unwrap().verification.input_hashes[0],
+            canonical
+        );
+
+        // Rewrite only the persisted evidence into the older spelling.
+        store
+            .update(|state| {
+                let record = state
+                    .jobs
+                    .iter_mut()
+                    .find(|record| record.job.job_id == job.job_id)
+                    .unwrap();
+                record.result.as_mut().unwrap().verification.input_hashes[0] = job.job_id.clone();
+                Ok(())
+            })
+            .unwrap();
+
+        let legacy = store.load().unwrap();
+        let record = legacy
+            .jobs
+            .iter()
+            .find(|record| record.job.job_id == job.job_id)
+            .unwrap();
+        assert_eq!(
+            record.result.as_ref().unwrap().verification.input_hashes[0],
+            canonical,
+            "legacy raw job-id evidence is normalized on load"
+        );
+    }
+
+    /// Legacy persisted human-answer evidence accepts the raw job-id spelling
+    /// too; the stored result keeps the canonical digest.
+    #[tokio::test]
+    async fn persisted_human_answer_evidence_accepts_legacy_raw_job_id() {
+        let h = setup().await;
+        let ctx = h.ctx();
+        let (_head, job) = prepared_job(&ctx, PATH).await;
+        submit_resolution_result(&ctx, &job.job_id, requires_human_result_for(&job))
+            .await
+            .unwrap();
+
+        let canonical = hash_bytes(job.job_id.as_bytes());
+        let store = ResolutionStore::open(ctx.base).unwrap();
+        let generation = store.load_job(&job.job_id).unwrap().question_generation;
+        let descriptor = put_resolution_candidate(&ctx, &job.job_id, CANDIDATE)
+            .await
+            .unwrap();
+        let mut answer = answer_for(&job, generation, HumanResolutionOption::SubmitCandidate);
+        answer.candidate = Some(descriptor);
+        answer.verification = Some(VerificationSummary {
+            status: VerificationStatus::Passed,
+            summary: "legacy resolver evidence".to_string(),
+            input_hashes: vec![job.job_id.clone(), job.conflict_fingerprint.clone()],
+            ..VerificationSummary::default()
+        });
+        answer_resolution(&ctx, answer).await.unwrap();
+
+        // Persist the older raw-job-id spelling and prove it still loads.
+        store
+            .update(|state| {
+                let record = state
+                    .jobs
+                    .iter_mut()
+                    .find(|record| record.job.job_id == job.job_id)
+                    .unwrap();
+                record
+                    .human_answer
+                    .as_mut()
+                    .unwrap()
+                    .verification
+                    .as_mut()
+                    .unwrap()
+                    .input_hashes[0] = job.job_id.clone();
+                Ok(())
+            })
+            .unwrap();
+
+        let loaded = store.load().unwrap();
+        let record = loaded
+            .jobs
+            .iter()
+            .find(|record| record.job.job_id == job.job_id)
+            .unwrap();
+        assert_eq!(
+            record
+                .human_answer
+                .as_ref()
+                .unwrap()
+                .verification
+                .as_ref()
+                .unwrap()
+                .input_hashes[0],
+            canonical,
+            "legacy raw job-id answer evidence is normalized on load"
         );
     }
 

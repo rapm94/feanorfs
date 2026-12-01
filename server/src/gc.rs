@@ -4,13 +4,37 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 #[derive(Debug, Default, Serialize)]
 pub struct GcStats {
     pub blobs_deleted: u64,
     pub tombstones_purged: u64,
     pub bytes_freed: u64,
+}
+
+/// Aggregate-only GC result text. GC logs never include workspace ids, blob
+/// hashes, file paths, or raw error details.
+pub(crate) fn summary(stats: &GcStats) -> String {
+    format!(
+        "GC: deleted {} blobs ({} bytes), purged {} tombstones",
+        stats.blobs_deleted, stats.bytes_freed, stats.tombstones_purged
+    )
+}
+
+/// Aggregate-only deletion warning; the underlying path/hash stays private.
+pub(crate) const ORPHAN_DELETE_WARNING: &str =
+    "failed to remove an orphan blob; it remains for the next GC pass";
+
+/// Aggregate-only failure text. The underlying error is deliberately omitted
+/// because it can name storage paths, workspace ids, or blob hashes.
+pub(crate) const FAILURE_LOG: &str =
+    "GC pass failed; no publication was affected and the next interval retries";
+
+fn is_cancelled(shutdown: &mut Option<&mut watch::Receiver<bool>>) -> bool {
+    shutdown
+        .as_deref()
+        .is_some_and(|receiver| *receiver.borrow())
 }
 
 fn retention_cutoff_ms(now_ms: i64, retention: Duration) -> i64 {
@@ -47,8 +71,8 @@ async fn sweep_blob_batch(
         // cancel the blocking syscall, which could then outlive the publication
         // and hub-runtime guards. This single synchronous syscall cannot be
         // detached by async cancellation. It may briefly block this worker.
-        if let Err(error) = std::fs::remove_file(&path) {
-            tracing::warn!(?error, "failed to remove orphan blob");
+        if std::fs::remove_file(&path).is_err() {
+            tracing::warn!("{ORPHAN_DELETE_WARNING}");
             continue;
         }
         stats.blobs_deleted += 1;
@@ -66,10 +90,44 @@ pub async fn run_gc(
     snapshot_keep_last: usize,
     publication_lock: &RwLock<()>,
 ) -> Result<GcStats> {
+    run_gc_with_shutdown(
+        db,
+        storage_dir,
+        grace,
+        tombstone_retention,
+        snapshot_retention,
+        snapshot_keep_last,
+        publication_lock,
+        None,
+    )
+    .await
+}
+
+/// Run one GC pass, optionally stopping at a batch boundary when the periodic
+/// supervisor requests shutdown. Cancellation never interrupts an in-flight
+/// unlink or leaves a half-swept batch; remaining blobs stay for the next pass.
+// Mirrors the public `run_gc` parameters plus the cooperative shutdown signal.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_gc_with_shutdown(
+    db: &Db,
+    storage_dir: &Path,
+    grace: Duration,
+    tombstone_retention: Duration,
+    snapshot_retention: Duration,
+    snapshot_keep_last: usize,
+    publication_lock: &RwLock<()>,
+    mut shutdown: Option<&mut watch::Receiver<bool>>,
+) -> Result<GcStats> {
+    if is_cancelled(&mut shutdown) {
+        return Ok(GcStats::default());
+    }
     // Publication must remain excluded from the database mark through the
     // final filesystem deletion. Otherwise a newly published head could refer
     // to an old blob after it was marked dead but before it was swept.
     let _publication_guard = publication_lock.write().await;
+    if is_cancelled(&mut shutdown) {
+        return Ok(GcStats::default());
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -79,6 +137,9 @@ pub async fn run_gc(
     let mut live_set = db
         .prepare_gc_live_set(snapshot_cutoff, snapshot_keep_last)
         .await?;
+    if is_cancelled(&mut shutdown) {
+        return Ok(GcStats::default());
+    }
     let tombstones_purged = db.purge_old_tombstones(tombstone_cutoff).await?;
 
     let blobs_dir = storage_dir.join("blobs");
@@ -94,6 +155,9 @@ pub async fn run_gc(
     let mut hashes = Vec::with_capacity(GC_HASH_BATCH_SIZE);
     let mut entries = fs::read_dir(&blobs_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
+        if is_cancelled(&mut shutdown) {
+            return Ok(stats);
+        }
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -103,10 +167,16 @@ pub async fn run_gc(
         };
         hashes.push(hash.to_owned());
         if hashes.len() == GC_HASH_BATCH_SIZE {
+            if is_cancelled(&mut shutdown) {
+                return Ok(stats);
+            }
             sweep_blob_batch(&mut live_set, &blobs_dir, &mut hashes, grace, &mut stats).await?;
         }
     }
     if !hashes.is_empty() {
+        if is_cancelled(&mut shutdown) {
+            return Ok(stats);
+        }
         sweep_blob_batch(&mut live_set, &blobs_dir, &mut hashes, grace, &mut stats).await?;
     }
 
@@ -502,5 +572,53 @@ mod tests {
             retention_cutoff_ms(i64::MIN, Duration::from_millis(1)),
             i64::MIN
         );
+    }
+
+    #[tokio::test]
+    async fn cooperative_shutdown_returns_before_sweeping_any_blob() {
+        let data = TempDir::new().unwrap();
+        let db = Db::new(data.path().join("db.sqlite")).await.unwrap();
+        let blobs = data.path().join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.unwrap();
+        let orphan = "d".repeat(64);
+        tokio::fs::write(blobs.join(&orphan), b"orphan")
+            .await
+            .unwrap();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        shutdown_tx.send(true).unwrap();
+
+        let stats = run_gc_with_shutdown(
+            &db,
+            data.path(),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            50,
+            &RwLock::new(()),
+            Some(&mut shutdown_rx),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.blobs_deleted, 0);
+        assert!(blobs.join(&orphan).exists());
+    }
+
+    #[test]
+    fn gc_log_text_is_aggregate_only() {
+        let stats = GcStats {
+            blobs_deleted: 7,
+            tombstones_purged: 3,
+            bytes_freed: 4096,
+        };
+        assert_eq!(
+            summary(&stats),
+            "GC: deleted 7 blobs (4096 bytes), purged 3 tombstones"
+        );
+        for message in [ORPHAN_DELETE_WARNING, FAILURE_LOG] {
+            assert!(!message.contains('/'));
+            assert!(!message.contains('{'));
+            assert!(!message.contains("workspace"));
+        }
     }
 }

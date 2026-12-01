@@ -142,7 +142,9 @@ pub async fn run(current_dir: &Path, action: ServiceAction, json: bool) -> anyho
         ServiceAction::Status { folder } => {
             let spec = ServiceSpec::load(&folder.unwrap_or_else(|| current_dir.to_path_buf()))?;
             let status = supervisor::status_for_workspace(&spec.workspace)?;
-            print_result(&result("status", &spec, status), json)
+            let mut result = result("status", &spec, status);
+            result.tray = tray_status_for(&spec.program)?;
+            print_result(&result, json)
         }
         ServiceAction::Start { folder } => {
             let spec = ServiceSpec::load(&folder.unwrap_or_else(|| current_dir.to_path_buf()))?;
@@ -433,6 +435,81 @@ fn find_tray_program_with_override(
     candidates.into_iter().find(|path| path.is_file())
 }
 
+const TRAY_INSTANCE_LOCK: &str = "tray-instance.lock";
+const TRAY_USER_QUIT_MARKER: &str = "tray-user-quit";
+
+/// Per-user tray state root. Tray ownership deliberately ignores
+/// `FEANORFS_HOME` (see `tray/src/instance.rs`): it is one namespace per
+/// signed-in desktop user.
+fn tray_state_root() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|home| home.join(".feanorfs"))
+}
+
+/// Contention on the tray's own single-instance lock proves a live tray
+/// process. A missing lock means no tray has ever claimed one.
+fn tray_instance_running_at(state_root: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state_root.join(TRAY_INSTANCE_LOCK))
+    else {
+        return false;
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Truthful tray state from the tray's own instance/status, never from the
+/// supervisor job. A user Quit leaves the supervisor job running with no tray.
+pub(crate) fn tray_state_at(
+    tray_program: Option<&Path>,
+    state_root: Option<&Path>,
+    status: Option<&supervisor::SupervisorStatus>,
+) -> BackgroundStatus {
+    if tray_program.is_none() {
+        return BackgroundStatus::NotInstalled;
+    }
+    if state_root.is_some_and(tray_instance_running_at) {
+        return BackgroundStatus::Running;
+    }
+    // The one-shot quit marker is authoritative over a stale supervised
+    // status: the user dismissed the tray while the supervisor stayed up.
+    if state_root.is_some_and(|root| root.join(TRAY_USER_QUIT_MARKER).is_file()) {
+        return BackgroundStatus::Stopped;
+    }
+    if status.is_some_and(supervisor::SupervisorStatus::tray_is_running) {
+        return BackgroundStatus::Running;
+    }
+    BackgroundStatus::Stopped
+}
+
+fn tray_status_for(feanorfs_program: &Path) -> anyhow::Result<Option<BackgroundStatus>> {
+    let Some(tray) = find_tray_program(feanorfs_program) else {
+        return Ok(None);
+    };
+    // The supervisor job is not tray liveness. It only decides whether a
+    // supervised tray snapshot is current enough to consult.
+    let status = if supervisor::supervisor_job_running()? {
+        supervisor::read_status()?
+    } else {
+        None
+    };
+    let state_root = tray_state_root();
+    Ok(Some(tray_state_at(
+        Some(&tray),
+        state_root.as_deref(),
+        status.as_ref(),
+    )))
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 struct TrayServiceSpec {
@@ -478,15 +555,9 @@ fn install_tray_if_available(spec: &ServiceSpec) -> anyhow::Result<Option<Backgr
     #[cfg(not(target_os = "windows"))]
     {
         // macOS and Linux run the tray inside the single supervisor job, so
-        // there is no separate tray background item to install.
-        if find_tray_program(&spec.program).is_none() {
-            return Ok(None);
-        }
-        if supervisor::supervisor_job_running()? {
-            Ok(Some(BackgroundStatus::Running))
-        } else {
-            Ok(Some(BackgroundStatus::Stopped))
-        }
+        // there is no separate tray background item to install. Report the
+        // tray's own state: a running supervisor job is not a running tray.
+        tray_status_for(&spec.program)
     }
 }
 
