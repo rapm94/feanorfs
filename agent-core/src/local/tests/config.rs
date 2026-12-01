@@ -103,6 +103,47 @@ fn workspace_credentials_are_private() {
 }
 
 #[test]
+fn resuming_unchanged_workspace_preserves_config_bytes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = crate::local::Config {
+        server_url: "feanorfs+local://hub".into(),
+        workspace_id: "upgrade-ws".into(),
+        encryption_password: Some("e".repeat(64)),
+        server_password: None,
+        tls_ca_pem: None,
+        format_version: 3,
+        hub_local: true,
+        relay: None,
+        mesh: None,
+    };
+    crate::local::save_config(workspace.path(), &config).unwrap();
+    let state = crate::workspace_layout::ensure_workspace_state(workspace.path()).unwrap();
+    let path = state.join("config.json");
+    // Bytes as written by a release whose serializer sorted object keys; an
+    // upgrade must preserve them instead of rewriting the same configuration.
+    let upgraded = serde_json::to_string_pretty(&serde_json::json!({
+        "encryption_password": config.encryption_password.clone(),
+        "format_version": config.format_version,
+        "hub_local": config.hub_local,
+        "server_url": config.server_url.clone(),
+        "workspace_id": config.workspace_id.clone(),
+    }))
+    .unwrap();
+    std::fs::write(&path, &upgraded).unwrap();
+
+    crate::local::save_config(workspace.path(), &config).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), upgraded);
+    crate::local::save_config_secure(workspace.path(), &config)
+        .expect("resume saves the unchanged config");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), upgraded);
+
+    let mut changed = config;
+    changed.server_url = "feanorfs+local://changed".into();
+    crate::local::save_config(workspace.path(), &changed).unwrap();
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), upgraded);
+}
+
+#[test]
 fn legacy_configs_without_tls_ca_still_decode() {
     let workspace: crate::local::Config = serde_json::from_str(
         r#"{"server_url":"http://127.0.0.1:3030","workspace_id":"legacy","encryption_password":null}"#,

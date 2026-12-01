@@ -23,21 +23,28 @@ use feanorfs_client::workspace_path::CanonicalWorkspacePath;
 use super::child::{WATCH_ALL_CHILD_KEY, WATCH_ALL_PLACEHOLDER};
 use super::*;
 
-/// Hub TLS leaf refreshed in place by `feanorfs start --host`. Unlike
-/// `relay.json` and `listen-port`, no other hub configuration file changes.
-const HUB_TLS_LEAF: &str = "tls/server-cert.pem";
+/// Hub TLS trust anchor, replaced only by recovery import/rotation while the
+/// hub holds no runtime lock.
+///
+/// The server leaf (`tls/server-cert.pem`) is deliberately NOT the trigger:
+/// `run_http_server` issues a fresh leaf on every hub worker start, so watching
+/// it makes the supervisor terminate the hub it just spawned and restart it
+/// forever instead of ever reaching readiness. The CA is read, never rewritten,
+/// by that startup path.
+const HUB_TLS_TRUST: &str = "tls/ca-cert.pem";
 
-/// Identity of one hub TLS leaf. mtime alone can miss an atomic replacement
-/// that lands inside the filesystem timestamp quantum, so track size too.
+/// Identity of one hub TLS trust anchor. mtime alone can miss an atomic
+/// replacement that lands inside the filesystem timestamp quantum, so track
+/// size too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HubTlsLeafStamp {
+pub(super) struct HubTlsTrustStamp {
     mtime_ms: u64,
     len: u64,
 }
 
-pub(super) fn hub_tls_leaf_stamp_at(data_dir: &Path) -> Option<HubTlsLeafStamp> {
-    let metadata = fs::metadata(data_dir.join(HUB_TLS_LEAF)).ok()?;
-    Some(HubTlsLeafStamp {
+pub(super) fn hub_tls_trust_stamp_at(data_dir: &Path) -> Option<HubTlsTrustStamp> {
+    let metadata = fs::metadata(data_dir.join(HUB_TLS_TRUST)).ok()?;
+    Some(HubTlsTrustStamp {
         mtime_ms: metadata
             .modified()
             .ok()?
@@ -48,10 +55,10 @@ pub(super) fn hub_tls_leaf_stamp_at(data_dir: &Path) -> Option<HubTlsLeafStamp> 
     })
 }
 
-fn hub_tls_leaf_stamp() -> Option<HubTlsLeafStamp> {
+fn hub_tls_trust_stamp() -> Option<HubTlsTrustStamp> {
     crate::cli::hub_service::default_data_dir()
         .ok()
-        .and_then(|dir| hub_tls_leaf_stamp_at(&dir))
+        .and_then(|dir| hub_tls_trust_stamp_at(&dir))
 }
 
 pub(super) async fn reconcile(
@@ -115,8 +122,8 @@ pub(super) async fn reconcile(
         }
     }
 
-    // A hub configuration change (relay route, listen port, or TLS leaf)
-    // restarts the hub worker immediately, without crash backoff.
+    // A hub configuration change (relay route, listen port, or TLS trust
+    // anchor) restarts the hub worker immediately, without crash backoff.
     if restart_hub {
         if let Some(hub) = children.get_mut(HUB_CHILD_KEY) {
             if let Err(error) = terminate_child(hub).await {
@@ -911,7 +918,7 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
     };
     let mut last_relay_mtime = hub_config_mtime("relay.json");
     let mut last_port_mtime = hub_config_mtime("listen-port");
-    let mut last_tls_leaf = hub_tls_leaf_stamp();
+    let mut last_tls_trust = hub_tls_trust_stamp();
     let mut reconcile_generation = 0_u64;
     let mut last_registry_digest = None::<String>;
     // The multiplexed watcher writes its own per-workspace heartbeat. Republish
@@ -946,13 +953,13 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
         };
         let relay_mtime = hub_config_mtime("relay.json");
         let port_mtime = hub_config_mtime("listen-port");
-        let tls_leaf = hub_tls_leaf_stamp();
+        let tls_trust = hub_tls_trust_stamp();
         let relay_changed = relay_mtime != last_relay_mtime;
         let port_changed = port_mtime != last_port_mtime;
-        let tls_leaf_changed = tls_leaf != last_tls_leaf;
+        let tls_trust_changed = tls_trust != last_tls_trust;
         last_relay_mtime = relay_mtime;
         last_port_mtime = port_mtime;
-        last_tls_leaf = tls_leaf;
+        last_tls_trust = tls_trust;
 
         let desired = match desired_specs(&registry, &tray_program) {
             Ok(desired) => desired,
@@ -968,11 +975,11 @@ pub(crate) async fn run_supervisor() -> anyhow::Result<()> {
         };
         // Workspace registry changes are handled by the desired-set diff below;
         // only hub configuration changes (relay route, listen port, or TLS
-        // leaf) restart the hub worker itself.
+        // trust anchor) restart the hub worker itself.
         let changed = match reconcile(
             &mut children,
             &desired,
-            relay_changed || port_changed || tls_leaf_changed,
+            relay_changed || port_changed || tls_trust_changed,
         )
         .await
         {

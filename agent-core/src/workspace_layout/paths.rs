@@ -359,7 +359,8 @@ pub fn workspace_has_preferred_state(workspace: &Path) -> bool {
 /// as the supervisor use it so a workspace they stop managing stays
 /// retirable. A slot is found at its path-hash location or, after a move,
 /// through a fresh identity index; tombstoned and stale-index cases read as
-/// absent. Callers that write slot bytes must use [`ensure_workspace_state`].
+/// absent. Callers that write slot bytes must use
+/// [`ensure_workspace_state`](crate::workspace_layout::ensure_workspace_state).
 pub fn find_workspace_state(workspace: &Path) -> Result<Option<PathBuf>> {
     find_workspace_state_in(workspace, &global_state_root()?)
 }

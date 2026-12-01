@@ -4,7 +4,7 @@ use crate::api::ApiClient;
 use crate::ctx::SyncCtx;
 use crate::hub::LocalHub;
 use crate::local::ClientDb;
-use feanorfs_common::{hash_bytes, ConcurrentEdit, FileState, Snapshot, TreeChangeKind, TreeEntry};
+use feanorfs_common::{ConcurrentEdit, FileState, Snapshot, TreeChangeKind, TreeEntry};
 use std::collections::{HashMap, HashSet};
 use std::io::{Seek as _, Write as _};
 
@@ -731,7 +731,10 @@ async fn unchanged_objects_are_not_rewritten() {
     // A damaged entry is still replaced.
     std::fs::write(&path, b"damaged").unwrap();
     wide_commit(&ctx, &objects, 1, vec![]).await;
-    assert_eq!(hash_bytes(&std::fs::read(&path).unwrap()), root);
+    assert_eq!(
+        feanorfs_common::hash_bytes(&std::fs::read(&path).unwrap()),
+        root
+    );
 }
 
 async fn sealed_entry(ctx: &SyncCtx<'_>, path: &str, content: &[u8]) -> FileState {
