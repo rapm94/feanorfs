@@ -159,7 +159,8 @@ jq -e --arg port "$HUB_PORT" \
 # Resume must hand off directly to the supervised watcher without a transient
 # lock failure or launchd restart backoff.
 "$FEANORFS" start "$WORKSPACE" >/dev/null
-"$FEANORFS" service status "$WORKSPACE" | grep -q 'Automatic sync is running'
+service_status="$("$FEANORFS" service status "$WORKSPACE")"
+grep -q 'Automatic sync is running' <<<"$service_status"
 
 # One supervisor login job owns the private hub, every workspace watcher, and
 # the tray; legacy per-component jobs must never exist in the installed product.
@@ -380,7 +381,8 @@ else
     echo "Tray-joined workspace identity does not match the sharing workspace." >&2
     exit 1
   }
-  "$FEANORFS" service status "$JOINED_WORKSPACE" | grep -q 'Automatic sync is running' || {
+  joined_service_status="$("$FEANORFS" service status "$JOINED_WORKSPACE")"
+  grep -q 'Automatic sync is running' <<<"$joined_service_status" || {
     echo "Tray-joined workspace did not install automatic sync." >&2
     exit 1
   }
@@ -476,7 +478,8 @@ echo "Smoke: reversible consumer stop and resume"
 ' >/dev/null
 [[ -f "$WORKSPACE_STATE/config.json" ]]
 [[ ! -e "$WORKSPACE/.feanorfs" && ! -e "$WORKSPACE/.feanorfsignore" ]]
-"$FEANORFS" service status "$WORKSPACE" | grep -q 'Automatic sync is not installed'
+stopped_service_status="$("$FEANORFS" service status "$WORKSPACE")"
+grep -q 'Automatic sync is not installed' <<<"$stopped_service_status"
 "$FEANORFS" --json tray recent | jq -e '
   .active == null and (.workspaces | length) == 0
 ' >/dev/null
@@ -484,7 +487,8 @@ echo "Smoke: reversible consumer stop and resume"
 [[ "$(curl --cacert "$CA" -o /dev/null -sS -w '%{http_code}' "https://127.0.0.1:$HUB_PORT/api/workspaces")" == "401" ]]
 
 "$FEANORFS" start "$WORKSPACE" >/dev/null
-"$FEANORFS" service status "$WORKSPACE" | grep -q 'Automatic sync is running'
+service_status="$("$FEANORFS" service status "$WORKSPACE")"
+grep -q 'Automatic sync is running' <<<"$service_status"
 "$FEANORFS" --json tray recent | jq -e --arg workspace "$WORKSPACE" '
   .active == $workspace and (.workspaces | length) == 1
 ' >/dev/null

@@ -408,14 +408,33 @@ fn print_result(result: &ServiceResult, json: bool) -> anyhow::Result<()> {
     if json {
         return output_json(result);
     }
+    print_human_result_to(std::io::stdout().lock(), result)
+}
+
+fn print_human_result_to(
+    mut writer: impl std::io::Write,
+    result: &ServiceResult,
+) -> anyhow::Result<()> {
     let status = match result.status {
         BackgroundStatus::NotInstalled => "not installed",
         BackgroundStatus::Running => "running",
         BackgroundStatus::Stopped => "stopped",
     };
-    println!("Automatic sync is {status} for {}.", result.workspace);
+    let mut write_line = |line: &str| -> anyhow::Result<bool> {
+        match writeln!(writer, "{line}") {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    if !write_line(&format!(
+        "Automatic sync is {status} for {}.",
+        result.workspace
+    ))? {
+        return Ok(());
+    }
     if result.tray == Some(BackgroundStatus::Running) {
-        println!("FeanorFS is also available from the system tray.");
+        let _ = write_line("FeanorFS is also available from the system tray.")?;
     }
     Ok(())
 }
@@ -708,5 +727,38 @@ mod tests {
         assert_eq!(result.service, "com.feanorfs.agent");
         assert_eq!(result.status, BackgroundStatus::Running);
         assert_eq!(result.workspace, "/tmp/feanor workspace");
+    }
+
+    #[test]
+    fn service_status_human_output_exits_cleanly_on_broken_pipe() {
+        struct BrokenPipeAfterNewlines(usize);
+
+        impl std::io::Write for BrokenPipeAfterNewlines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+                if buf.contains(&b'\n') {
+                    self.0 = self.0.saturating_sub(1);
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let spec = ServiceSpec {
+            workspace: PathBuf::from("/tmp/feanor workspace"),
+            program: PathBuf::from("/usr/local/bin/feanorfs"),
+        };
+        let mut status_result = result("status", &spec, BackgroundStatus::Running);
+        status_result.tray = Some(BackgroundStatus::Running);
+
+        print_human_result_to(BrokenPipeAfterNewlines(1), &status_result)
+            .expect("broken pipe after line 1 exits cleanly");
+        print_human_result_to(BrokenPipeAfterNewlines(0), &status_result)
+            .expect("broken pipe before line 1 exits cleanly");
     }
 }
