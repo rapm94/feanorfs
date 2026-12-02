@@ -221,6 +221,9 @@ pub async fn work_status(ctx: &SyncCtx<'_>, input: WorkStatusInput) -> Result<Wo
     state.incomplete = state.incomplete || signals.cursor_reset;
     state.updated_at_ms = now_ms();
     store.update(|persisted| {
+        if !rebuild_requested {
+            state.incomplete |= persisted.incomplete;
+        }
         *persisted = state.clone();
         Ok(())
     })?;

@@ -2898,6 +2898,63 @@ async fn wait_for_continuous_attention(
     }
 }
 
+fn write_json_atomic(path: &Path, value: &serde_json::Value) {
+    let bytes = serde_json::to_vec_pretty(value).unwrap();
+    let parent = path.parent().expect("target json file has parent dir");
+    for attempt in 0..20 {
+        let mut temp = tempfile::NamedTempFile::new_in(parent).unwrap();
+        temp.write_all(&bytes).unwrap();
+        temp.flush().unwrap();
+        temp.as_file().sync_all().unwrap();
+        match temp.persist(path) {
+            Ok(_) => return,
+            Err(_) if attempt < 19 => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("persist {} failed: {}", path.display(), error.error),
+        }
+    }
+}
+
+async fn wait_for_runner_scope_change_confirmed(fixture: &RunnerFixture) -> serde_json::Value {
+    let state_path = runner_state_path(fixture);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(state) = std::fs::read(&state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        {
+            let record = &state["runtime"]["scope_change_request"];
+            if record["publish_state"] == "confirmed" && !record["message_id"].is_null() {
+                return state;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "runner scope-change request was never confirmed in runner-state.json"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_interactive_scope_change_confirmed(record_path: &Path) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(record) = std::fs::read(record_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .filter(|record| !record["message_id"].is_null())
+        {
+            return record;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "interactive scope-change record never persisted message_id at {}",
+            record_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn scoped_land_reapplies_scope_filter_after_cas_conflict_retry() {
     let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
@@ -3233,17 +3290,19 @@ async fn publish_pending_scope_change_record_never_republishes_and_enters_attent
     wait_for_records(&record_path, 1).await;
     wait_for_scope_change_count(&fixture, &intent, 1).await;
 
+    // Wait for `complete_scope_change_request` to land in runner-state.json so
+    // it cannot overwrite the simulated crash state back to `confirmed`.
+    let state_path = runner_state_path(&fixture);
+    let mut state = wait_for_runner_scope_change_confirmed(&fixture).await;
+
     // Simulate a crash between persist and publish: rewrite the durable
     // runner record as publish-pending (no message id). A restart must never
     // republish: the next land attempt marks it awaiting confirmation and
     // refuses with typed attention.
-    let state_path = runner_state_path(&fixture);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
     let record = &mut state["runtime"]["scope_change_request"];
     record["message_id"] = serde_json::Value::Null;
     record["publish_state"] = serde_json::Value::String("publish_pending".to_string());
-    std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    write_json_atomic(&state_path, &state);
 
     // Wake a controller cycle with an in-scope change: the land must be
     // refused (typed attention), never publishing a second request.
@@ -3288,19 +3347,18 @@ async fn interactive_pending_scope_change_record_blocks_republish_across_restart
     // the run is terminated rather than awaited.
     let child = spawn_interactive_sleep(&fixture);
     wait_for_scope_change_count(&fixture, &intent, 1).await;
-    drop(child);
     let record_path = feanorfs_agent_core::agents_dir(fixture.root())
         .unwrap()
         .join(AGENT)
         .join("state/scope-change-request.json");
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    let mut record = wait_for_interactive_scope_change_confirmed(&record_path).await;
+    drop(child);
     assert!(!record["message_id"].is_null());
 
     // Simulate a crash between persist and publish: strip the message id. A
     // restart must never republish and must fail closed into typed attention.
     record["message_id"] = serde_json::Value::Null;
-    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    write_json_atomic(&record_path, &record);
     let child = spawn_interactive_run(&fixture);
     wait_for_continuous_attention(&fixture, "scope_change_awaiting_confirmation").await;
     let output = child
@@ -3376,16 +3434,19 @@ async fn runner_owned_land_refused_when_projection_is_incomplete() {
     let child = spawn_worker(&fixture, "hang", &record_path, None);
     wait_for_records(&record_path, 1).await;
     wait_for_scope_change_count(&fixture, &intent, 1).await;
+    wait_for_runner_scope_change_confirmed(&fixture).await;
 
     // Force the projection incomplete (the same sticky flag a bounded
     // rebuild or cursor reset leaves behind; the flood path is covered by
     // the admission cursor-reset test): acceptance can no longer be proven,
     // so the land is refused fail-closed.
-    let state_path = work_state_path(&fixture);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    state["incomplete"] = serde_json::Value::Bool(true);
-    std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    feanorfs_agent_core::work::WorkStore::open(fixture.root())
+        .unwrap()
+        .update(|state| {
+            state.incomplete = true;
+            Ok(())
+        })
+        .unwrap();
     let wake_dir = agent_worktree(&fixture).join("src");
     std::fs::create_dir_all(&wake_dir).unwrap();
     std::fs::write(wake_dir.join("wake.txt"), b"wake").unwrap();
