@@ -42,27 +42,41 @@ const FLEET_HOOK_MAX_DETAIL_CHARS: usize = 100;
 /// Formats the local fleet context injected by an `integrate` session-start or
 /// rate-limited `PreToolUse` hook.
 ///
-/// Reads only the workspace's private `peer-events.json` and `presence.json`
-/// through `feanorfs_agent_core::fleet`; it performs no network I/O, so it is
-/// safe inside a hook timeout. Returns `None` when the workspace is not
-/// configured, either projection is unreadable, or nothing recent/active
-/// exists. The result is a bounded 3–5 line summary of recent watched-path
-/// changes plus aliases and paths claimed by more than one live agent.
+/// Reads only the workspace and global private `peer-events.json` and
+/// workspace `presence.json` through `feanorfs_agent_core::fleet`; it performs
+/// no network I/O, so it is safe inside a hook timeout. Returns `None` when the
+/// workspace is not configured, either projection is unreadable, or nothing
+/// recent/active exists. The result is a bounded 3–5 line summary of recent
+/// watched-path changes plus aliases and paths claimed by more than one live
+/// agent.
 pub(crate) fn format_fleet_hook_context(workspace_root: &Path, now_ms: i64) -> Option<String> {
     let state_dir = feanorfs_agent_core::find_workspace_state(workspace_root)
         .ok()
         .flatten()?;
-    let events = read_peer_events(&state_dir).ok()?;
+    let mut all_events = read_peer_events(&state_dir).ok()?.events;
+    if let Ok(global_dir) = feanorfs_agent_core::workspace_layout::global_state_root() {
+        if global_dir != state_dir {
+            if let Ok(global_events) = read_peer_events(&global_dir) {
+                all_events.extend(global_events.events);
+            }
+        }
+    }
     let presence = active_presence(&state_dir, now_ms).ok()?;
     let path_overlaps = check_path_presence_overlap(&state_dir, now_ms).unwrap_or_default();
 
-    let recent: Vec<_> = events
-        .events
+    let mut recent: Vec<_> = all_events
         .iter()
-        .rev()
-        .filter(|event| now_ms.saturating_sub(event.at_ms) <= FLEET_HOOK_RECENT_MS)
-        .take(FLEET_HOOK_MAX_EVENTS)
+        .filter(|event| {
+            event.at_ms <= now_ms && now_ms.saturating_sub(event.at_ms) <= FLEET_HOOK_RECENT_MS
+        })
         .collect();
+    recent.sort_by(|left, right| {
+        right
+            .at_ms
+            .cmp(&left.at_ms)
+            .then_with(|| right.seq.cmp(&left.seq))
+    });
+    recent.truncate(FLEET_HOOK_MAX_EVENTS);
 
     let mut workspaces_by_alias: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for entry in &presence {

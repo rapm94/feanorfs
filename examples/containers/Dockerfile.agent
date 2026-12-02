@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+
+# Build with the project's tested MSRV so the container cannot accidentally
+# depend on a newer compiler than the downloadable desktop product.
+FROM docker.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
+
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p feanorfs-client --bin feanorfs
+
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+# Pending Debian security updates can be newer than the pinned base image.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 feanorfs \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/feanorfs \
+        --create-home --shell /usr/sbin/nologin feanorfs \
+    && mkdir -p /workspace /var/lib/feanorfs /worktree /run/feanorfs-mcp \
+    && chown -R 10001:10001 /workspace /var/lib/feanorfs /worktree /run/feanorfs-mcp
+
+COPY --from=builder /src/target/release/feanorfs /usr/local/bin/feanorfs
+COPY examples/containers/entrypoint-agent.sh /usr/local/bin/entrypoint-agent.sh
+COPY examples/containers/entrypoint-sidecar.sh /usr/local/bin/entrypoint-sidecar.sh
+
+RUN chmod 0755 \
+    /usr/local/bin/feanorfs \
+    /usr/local/bin/entrypoint-agent.sh \
+    /usr/local/bin/entrypoint-sidecar.sh
+
+# Headless, non-secret defaults. Invites, keys, and bearer tokens are mounted
+# as read-only files at runtime and never placed in ENV or argv.
+ENV FEANORFS_HOME=/var/lib/feanorfs \
+    FEANORFS_CREDENTIAL_STORE=file \
+    FEANORFS_NO_LAUNCH=1 \
+    RUST_LOG=feanorfs=info
+
+WORKDIR /workspace
+VOLUME ["/var/lib/feanorfs", "/workspace"]
+
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/entrypoint-agent.sh"]

@@ -44,6 +44,11 @@ pub struct StartOptions {
     /// Parsed in-process pairing input supplied by the bundled tray through
     /// bounded stdin. The value zeroizes itself and never enters argv/env.
     pub pair_code: Option<PairCode>,
+    /// Read an `fnr1-…`, `fnh1-…`, or `fnp1/fnp2` invite/capability from a secret file
+    /// instead of argv/environment (e.g., `/run/secrets/feanorfs-invite`).
+    pub invite_file: Option<PathBuf>,
+    /// Read one invite/capability line from bounded stdin instead of argv/environment.
+    pub invite_stdin: bool,
 }
 
 enum ParsedTarget {
@@ -451,6 +456,86 @@ async fn refresh_hub_trust(work_dir: &Path, invite: HubInvite) -> anyhow::Result
     Ok(())
 }
 
+const MAX_INVITE_INPUT_BYTES: u64 = 16 * 1024;
+
+/// Read one capability line from a secret file or stdin without echoing it.
+/// Trailing whitespace is ignored so mounted Kubernetes/Docker secrets that end
+/// in a newline work, but any further line break or control character is rejected.
+fn read_secret_invite_from_reader(
+    reader: impl std::io::Read,
+    source: &str,
+) -> anyhow::Result<Zeroizing<String>> {
+    use std::io::Read as _;
+    use zeroize::Zeroize as _;
+
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_INVITE_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read invite input from {source}"))?;
+    if bytes.len() as u64 > MAX_INVITE_INPUT_BYTES {
+        bytes.zeroize();
+        anyhow::bail!("invite input from {source} exceeds maximum length (16 KiB)");
+    }
+
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            anyhow::bail!("invite input from {source} is not valid UTF-8");
+        }
+    };
+    let text = Zeroizing::new(text);
+    let single_line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text.as_str());
+    if single_line
+        .chars()
+        .any(|character| character.is_ascii_control())
+    {
+        anyhow::bail!("invite from {source} must be a single line without control characters");
+    }
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("invite from {source} is empty");
+    }
+    if !(looks_like_invite(trimmed)
+        || looks_like_hub_invite(trimmed)
+        || looks_like_pair_code(trimmed))
+    {
+        anyhow::bail!(
+            "invite from {source} is not a recognized fnr1, fnh1, or fnp1/fnp2 capability"
+        );
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+fn read_secret_invite_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    // Resolve the path first so Docker/Kubernetes `/run/secrets/...` symlink
+    // mounts pass the regular-file check instead of being rejected as links.
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("read invite file {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("invite file {} is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_INVITE_INPUT_BYTES {
+        anyhow::bail!(
+            "invite input from {} exceeds maximum length (16 KiB)",
+            path.display()
+        );
+    }
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open invite file {}", path.display()))?;
+    read_secret_invite_from_reader(file, &path.display().to_string())
+}
+
+fn read_secret_invite_stdin() -> anyhow::Result<Zeroizing<String>> {
+    let stdin = std::io::stdin();
+    read_secret_invite_from_reader(stdin.lock(), "stdin")
+}
+
 async fn authenticate_refreshed_hub(refreshed: &Config) -> anyhow::Result<()> {
     let candidate = ApiClient::new_with_tls(
         &refreshed.server_url,
@@ -484,7 +569,48 @@ pub async fn run_start(current_dir: &Path, mut opts: StartOptions) -> anyhow::Re
     if pair_code.is_some() && opts.target.is_some() {
         anyhow::bail!("pairing input cannot be combined with another start target");
     }
-    if let Some(raw) = opts.target.take() {
+
+    let invite_source = opts.invite_file.is_some() || opts.invite_stdin;
+    if opts.invite_file.is_some() && opts.invite_stdin {
+        anyhow::bail!("--invite-file cannot be combined with --invite-stdin");
+    }
+    if invite_source && (pair_code.is_some() || recovery_invite.is_some()) {
+        anyhow::bail!(
+            "--invite-file/--invite-stdin cannot be combined with an in-process pairing or recovery invite"
+        );
+    }
+
+    if invite_source {
+        // The first positional is the folder here: `start --invite-file <secret> <folder>`.
+        if let Some(raw) = opts.target.take() {
+            match parse_target(raw.as_str())? {
+                ParsedTarget::Folder(path) => {
+                    if folder.is_some() {
+                        anyhow::bail!(
+                            "Specify one folder path when using --invite-file or --invite-stdin."
+                        );
+                    }
+                    folder = Some(path);
+                }
+                _ => anyhow::bail!(
+                    "cannot combine --invite-file/--invite-stdin with an invite, pairing code, or server URL argument"
+                ),
+            }
+        }
+
+        let secret = match opts.invite_file.as_deref() {
+            Some(path) => read_secret_invite_file(path)?,
+            None => read_secret_invite_stdin()?,
+        };
+        match parse_target(secret.as_str())? {
+            ParsedTarget::Invite(value) => invite = Some(value),
+            ParsedTarget::PairCode(value) => pair_code = Some(value),
+            ParsedTarget::HubInvite(value) => hub_invite = Some(value),
+            ParsedTarget::ServerUrl(_) | ParsedTarget::Folder(_) => {
+                anyhow::bail!("invite input must be an fnr1, fnh1, or fnp1/fnp2 capability")
+            }
+        }
+    } else if let Some(raw) = opts.target.take() {
         let raw = Zeroizing::new(raw);
         match parse_target(raw.as_str())? {
             ParsedTarget::Invite(s) => invite = Some(s),
@@ -1131,5 +1257,72 @@ mod tests {
             .is_err());
 
         server.abort();
+    }
+
+    #[test]
+    fn secret_invite_reader_accepts_one_trailing_newline() {
+        for (input, expected) in [
+            ("fnr1-abc\r\n", "fnr1-abc"),
+            ("fnh1-abc\n", "fnh1-abc"),
+            ("  fnp1-2345-6789-ABCD-EFGH  \n", "fnp1-2345-6789-ABCD-EFGH"),
+        ] {
+            let secret =
+                read_secret_invite_from_reader(std::io::Cursor::new(input), "test").unwrap();
+            assert_eq!(secret.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn secret_invite_reader_rejects_empty_input() {
+        for input in ["", "\n", "\r\n", "   \n"] {
+            let error =
+                read_secret_invite_from_reader(std::io::Cursor::new(input), "test").unwrap_err();
+            assert!(error.to_string().contains("is empty"), "{error}");
+        }
+    }
+
+    #[test]
+    fn secret_invite_reader_rejects_oversized_input() {
+        let oversized = format!("fnr1-{}", "a".repeat(MAX_INVITE_INPUT_BYTES as usize));
+        let error =
+            read_secret_invite_from_reader(std::io::Cursor::new(oversized), "test").unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds maximum length"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn secret_invite_reader_rejects_multiline_input() {
+        for input in ["fnr1-abc\ndef\n", "fnr1-abc\rdef", "fnr1-abc\n\n"] {
+            let error =
+                read_secret_invite_from_reader(std::io::Cursor::new(input), "test").unwrap_err();
+            assert!(error.to_string().contains("single line"), "{error}");
+        }
+    }
+
+    #[test]
+    fn secret_invite_reader_rejects_unknown_input_without_leaking_it() {
+        let secret = "hunter2-not-an-invite";
+        let error =
+            read_secret_invite_from_reader(std::io::Cursor::new(secret), "test").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("not a recognized"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_invite_file_follows_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("feanorfs-invite");
+        let link = dir.path().join("mounted-invite");
+        std::fs::write(&target, b"fnr1-symlinked\r\n").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let secret = read_secret_invite_file(&link).unwrap();
+        assert_eq!(secret.as_str(), "fnr1-symlinked");
     }
 }

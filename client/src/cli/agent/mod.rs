@@ -114,12 +114,16 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> Result<
             .await?
         }
         AgentAction::Ask {
-            target,
+            first,
+            second,
             upstream,
             downstream,
             wait,
-            question,
         } => {
+            let (target, question) = match second {
+                Some(question) => (Some(first), question),
+                None => (None, first),
+            };
             messaging::ask(
                 current_dir,
                 json,

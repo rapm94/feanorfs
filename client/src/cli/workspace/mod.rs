@@ -50,6 +50,12 @@ pub enum WorkspaceAction {
         /// Accept the displayed non-empty-folder join plan without prompting
         #[arg(long)]
         accept_join: bool,
+        /// Read an invite or pairing capability from a secret file instead of argv/environment
+        #[arg(long, conflicts_with = "invite_stdin")]
+        invite_file: Option<std::path::PathBuf>,
+        /// Read an invite or pairing capability line from bounded stdin instead of argv/environment
+        #[arg(long, conflicts_with = "invite_file")]
+        invite_stdin: bool,
     },
     /// Stop mirroring a folder while keeping its files and encrypted setup
     Stop {
@@ -137,6 +143,12 @@ pub enum WorkspaceAction {
         /// Expose a single sandboxed `run_script` JS meta-tool instead of the full compact schema list
         #[arg(long)]
         code_mode: bool,
+        /// Serve MCP JSON-RPC over a private Unix socket instead of stdio
+        #[arg(long, conflicts_with = "connect")]
+        socket: Option<std::path::PathBuf>,
+        /// Bridge local MCP stdio to an existing Unix socket server
+        #[arg(long, conflicts_with = "socket")]
+        connect: Option<std::path::PathBuf>,
     },
     /// Retire the global workspace state registered for a folder (explicit
     /// tombstone with grace, quarantine, and verified deletion).
@@ -175,6 +187,8 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
             no_watch,
             foreground,
             accept_join,
+            invite_file,
+            invite_stdin,
         } => {
             let opts = StartOptions {
                 target,
@@ -191,6 +205,8 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
                 accept_join,
                 recovery_invite: None,
                 pair_code: None,
+                invite_file,
+                invite_stdin,
             };
             if json {
                 Box::pin(run_start_json(current_dir, opts)).await
@@ -291,7 +307,21 @@ pub async fn run(current_dir: &Path, action: WorkspaceAction, json: bool) -> any
             run_retire(path.as_deref(), grace, sweep, json)
         }
         WorkspaceAction::Events => super::events::run_events(current_dir).await,
-        WorkspaceAction::Mcp { code_mode } => super::mcp::run_mcp(current_dir, code_mode).await,
+        WorkspaceAction::Mcp {
+            code_mode,
+            socket,
+            connect,
+        } => {
+            super::mcp::run_mcp_with_options(
+                current_dir,
+                super::mcp::McpOptions {
+                    code_mode,
+                    socket,
+                    connect,
+                },
+            )
+            .await
+        }
         WorkspaceAction::Tray { action } => super::tray::run(current_dir, action, json).await,
         WorkspaceAction::Integrate(cli) => super::integrate::run(current_dir, cli, json).await,
     }

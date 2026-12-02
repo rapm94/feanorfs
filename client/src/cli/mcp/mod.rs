@@ -8,6 +8,7 @@ use std::path::Path;
 mod code_mode;
 mod dispatch;
 mod schemas;
+mod socket;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,11 @@ use dispatch::{call_tool, mcp_tool_result};
 use schemas::{code_mode_tool_list, compact_tool_list};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// One JSON-RPC request line, including its newline, must fit in 1 MiB.
+/// The socket bridge enforces this before allocating; stdio checks the
+/// decoded line so both transports share one bound.
+pub(super) const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 struct InvalidParams(String);
@@ -60,6 +66,34 @@ fn empty_object() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
+
+#[derive(Debug, Default, Clone)]
+pub struct McpOptions {
+    pub code_mode: bool,
+    pub socket: Option<std::path::PathBuf>,
+    pub connect: Option<std::path::PathBuf>,
+}
+
+pub async fn run_mcp_with_options(current_dir: &Path, options: McpOptions) -> anyhow::Result<()> {
+    if options.connect.is_some() && options.code_mode {
+        anyhow::bail!("`--code-mode` is configured on the `--socket` server, not `--connect`");
+    }
+    #[cfg(not(feature = "code-mode"))]
+    if options.code_mode {
+        anyhow::bail!(
+            "`feanorfs mcp --code-mode` requires the `code-mode` build feature; \
+             rebuild feanorfs with default features"
+        );
+    }
+    if let Some(socket_path) = options.socket.as_deref() {
+        return socket::serve_mcp_socket(current_dir, socket_path, options.code_mode).await;
+    }
+    if let Some(connect_path) = options.connect.as_deref() {
+        return socket::connect_mcp_socket(connect_path).await;
+    }
+    run_mcp(current_dir, options.code_mode).await
+}
+
 pub async fn run_mcp(current_dir: &Path, code_mode: bool) -> anyhow::Result<()> {
     #[cfg(not(feature = "code-mode"))]
     if code_mode {
@@ -72,46 +106,74 @@ pub async fn run_mcp(current_dir: &Path, code_mode: bool) -> anyhow::Result<()> 
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
         let line = line?;
-        if line.trim().is_empty() {
+        let Some(response) = process_json_line(current_dir, &line, code_mode).await? else {
             continue;
-        }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                write_response(
-                    &mut stdout,
-                    Value::Null,
-                    Err(anyhow::anyhow!("invalid JSON: {e}")),
-                )?;
-                continue;
-            }
         };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(json!({}));
-
-        let result = dispatch(current_dir, method, &params, code_mode).await;
-        write_response(&mut stdout, id, result)?;
+        if !write_response(&mut stdout, &response)? {
+            // The stdio consumer closed its end; stop reading input too.
+            return Ok(());
+        }
     }
     Ok(())
 }
 
-fn write_response(
-    stdout: &mut io::Stdout,
-    id: Value,
-    result: anyhow::Result<Value>,
-) -> anyhow::Result<()> {
-    let resp = match result {
-        Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
-        Err(e) => json!({
+/// Handles one newline-delimited JSON-RPC frame. Whitespace-only lines are
+/// ignored; every other line (valid or not) produces exactly one response so
+/// stdio and socket transports share identical dispatch and error codes.
+pub(super) async fn process_json_line(
+    current_dir: &Path,
+    line: &str,
+    code_mode: bool,
+) -> anyhow::Result<Option<String>> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    if line.len() > MAX_MCP_LINE_BYTES {
+        return Ok(Some(encode_response(
+            Value::Null,
+            Err(anyhow::anyhow!(
+                "request line exceeds {MAX_MCP_LINE_BYTES} bytes"
+            )),
+        )?));
+    }
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(Some(encode_response(
+                Value::Null,
+                Err(anyhow::anyhow!("invalid JSON: {error}")),
+            )?));
+        }
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request
+        .get("method")
+        .and_then(|method| method.as_str())
+        .unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or(json!({}));
+    let result = dispatch(current_dir, method, &params, code_mode).await;
+    Ok(Some(encode_response(id, result)?))
+}
+
+pub(super) fn encode_response(id: Value, result: anyhow::Result<Value>) -> anyhow::Result<String> {
+    let response = match result {
+        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+        Err(error) => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": response_error_code(&e), "message": e.to_string() }
+            "error": { "code": response_error_code(&error), "message": error.to_string() }
         }),
     };
-    writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-    stdout.flush()?;
-    Ok(())
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// Returns `Ok(false)` when the consumer is gone (`BrokenPipe`).
+fn write_response(stdout: &mut io::Stdout, response: &str) -> io::Result<bool> {
+    match writeln!(stdout, "{response}").and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 async fn dispatch(
     current_dir: &Path,

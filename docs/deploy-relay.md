@@ -16,6 +16,10 @@ generates a protected bearer token inside `/var/lib/feanorfs`, and enables
 periodic garbage collection. Its internal HTTP listener is intended only for a
 TLS reverse proxy. Never publish port 3030 directly to an untrusted network.
 
+> Running `feanorfs` clients, agents, or SDKs inside containers instead of the
+> hub/relay image? See [containers.md](containers.md) for headless state,
+> credential, secret-mounting, and mDNS guidance.
+
 ## Run the container
 
 Use a release version rather than `latest` in production:

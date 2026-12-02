@@ -60,6 +60,30 @@ existing bearer token. A numeric legacy endpoint is persisted as the stable
 name only after that authenticated probe succeeds. The CA private key never
 leaves the hub data directory. When a UPnP gateway is present the private hub requests a 30-minute TCP mapping on start and renews it while supervised; this exposes the token-authenticated, CA-pinned TLS port to the internet, and the gateway's UPnP setting is the operator's control.
 
+## Container and sidecar boundary
+
+Containers change where secrets live, not what FeanorFS can protect. Treat the
+container definition and its runtime metadata as untrusted inputs:
+
+- **Keep capabilities out of container metadata.** Invites, E2EE keys, bearer
+  tokens, and recovery passphrases passed through `docker run -e`, Dockerfile
+  `ENV`, or `CMD` argv are readable with `docker inspect` and `/proc`. Mount a
+  `0600` file read-only or pass the value on stdin instead.
+- **Prefer the host or sidecar pattern for untrusted agents.** Run `feanorfs`
+  where it owns the E2EE key, hub token, and `~/.feanorfs` state, spawn the
+  agent there, and bind-mount only that agent's worktree into the untrusted
+  container. The container then holds one worktree and never the credentials
+  for every snapshot.
+- **`FEANORFS_CREDENTIAL_STORE=file` is a fallback, not a hardening step.** It
+  keeps credentials in private workspace configuration when no OS credential
+  store exists, so the container's state volume inherits the same
+  logged-in-account trust boundary described for local files.
+
+FeanorFS isolates data and workspace state, not container processes. A
+container boundary, a read-only worktree mount, or `agent run --jail` can
+confine writes; none of them makes the FeanorFS hub or client a complete
+security sandbox. See [containers.md](containers.md).
+
 ## Adversary model
 
 ### Adversary A: Passive server operator
@@ -158,6 +182,35 @@ limits follow from the shared-workspace trust model:
 
 **Result:** **Defended against for passive capture and wrong-code substitution;
 denial of service remains possible.**
+
+### Peer workspace reads
+
+`feanorfs peer` reads another linked workspace without a checkout. Its
+confidentiality follows the same shared-key model as signals:
+
+- **Redaction is a client-side guard, not a cryptographic boundary.**
+  `peer cat` refuses credential-looking paths by default and requires the
+  explicit `--allow-secrets` override. A peer that shares the workspace E2EE
+  key can decrypt everything anyway; the guard prevents accidental display,
+  not deliberate access.
+- **Virtual reads still authenticate.** `peer ls/find/grep/cat/diff` decode
+  only reachable encrypted trees, and `--at` pins an exact snapshot. A stale
+  or unresolvable snapshot is refused rather than silently substituted.
+- **The hub stays opaque.** Peer reads add no hub route and no plaintext
+  index; they reuse the existing encrypted objects and heads.
+
+### MCP code mode
+
+`feanorfs mcp --code-mode` replaces the compact tool list with one bounded
+`run_script` JavaScript meta-tool plus `describe_tools`. The `psychoscript`
+runtime has no filesystem, network, process, or environment globals and allows
+no nested `run_script`. Scripts are limited to 32 KiB, 32 tool calls,
+15 seconds, and 256 KiB of output, and every call dispatches through the same
+validated compact handlers.
+
+This is an interpreter boundary, not OS or process isolation: each dispatched
+tool still acts with the CLI's own permissions. The default `feanorfs mcp`
+surface keeps its 17 compact tools unchanged.
 
 ### Continuous active-agent reconciliation
 
@@ -430,6 +483,20 @@ FeanorFS's agent workspaces provide **data isolation, not process sandboxing.**
 **What IS isolated (data):** each agent works in its own `worktree/` under the private global workspace state; nothing reaches the main folder or the server without going through `agent land`'s three-way diff. Conflicted paths are blocked from sync with all versions preserved (on disk and as immutable content-addressed blobs). An honest agent cannot make a mess.
 
 **What is NOT isolated (processes):** `agent run` sets the child's working directory — nothing else. The child inherits the full filesystem (absolute-path writes escape the agent folder), network access, and environment variables. An agent that pushes to another repo, exfiltrates secrets, or runs a malicious `build.rs` is not stopped by FeanorFS.
+
+### Opt-in OS write-boundary controls
+
+`feanorfs agent run --jail` and `--readonly` add a child-side write boundary
+through macOS Seatbelt (`sandbox-exec`) or Linux Landlock. `--jail` allows
+writes only under `$FEANORFS_AGENT_DIR`, temporary directories, and any shared
+`CARGO_TARGET_DIR`; `--readonly` denies filesystem writes entirely. Both fail
+closed on unsupported platforms instead of launching an unconfined child.
+
+These controls are explicitly write-boundary confinement, not process
+sandboxing or complete isolation: they do not restrict reads, network access,
+environment inheritance, or process execution beyond the write rule. Use them
+as defense in depth inside a container or harness that already restricts the
+rest.
 
 **Composition rule:** run untrusted or highly autonomous agents inside a sandboxed harness (Claude Code / Cursor sandboxes, containers, `sandbox-exec`, firejail) pointed at the agent folder. FeanorFS contains honest mistakes; the sandbox contains everything else.
 

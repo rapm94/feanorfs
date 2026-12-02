@@ -3,7 +3,7 @@ feanorfs_test_support::isolate_test_process!();
 
 mod cli;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use cli::{
     setup_logging, AgentAction, ConflictsAction, FleetAction, HydrateAction, LoggingMode,
     PeerAction, SyncAction, WorkspaceAction,
@@ -13,7 +13,7 @@ use cli::{
 #[command(name = "feanorfs")]
 #[command(version)]
 #[command(about = "FeanorFS: end-to-end encrypted working-directory sync", long_about = None)]
-struct Cli {
+pub(crate) struct Cli {
     /// Emit machine-readable JSON results instead of human prose.
     #[arg(long, global = true)]
     json: bool,
@@ -23,7 +23,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum Commands {
+pub(crate) enum Commands {
     #[command(flatten)]
     Sync(SyncAction),
     #[command(flatten)]
@@ -77,6 +77,8 @@ enum Commands {
         #[command(subcommand)]
         action: FleetAction,
     },
+    /// Glanceable workspace, sync, agent, conflict, peer, and fleet overview.
+    Overview,
 }
 
 fn logging_mode(command: &Commands) -> LoggingMode {
@@ -106,7 +108,8 @@ fn logging_mode(command: &Commands) -> LoggingMode {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = cli::help::decorate_cli(Cli::command()).get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     let current_dir = std::env::current_dir()?;
 
     if let Err(e) = setup_logging(&current_dir, logging_mode(&cli.command)) {
@@ -143,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Peer { action } => cli::peer::run(&current_dir, action, cli.json).await?,
         Commands::Flow => cli::peer::run_flow(&current_dir, cli.json).await?,
         Commands::Fleet { action } => cli::peer::run_fleet(&current_dir, action, cli.json).await?,
+        Commands::Overview => cli::overview::run_overview(&current_dir, cli.json).await?,
     }
 
     Ok(())
@@ -197,6 +201,8 @@ mod cli_tests {
 
     #[test]
     fn cli_debug_asserts_pass() {
+        Cli::command().debug_assert();
+        cli::help::decorate_cli(Cli::command()).debug_assert();
         Cli::try_parse_from(["feanorfs", "start"]).unwrap();
         Cli::try_parse_from(["feanorfs", "start", "https://x:3030"]).unwrap();
         Cli::try_parse_from(["feanorfs", "start", "fnr1-deadbeef"]).unwrap();
@@ -513,6 +519,44 @@ mod cli_tests {
             "true",
         ])
         .is_err());
+        Cli::try_parse_from(["feanorfs", "overview"]).unwrap();
+        Cli::try_parse_from(["feanorfs", "--json", "overview"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "start",
+            "--invite-file",
+            "/run/secrets/invite",
+            "/tmp/ws",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["feanorfs", "mcp", "--socket", "/tmp/mcp.sock"]).unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "agent",
+            "ask",
+            "orders",
+            "Is currency optional?",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "agent",
+            "ask",
+            "--upstream",
+            "Is currency optional?",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "feanorfs",
+            "agent",
+            "ask",
+            "Is currency optional?",
+            "--downstream",
+            "--wait",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["feanorfs", "agent", "ask", "Broadcast question"]).unwrap();
+        assert!(Cli::try_parse_from(["feanorfs", "agent", "ask"]).is_err());
     }
 
     /// The tray app shells these exact argument shapes (`--` before untrusted values).

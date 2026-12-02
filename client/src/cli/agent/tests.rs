@@ -1,5 +1,6 @@
 use super::messaging::{
-    canonical_presence_paths, notify_about_workspace, signal_workspace_config, FLEET_SIGNAL_ALIAS,
+    canonical_presence_paths, flow_targets_in, notify_about_workspace,
+    resolve_signal_workspace_config, signal_workspace_config, FLEET_SIGNAL_ALIAS,
 };
 use feanorfs_client::Config;
 use feanorfs_common::{
@@ -164,4 +165,111 @@ fn presence_paths_reject_unsafe_spellings() {
             "{path:?} must be rejected"
         );
     }
+}
+
+fn peer_entry(alias: &str, workspace: &str, direction: PeerDirection) -> PeerEntry {
+    PeerEntry {
+        alias: alias.to_string(),
+        workspace: workspace.to_string(),
+        direction,
+        endpoint: None,
+        credential_ref: None,
+    }
+}
+
+#[test]
+fn flow_targets_resolves_across_global_and_workspace_state() {
+    let global = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = [global.path(), workspace.path()];
+
+    // Neither directory has downstream peers yet.
+    assert!(flow_targets_in(&dirs, true, false).is_err());
+
+    // Downstream peer registered in global state resolves even when workspace state is empty.
+    feanorfs_agent_core::fleet::add_peer(
+        global.path(),
+        peer_entry("gateway", "fsw1-gw", PeerDirection::Downstream),
+    )
+    .unwrap();
+    assert_eq!(
+        flow_targets_in(&dirs, true, false).unwrap(),
+        vec!["gateway".to_string()]
+    );
+
+    // Duplicate alias across global and workspace state deduplicates cleanly.
+    feanorfs_agent_core::fleet::add_peer(
+        workspace.path(),
+        peer_entry("gateway", "fsw1-gw", PeerDirection::Downstream),
+    )
+    .unwrap();
+    feanorfs_agent_core::fleet::add_peer(
+        workspace.path(),
+        peer_entry("worker", "fsw1-worker", PeerDirection::Downstream),
+    )
+    .unwrap();
+    assert_eq!(
+        flow_targets_in(&dirs, true, false).unwrap(),
+        vec!["gateway".to_string(), "worker".to_string()]
+    );
+
+    // Falls back to workspace state when global has no peers of the requested direction.
+    feanorfs_agent_core::fleet::add_peer(
+        workspace.path(),
+        peer_entry("orders", "fsw1-orders", PeerDirection::Upstream),
+    )
+    .unwrap();
+    assert_eq!(
+        flow_targets_in(&dirs, false, true).unwrap(),
+        vec!["orders".to_string()]
+    );
+}
+
+#[test]
+fn resolve_signal_workspace_config_prefers_primary_then_falls_back() {
+    let global = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = [global.path(), workspace.path()];
+
+    assert!(resolve_signal_workspace_config(&dirs).is_none());
+
+    // Configure fleet-signal in workspace fallback first.
+    let mut ws_cfg = signal_config();
+    ws_cfg.workspace_id = "fsw1-signal-ws".to_string();
+    let ws_secret = serde_json::json!({
+        "config": ws_cfg,
+        "base": "/tmp/ws-signal"
+    })
+    .to_string();
+    feanorfs_agent_core::fleet::save_fleet_manifest(workspace.path(), &signal_manifest(true))
+        .unwrap();
+    feanorfs_agent_core::fleet::add_peer(workspace.path(), signal_peer()).unwrap();
+    feanorfs_agent_core::fleet::set_peer_secret(workspace.path(), FLEET_SIGNAL_ALIAS, &ws_secret)
+        .unwrap();
+
+    let (fallback_cfg, fallback_base) =
+        resolve_signal_workspace_config(&dirs).expect("workspace fallback must resolve");
+    assert_eq!(fallback_cfg.workspace_id, "fsw1-signal-ws");
+    assert_eq!(fallback_base.as_deref(), Some(Path::new("/tmp/ws-signal")));
+
+    // Configure fleet-signal in primary (global) state and confirm it wins over workspace.
+    let mut global_cfg = signal_config();
+    global_cfg.workspace_id = "fsw1-signal-global".to_string();
+    let global_secret = serde_json::json!({
+        "config": global_cfg,
+        "base": "/tmp/global-signal"
+    })
+    .to_string();
+    feanorfs_agent_core::fleet::save_fleet_manifest(global.path(), &signal_manifest(true)).unwrap();
+    feanorfs_agent_core::fleet::add_peer(global.path(), signal_peer()).unwrap();
+    feanorfs_agent_core::fleet::set_peer_secret(global.path(), FLEET_SIGNAL_ALIAS, &global_secret)
+        .unwrap();
+
+    let (primary_cfg, primary_base) =
+        resolve_signal_workspace_config(&dirs).expect("primary global config must win");
+    assert_eq!(primary_cfg.workspace_id, "fsw1-signal-global");
+    assert_eq!(
+        primary_base.as_deref(),
+        Some(Path::new("/tmp/global-signal"))
+    );
 }
