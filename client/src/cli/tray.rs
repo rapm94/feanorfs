@@ -204,6 +204,8 @@ pub async fn run(current_dir: &Path, action: TrayAction, json: bool) -> anyhow::
                     accept_join: true,
                     recovery_invite: Some(invite),
                     pair_code: None,
+                    invite_file: None,
+                    invite_stdin: false,
                 },
             )
             .await;

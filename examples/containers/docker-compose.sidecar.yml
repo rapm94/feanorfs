@@ -1,0 +1,105 @@
+# Strongest Compose isolation: the sidecar owns $FEANORFS_HOME (E2EE key,
+# hub token, config, refs, objects, and local state) in private `sidecar-state`.
+# The networkless sandbox has no network and no secret mount; it sees only the
+# plain `/workspace` checkout (zero FeanorFS metadata or credentials) and the
+# sidecar's MCP socket.
+#
+# Run from this directory after creating ./secrets/feanorfs-invite:
+#   docker compose -f docker-compose.sidecar.yml up --build
+name: feanorfs-containers-sidecar
+
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.relay
+    command:
+      - serve
+      - --allow-http
+      - --port
+      - "3030"
+      - --data-dir
+      - /var/lib/feanorfs
+      - --gc-interval
+      - "3600"
+    ports:
+      - "127.0.0.1:3030:3030"
+    volumes:
+      - hub-data:/var/lib/feanorfs
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test "$$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3030/api/workspaces)" = "401"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+  feanorfs-sidecar:
+    build:
+      context: ../..
+      dockerfile: examples/containers/Dockerfile.agent
+    depends_on:
+      hub:
+        condition: service_healthy
+    entrypoint:
+      - /usr/local/bin/entrypoint-sidecar.sh
+    environment:
+      FEANORFS_HOME: /var/lib/feanorfs
+      FEANORFS_CREDENTIAL_STORE: file
+      FEANORFS_INVITE_FILE: /run/secrets/feanorfs-invite
+      FEANORFS_WORKSPACE_DIR: /workspace
+      FEANORFS_MCP_SOCKET: /run/feanorfs-mcp/mcp.sock
+    volumes:
+      - ./secrets/feanorfs-invite:/run/secrets/feanorfs-invite:ro
+      - sidecar-state:/var/lib/feanorfs
+      - workspace-share:/workspace
+      - mcp-sock:/run/feanorfs-mcp
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -S /run/feanorfs-mcp/mcp.sock
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+  agent-sandbox:
+    build:
+      context: ../..
+      dockerfile: examples/containers/Dockerfile.agent
+    depends_on:
+      feanorfs-sidecar:
+        condition: service_healthy
+    network_mode: none
+    working_dir: /workspace
+    entrypoint:
+      - /bin/sleep
+      - infinity
+    environment:
+      FEANORFS_AGENT: sandbox-worker
+      FEANORFS_MCP_SOCKET: /run/feanorfs-mcp/mcp.sock
+    volumes:
+      - workspace-share:/workspace
+      - mcp-sock:/run/feanorfs-mcp
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+volumes:
+  hub-data:
+  sidecar-state:
+  workspace-share:
+  mcp-sock:

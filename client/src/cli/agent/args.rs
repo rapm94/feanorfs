@@ -155,8 +155,14 @@ pub enum AgentAction {
     },
     /// Ask one service, or every upstream/downstream peer, a bounded question.
     Ask {
-        /// Target service alias. Omit when using `--upstream`/`--downstream`.
-        target: Option<String>,
+        /// Target service alias (when passing two positionals), or the question
+        /// itself when targeting `--upstream`/`--downstream` or broadcasting.
+        #[arg(value_name = "TARGET_OR_QUESTION")]
+        first: String,
+        /// Question about endpoints, payloads, error codes, or business rules
+        /// (when a target alias is given first).
+        #[arg(value_name = "QUESTION")]
+        second: Option<String>,
         /// Ask every upstream provider.
         #[arg(long, conflicts_with = "downstream")]
         upstream: bool,
@@ -166,8 +172,6 @@ pub enum AgentAction {
         /// Wait up to 300 seconds for an answer.
         #[arg(long)]
         wait: bool,
-        /// Question about endpoints, payloads, error codes, or business rules.
-        question: String,
     },
     /// Record this agent's active presence, or display active fleet presence.
     Presence {

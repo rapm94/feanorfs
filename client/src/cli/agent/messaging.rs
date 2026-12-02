@@ -7,6 +7,7 @@ use feanorfs_common::{
     FLEET_DEFAULT_PRESENCE_TTL_MS,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,8 +21,13 @@ pub(super) fn agent_sender(explicit: Option<String>) -> String {
         .unwrap_or_else(|| "human".to_string())
 }
 
-/// Resolve flow recipients: explicit downstream/upstream peers, or broadcast.
-fn flow_targets(state_dir: &Path, downstream: bool, upstream: bool) -> Result<Vec<String>> {
+/// Resolve flow recipients across the supplied fleet state directories,
+/// deduplicating aliases across directories.
+pub(super) fn flow_targets_in(
+    dirs: &[&Path],
+    downstream: bool,
+    upstream: bool,
+) -> Result<Vec<String>> {
     if !downstream && !upstream {
         return Ok(vec!["*".to_string()]);
     }
@@ -30,20 +36,33 @@ fn flow_targets(state_dir: &Path, downstream: bool, upstream: bool) -> Result<Ve
     } else {
         PeerDirection::Upstream
     };
-    let registry = feanorfs_agent_core::fleet::list_peers(state_dir)?;
-    let targets = registry
-        .peers
-        .into_iter()
-        .filter(|peer| peer.direction == direction)
-        .map(|peer| peer.alias)
-        .collect::<Vec<_>>();
+    let mut targets = BTreeSet::new();
+    for dir in dirs {
+        let registry = feanorfs_agent_core::fleet::list_peers(dir)?;
+        for peer in registry.peers {
+            if peer.direction == direction {
+                targets.insert(peer.alias);
+            }
+        }
+    }
     if targets.is_empty() {
         anyhow::bail!(
             "no {} peers are configured in the fleet registry",
             if downstream { "downstream" } else { "upstream" }
         );
     }
-    Ok(targets)
+    Ok(targets.into_iter().collect())
+}
+
+/// Resolve flow recipients: explicit downstream/upstream peers across global and
+/// workspace fleet state, or broadcast.
+fn flow_targets(state_dir: &Path, downstream: bool, upstream: bool) -> Result<Vec<String>> {
+    match feanorfs_agent_core::workspace_layout::global_state_root() {
+        Ok(global) if global != state_dir => {
+            flow_targets_in(&[global.as_path(), state_dir], downstream, upstream)
+        }
+        _ => flow_targets_in(&[state_dir], downstream, upstream),
+    }
 }
 
 /// Fleet service alias that designates a dedicated signal workspace.
@@ -75,6 +94,21 @@ pub(super) fn signal_workspace_config(state_dir: &Path) -> Option<(Config, Optio
     serde_json::from_str::<SignalPeerConnection>(&secret)
         .ok()
         .map(|connection| (connection.config, connection.base))
+}
+
+/// Resolves the first usable `fleet-signal` config across candidate state
+/// directories.
+pub(super) fn resolve_signal_workspace_config(dirs: &[&Path]) -> Option<(Config, Option<PathBuf>)> {
+    dirs.iter().find_map(|dir| signal_workspace_config(dir))
+}
+
+fn fleet_signal_workspace_config(workspace_state: &Path) -> Option<(Config, Option<PathBuf>)> {
+    match feanorfs_agent_core::workspace_layout::global_state_root() {
+        Ok(global) if global != workspace_state => {
+            resolve_signal_workspace_config(&[global.as_path(), workspace_state])
+        }
+        _ => signal_workspace_config(workspace_state),
+    }
 }
 
 /// Tags `about_workspace` with the local workspace ID when a dedicated
@@ -159,7 +193,7 @@ pub(super) async fn notify(current_dir: &Path, json: bool, args: NotifyArgs) -> 
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let signal_config = signal_workspace_config(&state);
+    let signal_config = fleet_signal_workspace_config(&state);
     let (transport_root, transport) = match signal_config.as_ref() {
         Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
         None => (control_root.as_path(), &config),
@@ -218,7 +252,7 @@ pub(super) async fn ask(current_dir: &Path, json: bool, args: AskArgs) -> Result
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let signal_config = signal_workspace_config(&state);
+    let signal_config = fleet_signal_workspace_config(&state);
     let (transport_root, transport) = match signal_config.as_ref() {
         Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
         None => (control_root.as_path(), &config),
@@ -344,7 +378,7 @@ pub(super) async fn presence(current_dir: &Path, json: bool, paths: Vec<String>)
         return Ok(());
     }
     let touch_paths = canonical_presence_paths(&paths)?;
-    let signal_config = signal_workspace_config(&state);
+    let signal_config = fleet_signal_workspace_config(&state);
     let (transport_root, transport) = match signal_config.as_ref() {
         Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
         None => (control_root.as_path(), &config),

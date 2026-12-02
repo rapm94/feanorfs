@@ -46,8 +46,8 @@ It syncs files on disk (including gitignored/untracked paths — often the point
 - **One verb onboarding** — on the first computer, `feanorfs start [folder]` creates a secure private hub; on another computer it securely pairs on-LAN (`fnp1-…`), through an off-LAN rendezvous (`fnp2-…`), or joins (`fnr1-…`). The same command syncs, installs the automatic supervisor service, and returns.
 - **Reversible folder lifecycle** — `feanorfs stop [folder]`, or **Stop Mirroring This Folder…** in the tray, removes automatic sync and the tray entry while preserving ordinary files and encrypted setup for a later `start`.
 - **Recoverable workspace list** — moved, deleted, or disconnected folders are labeled unavailable instead of failing when clicked; the tray can explicitly remove only those list entries after warning about offline external drives.
-- **Truthful diagnostics and repair** — `feanorfs doctor` verifies encryption, format-v3 trees, the automatic supervisor-owned hub/workspace services, tray registration, authenticated mirror reachability, and local state; `--json` exposes the same non-secret checks to automation. **Check System Health…** presents redacted native results in the tray and offers explicit repair through the ordinary secure `start` lifecycle instead of sending desktop users to Terminal.
-- **Safe release awareness** — `feanorfs update` and the tray's **Check for Updates…** compare the installed semantic version with GitHub's official stable release through a bounded HTTPS-only request. `update --periodic` throttles per machine (24 h window) so scheduled checks and `doctor` report the same typed result. Results must point to the exact matching `github.com/rapm94/feanorfs` tag; FeanorFS never downloads, installs, or executes update code automatically.
+- **Truthful diagnostics and overview** — `feanorfs overview` gives a read-only, fail-soft summary of local state, background services, agents, pending conflicts, linked peers, and active fleet presence (with `--json`). `feanorfs doctor` verifies encryption, format-v3 trees, the automatic supervisor-owned hub/workspace services, tray registration, authenticated mirror reachability, and local state; `--json` exposes the same non-secret checks to automation. **Check System Health…** presents redacted native results in the tray and offers explicit repair through the ordinary secure `start` lifecycle instead of sending desktop users to Terminal. `feanorfs --help` and `feanorfs agent --help` group commands into everyday vs. advanced sections for easier discovery.
+- **Safe release awareness** — `feanorfs update` and the tray's **Check for Updates…** compare the installed semantic version with GitHub's official stable release through a bounded HTTPS-only request. `update --periodic` throttles per machine (24 h window) so scheduled checks and `doctor` report the same typed result. Results must point to the exact matching `github.com/rapm94/feanorfs` tag. An explicit `feanorfs update --apply` may download only the canonical platform archive and replace a standalone binary after verifying its published SHA-256; it refuses root, Homebrew, and cargo-managed installs. Silent or scheduled updates stay prohibited.
 - **Native lifecycle** — one supervisor login job owns the private hub, every workspace watcher, and the desktop tray at login through launchd on macOS, a user service manager on Linux, or Task Scheduler on Windows; Windows additionally keeps a separate interactive tray task because UI sessions require it. No `nohup`, PID files, or manual reboot setup.
 - **Native credential protection** — unattended keys and tokens live in macOS Keychain for signed releases, Windows Credential Manager, or Linux Secret Service; config JSON keeps only a random reference, with a private-file fallback for unsigned macOS/source builds or unavailable stores.
 - **Native secure transport** — the automatic private hub and advanced `feanorfs serve` path use Rustls HTTPS, a durable private CA, generated bearer authentication, and normal certificate verification. Fresh automatic hubs prefer port 3030 but persist a different available port when it is occupied; their stable CA-bound `.local` name also survives DHCP changes without router reservations.
@@ -58,14 +58,19 @@ It syncs files on disk (including gitignored/untracked paths — often the point
 - **Secure off-LAN private hubs** — `feanorfs start --relay https://… [folder]` gives an owned private hub an outbound-only opaque route; the same stored relay makes **Pair Another Computer…** emit `fnp2-…`. Pairing remains SPAKE2/AEAD protected, while synchronization crosses the relay as the hub's existing Rustls byte stream. The relay never sees the bearer token, workspace ID, object paths, or file ciphertext inside TLS.
 - **Self-hosted opaque relay** — there is no default hosted relay. Trusted tags publish a non-root amd64/arm64 OCI image with a read-only runtime, protected persistent identity, authenticated health check, SBOM, and provenance. It runs the same `feanorfs serve --relay` binary behind an operator-owned TLS proxy; see [deploy-relay.md](docs/deploy-relay.md).
 - **Single binary** — install `feanorfs` once; `start` owns the normal client/hub lifecycle, `serve` remains the advanced foreground/server path, and `start --local` keeps the non-portable in-process mode.
-- **Agent loop** — `spawn` → `status` → `refresh` → `land` → `conflicts keep`. Data isolation, not process sandboxing.
+- **Agent loop** — `spawn` → `status` → `refresh` → `land` → `conflicts keep`. Data isolation, not process sandboxing. Opt-in `feanorfs agent run --jail`/`--readonly` adds macOS Seatbelt or Linux Landlock write-boundary confinement child-side (not full process sandboxing), and `--ephemeral` removes a clean settled worktree.
 - **Continuous active agents (no Git, no push/pull)** — `feanorfs agent run <name> -- <command>` activates continuous reconciliation for the command's lifetime (configured runners activate it for their agent): saved changes land automatically after a quiet burst, untouched remote paths refresh automatically, overlapping edits pause as explicit conflicts, and signal-linked feedback wakes promptly. No `sync`/`push`/`pull`/`land`/`refresh` commands, no Git repository, no content merging; `spawn` alone and upgrades never activate dormant agents. See [usage](docs/usage.md#continuous-active-agents) and [agent communication](docs/agent-communication.md#continuous-wakeup-active-agents).
 - **Optional local agent runner (explicit activation)** — an operator can configure one fixed local command for one spawned agent, then explicitly start it to consume that agent’s direct requests. It never automatically replays uncertain work; stop/reset recovery is explicit. This is separate from signal transport; see the [runner runbook](docs/usage.md#agent-runner) and [local delivery rules](docs/agent-communication.md#local-runner-delivery).
 - **Conflict surfacing** — `.original`/`.local`/`.cloud` triples; bare `feanorfs conflicts` lists pending paths.
 - **Operational history** — `feanorfs log` inspects reachable snapshots and `feanorfs undo` records a restored tree without rewriting history.
 - **Crash-safe migration** — durable client journal and server write fence make format-v3 migration and rekey resumable.
 - **Lazy hydration**, **local cache**, **catch-up summary**, **library + `--json` API**.
-- **Orchestrator surfaces** — hidden `events` (NDJSON) and `mcp` (MCP protocol + tools).
+- **Cross-repo Virtual WIP and fleet visibility** — `feanorfs peer` (`add`, `remove`, `status`, `ls`, `find`, `grep`, `cat`, `diff`, `watch`) reads, searches, and diffs linked workspaces without a checkout; `feanorfs fleet init|join|status` and `feanorfs flow` map a multi-service fleet; `feanorfs agent notify`, `agent ask`, and `agent presence` carry upstream/downstream WIP awareness. Listed paths stay virtual; `peer cat` redacts credential-looking paths unless `--allow-secrets` is explicit.
+- **Disk relief and worktree hygiene** — `feanorfs disk` reports working-tree, agent, cache, and local-hub bytes; `feanorfs gc [--idle-minutes 30]` hardlinks duplicate ciphertext and hibernates idle agents; `feanorfs agent hibernate <name>` and `feanorfs agent prune [--idle-minutes 30]` remove regeneratable build trees. `agent spawn` uses CoW reflink cloning where the filesystem supports it.
+- **Watcher and sync/hub performance** — one shared multiplexed watcher (`service watch-all`) is the supervisor default, with `FEANORFS_MULTIPLEX_WATCHER=0` as the per-workspace opt-out; adaptive debounce settles after `120 ms` of quiet with a `500 ms` burst cap; `local_state.wal`, `O(k · depth)` Merkle splice, and parallel prepared-tree uploads cut single-edit latency.
+- **Lightweight embedding** — `feanorfs-agent-core --no-default-features` and the `@feanorfs/agent`/C ABI surfaces embed the engine without the CLI or coordination state machines.
+- **Orchestrator surfaces** — hidden `events` (NDJSON) and `mcp` over stdio or a `0600` Unix socket (`mcp --socket` / `mcp --connect`): 17 compact tools by default, plus `feanorfs mcp --code-mode` for one bounded `run_script` JavaScript meta-tool.
+- **Containers and headless embedding** — no tray or login manager is required; bootstrap non-interactively via `feanorfs start --invite-file` / `--invite-stdin`, bridge isolated sidecars via `mcp --socket` / `--connect`, or embed via Rust/Node/C SDKs. See [docs/containers.md](docs/containers.md) and [examples/containers/](examples/containers/README.md).
 - **Server GC** — `feanorfs serve --gc-only`; periodic `--gc-interval` while serving.
 
 ## Architecture
@@ -209,7 +214,20 @@ CLI-only users can download the matching attested cargo-dist archive from the
 GitHub Release and place its `feanorfs` binary on `PATH`; no executable
 cargo-dist installer scripts are published.
 
+### Containers and headless embedding
+
+The CLI has no GUI or tray dependency; a container image needs only the binary,
+a writable state volume, and `ca-certificates`. Set `FEANORFS_HOME` outside the
+project, use `FEANORFS_CREDENTIAL_STORE=file` when no OS keyring exists, and
+run `--foreground`/`--no-watch` instead of a login service. Applications can
+also embed the engine through `feanorfs-agent-core`, `@feanorfs/agent`, or the
+`feanorfs-ffi` C ABI, or keep FeanorFS on the host and bind-mount only an agent
+worktree. See [docs/containers.md](docs/containers.md) for all four patterns,
+a minimal Dockerfile, and the secret-mounting rules.
+
 ### From source
+
+Rust 1.100 (`1.100.1`) or later is required.
 
 ```bash
 cargo install --path client --bin feanorfs

@@ -1,0 +1,93 @@
+# Direct container-embedded agents: each agent container owns its own FeanorFS
+# state and joins the same workspace through a mounted invite file.
+#
+# Run from this directory after creating ./secrets/feanorfs-invite:
+#   docker compose -f docker-compose.yml up --build
+name: feanorfs-containers
+
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.relay
+    command:
+      - serve
+      - --allow-http
+      - --port
+      - "3030"
+      - --data-dir
+      - /var/lib/feanorfs
+      - --gc-interval
+      - "3600"
+    ports:
+      - "127.0.0.1:3030:3030"
+    volumes:
+      - hub-data:/var/lib/feanorfs
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test "$$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3030/api/workspaces)" = "401"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+  agent-a:
+    build:
+      context: ../..
+      dockerfile: examples/containers/Dockerfile.agent
+    depends_on:
+      hub:
+        condition: service_healthy
+    entrypoint:
+      - /usr/local/bin/entrypoint-agent.sh
+    environment:
+      FEANORFS_AGENT: agent-a
+      FEANORFS_HOME: /var/lib/feanorfs
+      FEANORFS_CREDENTIAL_STORE: file
+      FEANORFS_INVITE_FILE: /run/secrets/feanorfs-invite
+    volumes:
+      - ./secrets/feanorfs-invite:/run/secrets/feanorfs-invite:ro
+      - agent-a-state:/var/lib/feanorfs
+      - agent-a-work:/workspace
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+  agent-b:
+    build:
+      context: ../..
+      dockerfile: examples/containers/Dockerfile.agent
+    depends_on:
+      hub:
+        condition: service_healthy
+    entrypoint:
+      - /usr/local/bin/entrypoint-agent.sh
+    environment:
+      FEANORFS_AGENT: agent-b
+      FEANORFS_HOME: /var/lib/feanorfs
+      FEANORFS_CREDENTIAL_STORE: file
+      FEANORFS_INVITE_FILE: /run/secrets/feanorfs-invite
+    volumes:
+      - ./secrets/feanorfs-invite:/run/secrets/feanorfs-invite:ro
+      - agent-b-state:/var/lib/feanorfs
+      - agent-b-work:/workspace
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+
+volumes:
+  hub-data:
+  agent-a-state:
+  agent-a-work:
+  agent-b-state:
+  agent-b-work:

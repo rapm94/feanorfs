@@ -748,3 +748,271 @@ return {
         assert_eq!(globals["tool_calls"], 0);
     }
 }
+
+#[tokio::test]
+async fn mcp_connect_rejects_code_mode_override() {
+    let error = super::run_mcp_with_options(
+        Path::new("."),
+        super::McpOptions {
+            code_mode: true,
+            socket: None,
+            connect: Some(std::path::PathBuf::from("/tmp/feanorfs-mcp.sock")),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("configured on the `--socket` server"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+async fn socket_round_trip(socket_path: &Path, request: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let stream = tokio::net::UnixStream::connect(socket_path).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    write_half
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[cfg(unix)]
+async fn spawn_socket_server(
+    socket_path: &Path,
+    code_mode: bool,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let listener = super::socket::bind_socket_listener(socket_path).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(super::socket::serve_listener(
+        listener,
+        socket_path.parent().unwrap().to_path_buf(),
+        code_mode,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    (shutdown_tx, server)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_socket_serves_compact_and_code_mode_requests() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let compact_path = dir.path().join("mcp.sock");
+    let listener = super::socket::bind_socket_listener(&compact_path).unwrap();
+    let mode = std::fs::metadata(&compact_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "socket must be private to its owner");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(super::socket::serve_listener(
+        listener,
+        dir.path().to_path_buf(),
+        false,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    let initialize = socket_round_trip(
+        &compact_path,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "feanorfs");
+    let list = socket_round_trip(
+        &compact_path,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(
+        !compact_path.exists(),
+        "socket file must be removed on shutdown"
+    );
+
+    let code_path = dir.path().join("code.sock");
+    let (shutdown_tx, server) = spawn_socket_server(&code_path, true).await;
+    let list = socket_round_trip(
+        &code_path,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["run_script", "describe_tools"]);
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_socket_refuses_non_socket_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("mcp.sock");
+    std::fs::write(&file_path, b"keep me").unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::socket::serve_mcp_socket(dir.path(), &file_path, false),
+    )
+    .await
+    .expect("a non-socket path must fail before accepting connections")
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("refusing to replace non-socket path"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"keep me");
+
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::socket::serve_mcp_socket(dir.path(), &link, false),
+    )
+    .await
+    .expect("a symlink must fail before accepting connections")
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("refusing to replace non-socket path"),
+        "{error}"
+    );
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"target");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_socket_rejects_oversized_line_bounded() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("mcp.sock");
+    let (shutdown_tx, server) = spawn_socket_server(&socket_path, false).await;
+
+    for with_newline in [false, true] {
+        let stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut payload = vec![b'x'; super::MAX_MCP_LINE_BYTES + 1024];
+        if with_newline {
+            payload.push(b'\n');
+        }
+        // The server may close the connection while we are still writing.
+        let _ = write_half.write_all(&payload).await;
+        let _ = write_half.flush().await;
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("oversized frames must be rejected promptly")
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds"));
+        assert!(
+            line.len() < 4096,
+            "rejection must stay bounded, got {} bytes",
+            line.len()
+        );
+    }
+
+    // The listener survives an oversized frame and keeps serving.
+    let ok = socket_round_trip(
+        &socket_path,
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(ok["result"]["serverInfo"]["name"], "feanorfs");
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_connect_bridge_forwards_jsonrpc_and_exits_cleanly_on_eof() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("mcp.sock");
+    let (shutdown_tx, server) = spawn_socket_server(&socket_path, false).await;
+
+    let (mut client_input, bridge_input) = tokio::io::duplex(64 * 1024);
+    let (bridge_output, client_output) = tokio::io::duplex(64 * 1024);
+    let stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+    let bridge = tokio::spawn(super::socket::bridge_streams(
+        bridge_input,
+        bridge_output,
+        stream,
+    ));
+    let mut responses = BufReader::new(client_output);
+    for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} });
+        client_input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        client_input.flush().await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            responses.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id);
+        if id == 1 {
+            assert_eq!(response["result"]["serverInfo"]["name"], "feanorfs");
+        } else {
+            assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 17);
+        }
+    }
+
+    // Closing stdin must half-close the socket so the server flushes and the
+    // bridge exits instead of hanging on the response side.
+    drop(client_input);
+    tokio::time::timeout(std::time::Duration::from_secs(5), bridge)
+        .await
+        .expect("bridge must exit after stdin EOF")
+        .unwrap()
+        .unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

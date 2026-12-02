@@ -223,6 +223,48 @@ Options:
 
 Human output is concise. Global `--json` emits the stable result types below.
 
+## Cross-repo WIP messaging
+
+`peer`, `fleet`, and the WIP verbs let agents coordinate across linked
+workspaces without checking them out:
+
+```text
+feanorfs peer add <alias> <target> [--direction upstream|downstream|peer] \
+  [--watch <glob>] [--expose <glob>]
+feanorfs peer status
+feanorfs peer ls|find|grep|cat|diff|watch <alias> ...
+
+feanorfs fleet init <fleet-id> [--signal-workspace <fsw1-…>]
+feanorfs fleet join <manifest-file> [--materialize <alias>...] [--link <alias=target>...]
+feanorfs fleet status
+feanorfs flow
+
+feanorfs agent notify <summary> [--downstream] [--upstream] [--about <snapshot>] \
+  [--about-workspace <alias>]
+feanorfs agent ask [target] <question> [--upstream] [--downstream] [--wait]
+feanorfs agent presence [--paths <path>...]
+```
+
+- **Notify** records one bounded WIP summary and routes it over a declared
+  `fleet-signal` peer when the fleet has one; `--upstream` addresses providers
+  and `--downstream` addresses consumers. `--about-workspace` defaults to the
+  local workspace and names the foreign peer whose snapshot the summary
+  concerns.
+- **Ask** sends one bounded question to a named service, or to every
+  upstream/downstream peer; `--wait` waits up to 300 seconds. Answers use the
+  ordinary reply path and remain subject to the same advisory identity and
+  shared-key boundaries as every other signal.
+- **Presence** records the canonical paths an agent is touching in local
+  `presence.json` for hook and overlap reads; without `--paths` it displays
+  active fleet presence.
+- **Peer reads stay virtual.** `peer ls/find/grep/cat/diff` decode reachable
+  encrypted trees without a checkout. `peer cat` redacts credential-looking
+  paths by default; `--allow-secrets` is an explicit client-side override, not
+  a cryptographic boundary between participants who share the E2EE key.
+
+No new message kind, hub route, or wire field is introduced: these commands
+reuse the existing signal, snapshot, and encrypted-tree surfaces.
+
 ## JSON contracts
 
 ```json

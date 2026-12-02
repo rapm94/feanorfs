@@ -362,6 +362,7 @@ Log verbosity can be tuned via `RUST_LOG` (see [Environment](#environment) below
 | Command | Purpose |
 |---|---|
 | `start` | Create, join, or resume a workspace — then sync and enable automatic background sync |
+| `overview` | Glanceable summary of local state, background services, agents, conflicts, peers, and fleet presence |
 | `stop` | Stop mirroring a folder and remove it from the tray while preserving files and encrypted setup |
 | `sync` | Upload/download changes; enters watch mode by default |
 | `status` | Read-only diff vs the mirror |
@@ -372,13 +373,33 @@ Log verbosity can be tuned via `RUST_LOG` (see [Environment](#environment) below
 | `service` | Inspect or repair automatic per-workspace background sync |
 | `pair` | Share this configured workspace with another computer using a single-use LAN code |
 | `doctor` | Troubleshoot lifecycle/config or collect privacy-safe migration evidence |
-| `update` | Check the official stable release without downloading or installing it |
+| `update` | Check the official stable release; `--apply` replaces a standalone binary after checksum verification |
 | `serve` | Run a blob hub |
 | `migrate` | Upgrade legacy workspaces to format v3 encrypted snapshots |
 | `agent` | Isolated agent workspaces (`status`, `spawn`, `land`, …) |
 | `conflicts` | List and resolve sync conflicts (`keep`, `show`) |
+| `peer` | Read, search, diff, and watch linked workspaces without a checkout |
+| `fleet` / `flow` | Build or join a cross-workspace fleet manifest, or render its flow graph |
+| `disk` / `gc` | Report local storage, deduplicate blobs, and hibernate idle agents |
 
 Hidden aliases remain for scripts: `push`, `pull`, `watch`, `prune-ignored`, `events`, `mcp`, `conflicts open`, `conflicts history`. The former `setup`/`init`, `join`, `attach`, `connect`, `show-key`, and `workspaces` aliases are gone; use `feanorfs start` instead (plus `config --key`, `agent status`, and `agent land` for their narrower jobs).
+
+### Containers and headless embedding
+
+`feanorfs` runs without a desktop session or tray. In a container, set
+`FEANORFS_HOME` to a writable volume outside the project, use
+`FEANORFS_CREDENTIAL_STORE=file` when no OS credential store exists, bootstrap
+non-interactively with `feanorfs start --invite-file <PATH>` or
+`--invite-stdin`, and prefer `feanorfs start … --foreground`,
+`feanorfs sync --no-watch`, or a one-shot `feanorfs agent run` instead of a
+login service. For sidecar isolation, serve MCP over a private Unix socket
+(`feanorfs mcp --code-mode --socket <PATH>`) and connect from an unprivileged
+agent container with `feanorfs mcp --connect <PATH>`. Embedders can link
+`feanorfs-agent-core`, `@feanorfs/agent`, or the `feanorfs-ffi` C ABI. See
+[containers.md](containers.md) and
+[examples/containers/](../examples/containers/README.md) for the four supported
+patterns, ready-to-run Compose stacks, and the rule that capabilities, keys,
+and tokens never go into container `ENV` or `CMD` argv.
 
 ### `start` — create, join, or resume (recommended entry point)
 
@@ -392,6 +413,8 @@ feanorfs start fnh1-… ~/projects/existing-app     # refresh trust after hub id
 feanorfs start https://my-server.com:3030         # create on server
 feanorfs start 127.0.0.1:3030                     # unambiguous bare host:port (https:// added)
 feanorfs start fnr1-…                             # join from invite
+feanorfs start --invite-file /run/secrets/feanorfs-invite ~/projects/my-app --accept-join
+feanorfs start --invite-stdin ~/projects/my-app < /run/secrets/feanorfs-invite
 feanorfs start fnp1-… ~/projects/my-app           # secure LAN pair + join + run at login
 feanorfs start fnp2-… ~/projects/my-app           # secure off-LAN pair through embedded relay URL
 feanorfs start fnr1-… ~/projects/my-app           # join into folder + run at login
@@ -404,8 +427,10 @@ feanorfs start --foreground                       # keep watcher attached to ter
 
 | Flag / positional | Description |
 |---|---|
-| `target` (first positional) | Server URL, unambiguous `localhost`/IP/dotted `host:port`, `fnh1-…` hub invite, `fnp1-…` LAN or `fnp2-…` off-LAN pairing capability, `fnr1-…` workspace invite, or folder path. Use `https://` for a custom single-label server name. |
+| `target` (first positional) | Server URL, unambiguous `localhost`/IP/dotted `host:port`, `fnh1-…` hub invite, `fnp1-…` LAN or `fnp2-…` off-LAN pairing capability, `fnr1-…` workspace invite, or folder path (or destination folder when `--invite-file`/`--invite-stdin` is set). Use `https://` for a custom single-label server name. |
 | `folder` (second positional) | Destination folder when the target is a server, pairing code, or invite (default: current directory) |
+| `--invite-file <PATH>` | Read one `fnr1-…`, `fnh1-…`, or `fnp1/fnp2` capability from a secret file (up to 16 KiB; follows symlinks) instead of argv or env |
+| `--invite-stdin` | Read one invite or pairing capability line from bounded stdin instead of argv or env |
 | `--workspace`, `-w` | Explicit workspace ID for advanced/manual setup; new mirrors receive an opaque random `fsw1-…` ID when omitted |
 | `--encryption-key` | Manual re-link with the existing 64-character lowercase-hex recovery key (requires `--workspace`; human passphrases are rejected before configuration is written) |
 | `--server-token`, `--token` | Server access token |
@@ -413,6 +438,7 @@ feanorfs start --foreground                       # keep watcher attached to ter
 | `--local` | Embedded in-process hub (no remote server) |
 | `--host` | Create/reuse this computer's secure private hub and run it automatically at login |
 | `--relay <HTTPS-URL>` | Create/reuse this computer's private hub and persist an outbound opaque relay route (`FEANORFS_RELAY`) |
+| `--accept-join` | Accept the displayed non-empty-folder join plan without prompting |
 | `--no-watch` | Sync once and exit (no watch loop) |
 | `--foreground` | Keep the watcher attached to the terminal instead of installing a user service |
 
@@ -725,6 +751,7 @@ includes `"report_version": 1` so collectors can reject incompatible schemas.
 feanorfs update
 feanorfs --json update
 feanorfs update --periodic        # throttled: reuse the last result for 24 h
+feanorfs update --apply           # opt-in: verify SHA-256, then replace this binary
 ```
 
 The command makes one bounded, eight-second, HTTPS-only, no-redirect request to GitHub's
@@ -745,9 +772,12 @@ background jobs with one repair action.
 The tray's **Check for Updates…** delegates to this command and repeats the
 exact URL check before offering **Open Release Page**; its periodic daily check
 uses `--periodic` and only ever opens that page after an explicit choice.
-Neither surface downloads, installs, or executes an artifact. Package
-signatures, checksums, attestations, and the platform installers remain the
-release trust boundary.
+`--apply` is a separate explicit opt-in: it downloads only the canonical
+platform archive for the running target from the validated release, verifies
+its published SHA-256, and replaces the running binary in place (Windows keeps
+a `.old-<pid>` backup). It refuses root, Homebrew, and cargo-managed installs.
+Silent and scheduled updates remain prohibited; package signatures, checksums,
+attestations, and the platform installers remain the release trust boundary.
 
 ### `status` — show local vs. remote differences
 
@@ -771,7 +801,7 @@ feanorfs sync --down [--lazy]        # download only
 | `--lazy` | Metadata only; 0-byte placeholders |
 | `--no-watch` | Single pass and exit (scripts/CI) |
 
-By default, `sync` enters real-time watch after the initial pass. Debounced 500 ms.
+By default, `sync` enters real-time watch after the initial pass. File events use adaptive bounded debounce: a `120 ms` quiet settle, capped at `500 ms` under continuous bursts.
 
 ### `hydrate` / `cat`
 
@@ -827,9 +857,14 @@ feanorfs agent spawn <NAME> [--no-sync] [--replace]
 feanorfs agent refresh <NAME> [--replace]
 feanorfs agent land <NAME> [--clean] [--propose]
 feanorfs agent clean <NAME>
-feanorfs agent run <NAME> -- <COMMAND> [ARGS...]
-feanorfs agent send <TO> --kind <request|status|result|blocked> [--about <SNAPSHOT>] [--reply-to <MSG-ID>] [--from <NAME>] "<BODY>"
+feanorfs agent run <NAME> [--capability <CAP>...] [--ephemeral] [--jail|--readonly] -- <COMMAND> [ARGS...]
+feanorfs agent send <TO> --kind <request|status|result|blocked> [--about <SNAPSHOT>] [--about-workspace <ALIAS>] [--reply-to <MSG-ID>] [--from <NAME>] "<BODY>"
 feanorfs agent inbox [--for <NAME>] [--after <HEAD>] [--limit <N>]
+feanorfs agent notify <SUMMARY> [--downstream] [--upstream] [--about <SNAPSHOT>] [--about-workspace <ALIAS>]
+feanorfs agent ask [TARGET] <QUESTION> [--upstream] [--downstream] [--wait]
+feanorfs agent presence [--paths <PATH>...]
+feanorfs agent hibernate <NAME>
+feanorfs agent prune [--idle-minutes 30]
 feanorfs agent claim <PATH>...               # claim scope and wait for the decision
 feanorfs agent done [--verification passed] [--summary <S>]
 feanorfs agent coordinate [--watch]          # auto-accept non-overlapping scope for human
@@ -844,9 +879,14 @@ feanorfs agent guard <PATH>... [--for <NAME>] [--require-scope] [--hook]
 | `refresh` | Pull cloud changes the agent hasn't touched. `--replace` discards agent-local edits after preserving them as a parent snapshot. |
 | `land` | Apply clean work, upload, register conflicts |
 | `clean` | Remove agent dir and snapshot rows |
-| `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — not a sandbox. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
-| `send` | Publish one encrypted signal tied to a snapshot; sender defaults to `FEANORFS_AGENT`, then `human` |
+| `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
+| `send` | Publish one encrypted signal tied to a snapshot; sender defaults to `FEANORFS_AGENT`, then `human`. `--about-workspace <ALIAS>` names a foreign peer workspace. |
 | `inbox` | Read signals addressed to you (or `*` broadcasts); pass `--after` the previous cursor for new-signal deltas; a reset cursor means older signals may have been missed |
+| `notify` | Record and route a bounded WIP summary to downstream consumers (`--downstream`) or upstream providers (`--upstream`); `--about-workspace` defaults to the local workspace. |
+| `ask` | Ask one target, or every upstream/downstream peer, a bounded question; `--wait` waits up to 300 seconds for an answer. |
+| `presence` | Record the paths this agent is touching, or display active fleet presence when no `--paths` are given. |
+| `hibernate` | Remove regeneratable build artifacts from one dormant agent worktree without deleting its snapshots. |
+| `prune` | Hibernate every agent idle for at least `--idle-minutes` (default 30). |
 | `next` | One lifecycle over work intent, integrator offers, conflicts, and resolution jobs, with the exact next command (and MCP call) for each actor. Start every agent turn here. |
 | `guard` | Advisory pre-edit check: exits 2 when a path is inside another agent's accepted scope or your integrator attempt was superseded; warns on pending conflicts and open proposals. `--hook` reads a Claude Code PreToolUse payload from stdin and allows the edit on any internal error. |
 
@@ -905,7 +945,7 @@ activates anything, and upgrading FeanorFS never activates a dormant agent.
 
 ```text
 agent edits files
-    -> 500 ms quiet-period debounce
+    -> adaptive debounce (120 ms quiet settle, 500 ms max burst)
     -> automatic land (clean=false, propose=false) advances shared WIP
     -> other active agents wake on the opaque head change
     -> automatic refresh applies paths they have not touched
@@ -1114,6 +1154,52 @@ observed by this runner. Durable IDs suppress ordinary duplicate admission;
 they do not prove that an external child ran once. Treat every attention reason
 as a human decision point and use explicit discard/reset before resuming.
 
+### Cross-repo peers and fleets
+
+`peer` links another local workspace or an `fnr1-…` invite so you can inspect
+it without cloning or checking it out. `fleet` records a manifest for a
+multi-service repository, and `flow` renders the resulting graph.
+
+```bash
+feanorfs peer add <ALIAS> <TARGET> [--direction upstream|downstream|peer] \
+  [--watch <GLOB>] [--expose <GLOB>]
+feanorfs peer remove <ALIAS>
+feanorfs peer status
+feanorfs peer ls <ALIAS> [PREFIX] [--at <SNAPSHOT>]
+feanorfs peer find <ALIAS> <GLOB> [--at <SNAPSHOT>] [--limit 200]
+feanorfs peer grep <ALIAS> <PATTERN> [--path <PATH>] [--at <SNAPSHOT>] [--limit 100]
+feanorfs peer cat <ALIAS> <PATH> [--at <SNAPSHOT>] [--allow-secrets]
+feanorfs peer diff <ALIAS> [PATH] [--since <SNAPSHOT>] [--wip]
+feanorfs peer watch <ALIAS> [--timeout-secs 30]
+
+feanorfs fleet init <FLEET_ID> [--signal-workspace <fsw1-…>]
+feanorfs fleet join <MANIFEST_FILE> [--materialize <ALIAS>...] [--link <ALIAS=TARGET>...]
+feanorfs fleet status
+feanorfs flow
+```
+
+`peer cat` redacts credential-looking paths by default; `--allow-secrets` is
+the explicit client-side override. `fleet join` auto-links already configured
+sibling workspaces with a matching `workspace_id` and keeps
+`fleet-manifest.json` secret-free. `--materialize` names services that should
+get a local checkout; every other service stays virtual.
+
+### Disk relief and worktree hygiene
+
+```bash
+feanorfs disk                         # working tree, agents, cache, local hub blobs
+feanorfs gc [--idle-minutes 30]       # hardlink duplicate blobs; hibernate idle agents
+feanorfs agent hibernate <NAME>       # remove regeneratable build trees from one agent
+feanorfs agent prune [--idle-minutes 30]
+```
+
+`disk` is read-only. `gc` performs the one safe reclaim step—hardlinking
+identical ciphertext blobs—then hibernates agents that have been idle for at
+least the requested window. Hibernation removes regeneratable build artifacts;
+it never deletes snapshots or agent metadata. `agent spawn` uses CoW reflink
+cloning where the filesystem supports it and falls back to a byte copy
+otherwise.
+
 ### `conflicts` — list, compare, resolve
 
 ```bash
@@ -1173,6 +1259,9 @@ feanorfs events    # NDJSON: sync_state, folder_changed, conflict_risk, conflict
 feanorfs mcp       # MCP: status, send, inbox, and op-routed agent, work, conflicts,
                    #      resolve, integrator, history (tools/list always lists these
                    #      17 compact tools; legacy names stay callable via tools/call)
+feanorfs mcp --code-mode  # one bounded run_script JS meta-tool (+ describe_tools)
+feanorfs mcp --code-mode --socket /run/feanorfs-mcp/mcp.sock  # serve over 0600 Unix socket
+feanorfs mcp --connect /run/feanorfs-mcp/mcp.sock             # bridge stdio to Unix socket
 ```
 
 File contents never leave the machine on either surface. MCP `status`
@@ -1180,6 +1269,15 @@ File contents never leave the machine on either surface. MCP `status`
 instead of the complete local file map, keeping routine agent checks small
 even in large workspaces, and adds the unified coordination lifecycle with
 ready-to-call `next_actions`.
+
+`feanorfs mcp --code-mode` exposes one JavaScript meta-tool, `run_script`,
+that dispatches into the same 17 compact handlers through `call(tool, args)`.
+Limits are 32 KiB of script, 32 tool calls, 15 seconds, and 256 KiB of output;
+there are no filesystem, network, process, or environment globals, and nested
+`run_script` is unavailable. This is an interpreter boundary, not OS or
+process isolation: the tools still act with the CLI's own permissions.
+`describe_tools` returns the compact schemas on demand. The default
+`feanorfs mcp` surface is unchanged.
 
 `agent_message` wakeup records carry only `message_id`, `from`, `to`, `kind`,
 and `about_snapshot` — never the body. An orchestrator that sees one calls
@@ -1210,7 +1308,7 @@ machine-b$ feanorfs status            # mirror is up to date
 
 ```bash
 feanorfs start          # resume + automatic background sync
-vim src/lib.rs          # auto-syncs within 500ms of saving
+vim src/lib.rs          # auto-syncs after ~120 ms of quiet (500 ms burst cap)
 ```
 
 ### Check what changed before syncing
@@ -1321,4 +1419,14 @@ RUST_LOG=warn feanorfs serve
 
 If `RUST_LOG` is unset, the server defaults to `feanorfs_server=info,tower_http=info`.
 
-All other client configuration is stored under `~/.feanorfs`; `FEANORFS_HOME` can override that root for isolated automation and tests.
+All other client configuration is stored under `~/.feanorfs`. These client
+variables change normal behavior:
+
+| Variable | Effect |
+|---|---|
+| `FEANORFS_HOME` | Override the `~/.feanorfs` state root for isolated automation, tests, and containers. |
+| `FEANORFS_CREDENTIAL_STORE=file` | Use the explicit keyring-free private-file credential fallback instead of an OS credential store. |
+| `FEANORFS_MULTIPLEX_WATCHER=0` | Opt out of the shared `service watch-all` watcher and run one supervised watcher per workspace instead (`false`/`no`/`off` are equivalent). |
+| `FEANORFS_NO_LAUNCH=1` | Skip the installer's automatic tray launch and print the CLI setup path instead; intended for root, headless, and container installs. |
+| `FEANORFS_AGENT` | Agent identity for signal senders and nested coordination commands. |
+| `FEANORFS_WORKSPACE_ROOT` | Absolute shared control root set for an `agent run` child. |
