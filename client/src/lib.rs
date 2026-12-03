@@ -124,6 +124,20 @@ pub async fn open_client_db(workspace_root: &Path) -> Result<feanorfs_agent_core
     feanorfs_agent_core::ClientDb::new(state).await
 }
 
+/// Open an agent worktree's runtime cache database after running mandatory
+/// workspace metadata migration.
+pub async fn open_agent_runtime_db(
+    workspace_root: &Path,
+    agent_name: &str,
+) -> Result<feanorfs_agent_core::ClientDb> {
+    feanorfs_agent_core::validate_name(agent_name)?;
+    #[cfg(feature = "serve")]
+    crate::migrate_sqlite::migrate_workspace_stores(workspace_root).await?;
+    let state = feanorfs_agent_core::ensure_workspace_state(workspace_root)?;
+    feanorfs_agent_core::ClientDb::new(state.join("agents").join(agent_name).join("state/runtime"))
+        .await
+}
+
 pub async fn open_api_client(
     workspace_root: &Path,
     config: &crate::local::Config,
