@@ -23,7 +23,10 @@ use feanorfs_agent_core::{
     agent_identity, find_workspace_state, global_state_root, read_continuous_status, runner_status,
     validate_name, workspace_is_configured, workspace_state_path, RunnerAttention, RunnerPhase,
 };
-use feanorfs_client::{coordination_status, list_recent_workspaces, load_config, Config, SyncCtx};
+use feanorfs_client::{
+    coordination_status, list_recent_workspaces, load_config, open_agent_runtime_db,
+    open_client_db, Config, SyncCtx,
+};
 use feanorfs_common::{
     is_safe_rel_path, normalize_path, now_unix_ms, PeerDirection, PresenceEntry,
     WorkerStatusSnapshot,
@@ -182,7 +185,7 @@ async fn build_overview(current_dir: &Path) -> OverviewReport {
         .and_then(|state| std::fs::read_to_string(state.join("ignore")).ok())
         .unwrap_or_default();
 
-    let db = open_existing_db(state_dir.as_deref(), &mut warnings).await;
+    let db = open_existing_db(&canonical_workspace, state_dir.as_deref(), &mut warnings).await;
     let pending_conflicts = probe_pending_conflicts(db.as_ref(), &mut warnings).await;
     let local_changes = probe_workspace_local_changes(
         &canonical_workspace,
@@ -358,6 +361,7 @@ fn resolve_state_dir(workspace: &Path, warnings: &mut Vec<String>) -> Option<Pat
 }
 
 async fn open_existing_db(
+    workspace: &Path,
     state_dir: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Option<ClientDb> {
@@ -365,7 +369,7 @@ async fn open_existing_db(
     if !state_dir.join("local_state.json").is_file() {
         return None;
     }
-    match ClientDb::new(state_dir).await {
+    match open_client_db(workspace).await {
         Ok(db) => Some(db),
         Err(error) => {
             warnings.push(format!("local sync state unavailable: {error:#}"));
@@ -669,7 +673,7 @@ async fn probe_agents(
             }
         };
 
-        let dirty_count = probe_agent_dirty_count(state_dir, &name, ignore_policy).await;
+        let dirty_count = probe_agent_dirty_count(workspace, state_dir, &name, ignore_policy).await;
         agents.push(AgentOverview {
             name,
             active,
@@ -682,6 +686,7 @@ async fn probe_agents(
 }
 
 async fn probe_agent_dirty_count(
+    workspace: &Path,
     state_dir: &Path,
     name: &str,
     ignore_policy: &str,
@@ -692,7 +697,7 @@ async fn probe_agent_dirty_count(
     if !runtime_dir.join("local_state.json").is_file() || !worktree.is_dir() {
         return None;
     }
-    let db = ClientDb::new(&runtime_dir).await.ok()?;
+    let db = open_agent_runtime_db(workspace, name).await.ok()?;
     let cached = db.get_cache_entries().await.ok()?;
     let ignore_owned = ignore_policy.to_string();
     tokio::task::spawn_blocking(move || {
