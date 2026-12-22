@@ -129,7 +129,7 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.trust.outputs.sha }}
       - name: Install Rust target
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -187,7 +187,7 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.trust.outputs.sha }}
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
       - name: Install Node
