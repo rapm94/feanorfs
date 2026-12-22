@@ -1,0 +1,72 @@
+{
+  "name": "independent-modules",
+  "description": "Three agents, three modules, nothing shared. Expected: Git worktrees do at least as well (clean merge, no coordination); FeanorFS is equally correct but spends time and, with real agents, tokens on claims it did not need.",
+  "files": {
+    "geo/__init__.py": "",
+    "geo/area.py": "def square(side):\n    return side * side\n",
+    "geo/units.py": "def km_to_m(km):\n    return km * 1000\n",
+    "geo/names.py": "def title(name):\n    return name.title()\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from geo.area import square, triangle\nfrom geo.names import initials\nfrom geo.units import km_to_m, m_to_km\n\nassert square(2) == 4 and triangle(3, 4) == 6\nassert km_to_m(2) == 2000 and m_to_km(500) == 0.5\nassert initials(\"ada king lovelace\") == \"AKL\"\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "geo/area.py"
+      ],
+      "edits": [
+        {
+          "path": "geo/area.py",
+          "insert_after": "    return side * side",
+          "text": "\n\ndef triangle(base, height):\n    return base * height / 2"
+        }
+      ],
+      "prompt": "Add triangle(base, height) to geo/area.py returning the area."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "geo/units.py"
+      ],
+      "edits": [
+        {
+          "path": "geo/units.py",
+          "insert_after": "    return km * 1000",
+          "text": "\n\ndef m_to_km(m):\n    return m / 1000"
+        }
+      ],
+      "prompt": "Add m_to_km(m) to geo/units.py."
+    },
+    {
+      "name": "win-dev",
+      "machine": "windows",
+      "scope": [
+        "geo/names.py"
+      ],
+      "edits": [
+        {
+          "path": "geo/names.py",
+          "insert_after": "    return name.title()",
+          "text": "\n\ndef initials(name):\n    return \"\".join(word[0].upper() for word in name.split())"
+        }
+      ],
+      "prompt": "Add initials(name) to geo/names.py returning the upper-cased first letter of each word."
+    }
+  ],
+  "expect": {
+    "geo/area.py": [
+      "def triangle("
+    ],
+    "geo/units.py": [
+      "def m_to_km("
+    ],
+    "geo/names.py": [
+      "def initials("
+    ]
+  }
+}

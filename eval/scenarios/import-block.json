@@ -1,0 +1,60 @@
+{
+  "name": "import-block",
+  "description": "Two agents add imports to the same import block and use them in separate functions. Expected: Git worktrees conflict on the import block and drop the second branch; FeanorFS keeps both by taking turns on the file.",
+  "files": {
+    "report/__init__.py": "",
+    "report/render.py": "import os\nimport sys\n\n\ndef header(title):\n    return f\"== {title} ==\"\n\n\ndef footer(count):\n    return f\"-- {count} rows --\"\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "import json\n\nfrom report.render import as_csv, as_json, footer, header\n\nassert json.loads(as_json([{\"a\": 1}])) == [{\"a\": 1}]\nassert as_csv([[\"a\", \"b\"], [1, 2]]).splitlines() == [\"a,b\", \"1,2\"]\nassert header(\"t\") == \"== t ==\"\nassert footer(2) == \"-- 2 rows --\"\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "report/render.py"
+      ],
+      "edits": [
+        {
+          "path": "report/render.py",
+          "replace": "import os\n",
+          "with": "import json\nimport os\n"
+        },
+        {
+          "path": "report/render.py",
+          "insert_after": "    return f\"== {title} ==\"",
+          "text": "\n\ndef as_json(rows):\n    return json.dumps(rows, sort_keys=True)"
+        }
+      ],
+      "prompt": "Add as_json(rows) to report/render.py, between header() and footer(), returning the rows as a JSON string. Import what it needs in the import block at the top."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "report/render.py"
+      ],
+      "edits": [
+        {
+          "path": "report/render.py",
+          "replace": "import os\n",
+          "with": "import csv\nimport io\nimport os\n"
+        },
+        {
+          "path": "report/render.py",
+          "insert_after": "    return f\"-- {count} rows --\"",
+          "text": "\n\ndef as_csv(rows):\n    out = io.StringIO()\n    csv.writer(out).writerows(rows)\n    return out.getvalue()"
+        }
+      ],
+      "prompt": "Add as_csv(rows) to report/render.py, after footer(), returning the rows (lists of values) as CSV text. Use the csv module and import what you need in the import block at the top."
+    }
+  ],
+  "expect": {
+    "report/render.py": [
+      "def as_json(",
+      "def as_csv("
+    ]
+  }
+}

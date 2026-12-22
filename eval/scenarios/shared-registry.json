@@ -1,0 +1,63 @@
+{
+  "name": "shared-registry",
+  "description": "Two agents each add a module and register its name at the same place in one list. Expected: Git worktrees conflict on the list and drop the second branch; FeanorFS keeps both by taking turns on the registry file.",
+  "files": {
+    "app/__init__.py": "",
+    "app/commands/__init__.py": "",
+    "app/commands/greet.py": "def run(args):\n    return f\"hello {args[0]}\"\n",
+    "app/plugins.py": "PLUGINS = [\n    \"greet\",\n]\n",
+    "app/loader.py": "import importlib\n\nfrom app.plugins import PLUGINS\n\n\ndef run(name, args):\n    if name not in PLUGINS:\n        raise KeyError(name)\n    return importlib.import_module(f\"app.commands.{name}\").run(args)\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from app.loader import run\n\nassert run(\"greet\", [\"bob\"]) == \"hello bob\"\nassert run(\"add\", [\"2\", \"3\"]) == \"5\"\nassert run(\"upper\", [\"hi\"]) == \"HI\"\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [],
+      "edits": [
+        {
+          "path": "app/commands/add.py",
+          "write": "def run(args):\n    return str(sum(int(arg) for arg in args))\n"
+        },
+        {
+          "path": "app/plugins.py",
+          "insert_after": "    \"greet\",",
+          "text": "    \"add\","
+        }
+      ],
+      "prompt": "Add an `add` command: app/commands/add.py with run(args) returning the sum of the integer strings in args as a string, and register `add` in PLUGINS in app/plugins.py."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [],
+      "edits": [
+        {
+          "path": "app/commands/upper.py",
+          "write": "def run(args):\n    return args[0].upper()\n"
+        },
+        {
+          "path": "app/plugins.py",
+          "insert_after": "    \"greet\",",
+          "text": "    \"upper\","
+        }
+      ],
+      "prompt": "Add an `upper` command: app/commands/upper.py with run(args) returning args[0] upper-cased, and register `upper` in PLUGINS in app/plugins.py."
+    }
+  ],
+  "expect": {
+    "app/plugins.py": [
+      "add",
+      "upper"
+    ],
+    "app/commands/add.py": [
+      "def run("
+    ],
+    "app/commands/upper.py": [
+      "def run("
+    ]
+  }
+}

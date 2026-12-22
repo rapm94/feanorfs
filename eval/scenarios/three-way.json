@@ -1,0 +1,84 @@
+{
+  "name": "three-way",
+  "description": "Three agents whose scopes overlap pairwise in a ring (store and cli, cli and report, report and store). Expected: Git worktrees conflict where two branches add a command at the same place in cli.py and lose a branch; FeanorFS keeps all three but runs them one after another.",
+  "files": {
+    "inv/__init__.py": "",
+    "inv/store.py": "def add(stock, name, qty):\n    stock[name] = stock.get(name, 0) + qty\n    return stock\n",
+    "inv/cli.py": "from inv import report, store\n\n\ndef run(stock, command, *args):\n    if command == \"add\":\n        store.add(stock, args[0], int(args[1]))\n        return report.line(stock, args[0])\n    raise ValueError(command)\n",
+    "inv/report.py": "def line(stock, name):\n    return f\"{name}: {stock[name]}\"\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from inv import cli\n\nstock = {}\nassert cli.run(stock, \"add\", \"pen\", \"3\") == \"pen: 3\"\nassert cli.run(stock, \"remove\", \"pen\", \"5\") == \"pen: 0 (out)\"\nassert cli.run(stock, \"total\") == \"total: 0\"\ntry:\n    cli.run(stock, \"add\", \"pen\", \"0\")\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError(\"a non-positive add was accepted\")\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [],
+      "edits": [
+        {
+          "path": "inv/store.py",
+          "insert_after": "    return stock",
+          "text": "\n\ndef remove(stock, name, qty):\n    stock[name] = max(0, stock.get(name, 0) - qty)\n    return stock"
+        },
+        {
+          "path": "inv/cli.py",
+          "replace": "    raise ValueError(command)",
+          "with": "    if command == \"remove\":\n        store.remove(stock, args[0], int(args[1]))\n        return report.line(stock, args[0])\n    raise ValueError(command)"
+        }
+      ],
+      "prompt": "Add a `remove` command: remove(stock, name, qty) in inv/store.py, never going below 0, and a branch in inv/cli.py that returns report.line() for the item, like `add` does."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [],
+      "edits": [
+        {
+          "path": "inv/report.py",
+          "replace": "def line(stock, name):",
+          "with": "def total(stock):\n    return f\"total: {sum(stock.values())}\"\n\n\ndef line(stock, name):"
+        },
+        {
+          "path": "inv/cli.py",
+          "replace": "    raise ValueError(command)",
+          "with": "    if command == \"total\":\n        return report.total(stock)\n    raise ValueError(command)"
+        }
+      ],
+      "prompt": "Add a `total` command: total(stock) in inv/report.py returning \"total: N\" (the sum of all quantities), and a branch in inv/cli.py for it."
+    },
+    {
+      "name": "win-dev",
+      "machine": "windows",
+      "scope": [],
+      "edits": [
+        {
+          "path": "inv/store.py",
+          "replace": "    stock[name] = stock.get(name, 0) + qty",
+          "with": "    if qty <= 0:\n        raise ValueError(\"qty must be positive\")\n    stock[name] = stock.get(name, 0) + qty"
+        },
+        {
+          "path": "inv/report.py",
+          "replace": "    return f\"{name}: {stock[name]}\"",
+          "with": "    suffix = \"\" if stock[name] else \" (out)\"\n    return f\"{name}: {stock[name]}{suffix}\""
+        }
+      ],
+      "prompt": "Make add() in inv/store.py raise ValueError for a quantity of zero or less, and make line() in inv/report.py append \" (out)\" when the item's stock is 0."
+    }
+  ],
+  "expect": {
+    "inv/store.py": [
+      "def remove(",
+      "ValueError"
+    ],
+    "inv/cli.py": [
+      "remove",
+      "total"
+    ],
+    "inv/report.py": [
+      "def total(",
+      "(out)"
+    ]
+  }
+}

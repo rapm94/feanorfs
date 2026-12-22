@@ -2,9 +2,19 @@
 """Deterministic stand-in for a coding agent, run under `feanorfs agent run`.
 
 It follows the loop a real agent is taught: `agent claim` the paths it will
-edit (one blocking call), check each write with `agent guard`, edit, then
-`agent done` (one call that waits for the edits to land and finishes the
-task). It prints one JSON line with its own counters on exit.
+edit (one blocking call), check each write with `agent guard --claim`, edit,
+then `agent done` (one call that waits for the edits to land and finishes the
+task). A write outside the claimed `scope` is claimed there and then; with an
+empty `scope` every file is claimed at its first write, as `--hooks` does. When
+a claim is refused as deadlocked it does what the message says: `agent done`,
+then one claim for every path it still needs. It prints one JSON line with its
+own counters on exit.
+
+An edit is `write` (whole file), `insert_after` (an exact line), or `replace`
+(exact text, once unless `all`). `first_of` lists alternative edits and takes
+the first that fits the files as they are when the agent's turn comes (its
+`when` text is present and its `replace` text exists): the stand-in for an
+agent reading a file before it edits it.
 """
 
 import json
@@ -12,6 +22,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 POLL_SECONDS = 0.5
 CLAIM_PENDING = 3
@@ -28,20 +39,53 @@ def ff(*args, check=True):
     return result
 
 
-def apply_edit(edit):
-    path = edit["path"]
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+def read(path):
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def choose(edit, root=Path(".")):
+    for option in edit.get("first_of", [edit]):
+        if all(text in read(root / rel) for rel, text in option.get("when", {}).items()) and (
+                "replace" not in option or option["replace"] in read(root / option["path"])):
+            return option
+    raise ValueError(f"no edit fits the files: {json.dumps(edit)}")
+
+
+def apply_edit(edit, root=Path(".")):
+    edit = choose(edit, root)
+    path = root / edit["path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
     if "write" in edit:
         text = edit["write"]
+    elif "replace" in edit:
+        text = read(path)
+        if not edit.get("all") and text.count(edit["replace"]) != 1:
+            raise ValueError(f"ambiguous replace in {edit['path']}: {edit['replace']!r}")
+        text = text.replace(edit["replace"], edit["with"])
     else:
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines(keepends=True)
+        lines = read(path).splitlines(keepends=True)
         anchor = edit["insert_after"]
-        index = next(i for i, line in enumerate(lines) if line.rstrip("\n") == anchor)
+        index = next((i for i, line in enumerate(lines) if line.rstrip("\n") == anchor), None)
+        if index is None:
+            raise ValueError(f"missing anchor in {edit['path']}: {anchor!r}")
         lines.insert(index + 1, edit["text"] + "\n")
         text = "".join(lines)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    path.write_text(text, encoding="utf-8")
+
+
+def claim(paths, timeout):
+    deadline = time.monotonic() + timeout
+    while paths:
+        claimed = ff("agent", "claim", *paths, "--timeout", "30", check=False)
+        if claimed.returncode == 0:
+            break
+        if claimed.returncode != CLAIM_PENDING or time.monotonic() > deadline:
+            raise SystemExit(f"claim failed: {claimed.stdout.strip()} {claimed.stderr.strip()}")
+
+
+def finish(timeout):
+    ff("agent", "done", "--verification", "passed", "--summary", "scripted edits applied",
+       "--timeout", str(int(timeout)))
 
 
 def main():
@@ -51,22 +95,22 @@ def main():
     timeout = float(os.environ.get("FEANORFS_EVAL_STEP_TIMEOUT", "120"))
     counters = {"agent": name, "guard_blocks": 0, "tokens": 0}
 
-    deadline = time.monotonic() + timeout
-    while True:
-        claim = ff("agent", "claim", *agent["scope"], "--timeout", "30", check=False)
-        if claim.returncode == 0:
-            break
-        if claim.returncode != CLAIM_PENDING or time.monotonic() > deadline:
-            raise SystemExit(f"claim failed: {claim.stdout.strip()} {claim.stderr.strip()}")
-
-    for edit in agent["edits"]:
-        while ff("agent", "guard", edit["path"], check=False).returncode == 2:
+    claim(agent["scope"], timeout)
+    for index, edit in enumerate(agent["edits"]):
+        # Choose again after a blocked wait: the files may have moved on.
+        chosen = choose(edit)
+        while (guard := ff("agent", "guard", "--claim", chosen["path"], check=False)).returncode == 2:
             counters["guard_blocks"] += 1
-            time.sleep(POLL_SECONDS)
-        apply_edit(edit)
+            if "claim deadlocked" in guard.stderr:
+                finish(timeout)
+                claim(sorted({option["path"] for rest in agent["edits"][index:]
+                              for option in rest.get("first_of", [rest])}), timeout)
+            else:
+                time.sleep(POLL_SECONDS)
+            chosen = choose(edit)
+        apply_edit(chosen)
 
-    ff("agent", "done", "--verification", "passed", "--summary", "scripted edits applied",
-       "--timeout", str(int(timeout)))
+    finish(timeout)
     print(json.dumps(counters))
 
 

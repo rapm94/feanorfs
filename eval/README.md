@@ -3,7 +3,7 @@
 Measures what the coordination layer is for: agents on several machines
 finishing shared work with few human interruptions and no lost edits.
 
-`run.py` runs one scenario two ways and prints one JSON line per mode:
+`run.py` runs each scenario two ways and prints one JSON line per run:
 
 | Mode | Setup |
 |---|---|
@@ -17,7 +17,7 @@ Metrics:
 | `human_interruptions` | Unresolved conflicts (feanorfs); merge conflicts (worktrees) |
 | `coordinator_decisions` | Scope decisions made automatically by `agent coordinate` (feanorfs) |
 | `conflicts` | Pending FeanorFS conflicts after the run, or failed merges |
-| `lost_edits` | Expected strings (`expect`) missing from the final tree |
+| `lost_edits` | `expect` strings missing from the final tree, plus `expect_absent` strings (an undone deletion or rename) still there |
 | `tests_pass` | Scenario `verify` command in the final tree |
 | `guard_blocks` | Times an agent's `agent guard` check refused a write |
 | `tokens` | Summed from agent JSON output (`tokens`, or `usage.*tokens`) |
@@ -28,14 +28,34 @@ Metrics:
 
 ```bash
 cargo build --bin feanorfs
-python3 eval/run.py eval/scenarios/overlap.json            # both modes, scripted agents
+python3 eval/check_scenarios.py                            # scenarios only; no FeanorFS
+python3 eval/run.py eval/scenarios/overlap.json            # one scenario, both modes, scripted
+python3 eval/run.py eval/scenarios --repeat 3 --jobs 4     # all scenarios, four runs at a time
 python3 eval/run.py eval/scenarios/disjoint.json --mode feanorfs --keep
 ```
 
-The exit status is non-zero when any agent fails or a FeanorFS run ends with
-conflicts, lost edits, or failing tests. The worktree baseline never fails
-the run: its conflicts are the comparison. Main-branch CI runs every scenario
-with scripted agents (`agent-eval` job) and uploads the JSON report.
+`run.py` takes scenario files or directories. Runs happen in a fixed order
+(repeat, then scenario, then mode); nothing is shuffled. With more than one
+scenario or `--repeat`, a table on stderr gives, per scenario and mode, the
+number of finished runs, how many lost edits, had conflicts, failed tests, or
+had a failed agent, and the median (min..max) of wall seconds, tokens, and
+cost. Stdout stays one JSON object per run. A run the harness could not finish
+has an `error` field, counts only under `errors`, and fails the exit status in
+either mode.
+
+`--jobs N` runs independent scenarios side by side, each with its own hub,
+port, and temporary state. Runs then compete for CPU, so compare
+`wall_seconds` only between runs made with `--jobs 1`.
+
+The exit status is non-zero when any agent fails, a FeanorFS run ends with
+conflicts, lost edits, or failing tests, or a run was skipped for cost. A
+`semantic_conflict` scenario is the exception: its scripted FeanorFS run must
+fail its tests (and lose nothing), and a real-agent run is not gated on them.
+The worktree baseline fails the run only when an agent or the harness does: its
+conflicts and lost edits are the comparison. In both modes real agents run side
+by side.
+Main-branch CI (`agent-eval` job) runs `check_scenarios.py`, then every
+scenario with scripted agents, and uploads the JSON report.
 
 ## Real agents
 
@@ -87,19 +107,82 @@ Keep `--allowedTools` last: it takes several values. Real runs call a model
 and cost money; they are not part of CI. With `--keep`, each agent's output
 stays in `agent-<name>.out`/`.err` under the kept directory.
 
+## Claims in opposite order
+
+Two agents that each hold a file and then claim the other's file cannot both
+wait. FeanorFS tells the one whose name sorts last that its claim is
+deadlocked; it runs `agent done` and claims the rest again, and the other gets
+its turn. `claim-opposite-order` covers this: a run that met the cycle reports
+`guard_blocks` 1. FeanorFS 0.12.1 let both wait until their claims timed out.
+
+It works only if the agent does what the message says. A real agent under
+`--hooks` reads it as the reason a write was refused, and needs permission to
+run `feanorfs agent done` (`--allowedTools 'Bash(feanorfs:*)'` for Claude
+Code); this has been run with scripted agents only.
+
+## Full real-agent run
+
+This costs money and has not been run with repeats; see [acceptance evidence](../docs/acceptance-evidence.md)
+for the estimate (about $25 for the first 16 scenarios, $57 at the older per-run
+prices). Every scenario, both modes, three times:
+
+```bash
+cargo build --release --bin feanorfs
+python3 eval/run.py eval/scenarios --bin target/release/feanorfs \
+  --repeat 3 --jobs 1 --timeout 900 --hooks --keep --max-cost-usd 40 \
+  --agent-cmd "claude -p {prompt} --output-format json --settings {settings} --setting-sources project --strict-mcp-config --permission-mode acceptEdits --allowedTools 'Bash(feanorfs:*)' 'Bash(python3 -m unittest:*)' 'Bash(python3 -m doctest:*)'" \
+  | tee eval-real.jsonl
+```
+
+`--max-cost-usd` starts no further real-agent run once the reported total
+reaches the limit and lists what was not run; runs already started finish
+(up to `--jobs`). It counts what an agent reported even when its run then failed, but it
+only sees reported cost: a harness that reports no price (Codex with ChatGPT
+sign-in) or an agent killed before it reports counts as $0.
+
 ## Scenarios
 
-`scenarios/*.json` define the fixture `files`, a `verify` command, `expect`
-strings, and per-agent `name`, `machine`, `scope`, `prompt` (real agents),
-and `edits` (scripted agents: `write` a file or `insert_after` an exact
-anchor line). Add scenarios that reflect real collaboration patterns; keep
-each one fast enough for CI.
+`scenarios/*.json` define the fixture `files`, per-agent `name`, `machine`,
+`scope` (claimed by scripted agents), `prompt` (real agents), and `edits`
+(scripted agents), the `expect` and `expect_absent` strings, and a `verify`
+command. `verify_files` are written only when `verify` runs, so agents never
+see the checks. Edits are `write`, `insert_after` (an exact line), or
+`replace`; `first_of` lists alternatives, and the scripted agent takes the
+first that fits the files at its turn (`when` names text that must be
+present), standing in for an agent that reads before it writes. That is the
+only way a scripted agent adapts: it shows that a later turn *can* see the
+earlier one, not that a real model will use what it sees.
 
-- `disjoint`: two machines edit different directories.
-- `overlap`: two machines insert at the same place in one file. Parallel
-  branches conflict and lose an edit; scoped turns keep both.
-- `polyrepo-flow`: a three-repo company chain `service-orders` →
-  `bff-gateway` → `mfe-checkout`. The provider adds an uncommitted DTO
-  `currency` field, the gateway asks about optionality and passes it through,
-  and checkout consumes it. Each agent owns one repo slice; `verify_flow.py`
-  proves the field survives the whole chain.
+A scripted agent claims its whole `scope` in one call, which is kinder to
+FeanorFS than a real agent claiming file by file. A write outside `scope` is
+claimed when it happens, and `"scope": []` claims every file at its first
+write, as `--hooks` does: `claim-per-file`, `claim-opposite-order`,
+`rename-callers`, `shared-registry`, and `three-way` work that way. Told that a
+claim is deadlocked, it runs `agent done` and claims its remaining paths in one
+call.
+
+Add scenarios that reflect real collaboration patterns, keep each one small
+enough for a real agent to finish in a few minutes, and run
+`check_scenarios.py`: it proves that turns in any order pass and that
+dropping any agent or edit is caught. "Expected" below is for scripted
+agents; "keeps all" means no lost edit and passing tests.
+
+| Scenario | Shape | Agents | Expected: worktrees | Expected: FeanorFS |
+|---|---|---|---|---|
+| `overlap` | adjacent inserts at one line | 2 | conflict, loses an edit | keeps all |
+| `claim-per-file` | two files claimed one at a time | 2 | keeps all, cheaper | keeps all |
+| `claim-opposite-order` | two files claimed in opposite order | 2 | keeps all, cheaper | keeps all, after one deadlocked claim |
+| `disjoint` | two directories | 2 | keeps all, cheaper | keeps all |
+| `polyrepo-flow` | DTO field through three repo slices | 3 | keeps all, cheaper | keeps all |
+| `same-function` | both change one signature | 2 | conflict, loses an edit | keeps all |
+| `shared-registry` | both register in one list | 2 | conflict, loses an edit | keeps all |
+| `import-block` | both add imports | 2 | conflict, loses an edit | keeps all |
+| `rename-callers` | rename, plus a new caller in a shared file | 2 | clean merge, **tests fail** | keeps all |
+| `move-function` | move a function another agent fixes | 2 | conflict, loses the fix | keeps all |
+| `semantic-units` | changed contract, new caller in another file | 2 | clean merge, **tests fail** | **tests fail too** |
+| `three-way` | pairwise overlapping scopes | 3 | conflict, loses an edit | keeps all |
+| `independent-modules` | nothing shared | 3 | keeps all, cheaper | keeps all |
+| `large-file` | distant edits, one 30-function file | 2 | keeps all, faster | keeps all, in turns |
+| `delete-vs-edit` | delete one function, fix another | 2 | keeps all, faster | keeps all, in turns |
+| `docs-and-code` | README doctest plus the function | 2 | keeps all, cheaper | keeps all |
+| `test-and-impl` | implementation and tests in separate files | 2 | keeps all, cheaper | keeps all |

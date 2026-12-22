@@ -1,0 +1,50 @@
+{
+  "name": "large-file",
+  "description": "Two agents change handlers at opposite ends of one 30-function file. Expected: Git worktrees do at least as well (the hunks are far apart and merge cleanly); FeanorFS is equally correct but claims are per file, so the two agents run one after the other.",
+  "files": {
+    "shop/__init__.py": "",
+    "shop/events.py": "def handle_signup(event):\n    \"\"\"Handle one signup event.\"\"\"\n    return {\"type\": \"signup\", \"id\": event[\"id\"]}\n\n\ndef handle_login(event):\n    \"\"\"Handle one login event.\"\"\"\n    return {\"type\": \"login\", \"id\": event[\"id\"]}\n\n\ndef handle_logout(event):\n    \"\"\"Handle one logout event.\"\"\"\n    return {\"type\": \"logout\", \"id\": event[\"id\"]}\n\n\ndef handle_view(event):\n    \"\"\"Handle one view event.\"\"\"\n    return {\"type\": \"view\", \"id\": event[\"id\"]}\n\n\ndef handle_search(event):\n    \"\"\"Handle one search event.\"\"\"\n    return {\"type\": \"search\", \"id\": event[\"id\"]}\n\n\ndef handle_add_item(event):\n    \"\"\"Handle one add_item event.\"\"\"\n    return {\"type\": \"add_item\", \"id\": event[\"id\"]}\n\n\ndef handle_remove_item(event):\n    \"\"\"Handle one remove_item event.\"\"\"\n    return {\"type\": \"remove_item\", \"id\": event[\"id\"]}\n\n\ndef handle_checkout(event):\n    \"\"\"Handle one checkout event.\"\"\"\n    return {\"type\": \"checkout\", \"id\": event[\"id\"]}\n\n\ndef handle_payment(event):\n    \"\"\"Handle one payment event.\"\"\"\n    return {\"type\": \"payment\", \"id\": event[\"id\"]}\n\n\ndef handle_shipment(event):\n    \"\"\"Handle one shipment event.\"\"\"\n    return {\"type\": \"shipment\", \"id\": event[\"id\"]}\n\n\ndef handle_delivery(event):\n    \"\"\"Handle one delivery event.\"\"\"\n    return {\"type\": \"delivery\", \"id\": event[\"id\"]}\n\n\ndef handle_review(event):\n    \"\"\"Handle one review event.\"\"\"\n    return {\"type\": \"review\", \"id\": event[\"id\"]}\n\n\ndef handle_rating(event):\n    \"\"\"Handle one rating event.\"\"\"\n    return {\"type\": \"rating\", \"id\": event[\"id\"]}\n\n\ndef handle_wishlist(event):\n    \"\"\"Handle one wishlist event.\"\"\"\n    return {\"type\": \"wishlist\", \"id\": event[\"id\"]}\n\n\ndef handle_coupon(event):\n    \"\"\"Handle one coupon event.\"\"\"\n    return {\"type\": \"coupon\", \"id\": event[\"id\"]}\n\n\ndef handle_gift(event):\n    \"\"\"Handle one gift event.\"\"\"\n    return {\"type\": \"gift\", \"id\": event[\"id\"]}\n\n\ndef handle_subscribe(event):\n    \"\"\"Handle one subscribe event.\"\"\"\n    return {\"type\": \"subscribe\", \"id\": event[\"id\"]}\n\n\ndef handle_renewal(event):\n    \"\"\"Handle one renewal event.\"\"\"\n    return {\"type\": \"renewal\", \"id\": event[\"id\"]}\n\n\ndef handle_pause(event):\n    \"\"\"Handle one pause event.\"\"\"\n    return {\"type\": \"pause\", \"id\": event[\"id\"]}\n\n\ndef handle_resume(event):\n    \"\"\"Handle one resume event.\"\"\"\n    return {\"type\": \"resume\", \"id\": event[\"id\"]}\n\n\ndef handle_cancel(event):\n    \"\"\"Handle one cancel event.\"\"\"\n    return {\"type\": \"cancel\", \"id\": event[\"id\"]}\n\n\ndef handle_support(event):\n    \"\"\"Handle one support event.\"\"\"\n    return {\"type\": \"support\", \"id\": event[\"id\"]}\n\n\ndef handle_message(event):\n    \"\"\"Handle one message event.\"\"\"\n    return {\"type\": \"message\", \"id\": event[\"id\"]}\n\n\ndef handle_password(event):\n    \"\"\"Handle one password event.\"\"\"\n    return {\"type\": \"password\", \"id\": event[\"id\"]}\n\n\ndef handle_profile(event):\n    \"\"\"Handle one profile event.\"\"\"\n    return {\"type\": \"profile\", \"id\": event[\"id\"]}\n\n\ndef handle_address(event):\n    \"\"\"Handle one address event.\"\"\"\n    return {\"type\": \"address\", \"id\": event[\"id\"]}\n\n\ndef handle_export(event):\n    \"\"\"Handle one export event.\"\"\"\n    return {\"type\": \"export\", \"id\": event[\"id\"]}\n\n\ndef handle_import(event):\n    \"\"\"Handle one import event.\"\"\"\n    return {\"type\": \"import\", \"id\": event[\"id\"]}\n\n\ndef handle_refund(event):\n    \"\"\"Handle one refund event.\"\"\"\n    return {\"type\": \"refund\", \"id\": event[\"id\"]}\n\n\ndef handle_closure(event):\n    \"\"\"Handle one closure event.\"\"\"\n    return {\"type\": \"closure\", \"id\": event[\"id\"]}\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from shop import events\n\nassert events.handle_signup({\"id\": 1}) == {\"type\": \"signup\", \"id\": 1, \"priority\": \"high\"}\nassert events.handle_refund({\"id\": 2, \"amount\": 5}) == {\"type\": \"refund\", \"id\": 2}\ntry:\n    events.handle_refund({\"id\": 3, \"amount\": 0})\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError(\"a zero refund was accepted\")\nassert events.handle_checkout({\"id\": 4}) == {\"type\": \"checkout\", \"id\": 4}\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "shop/events.py"
+      ],
+      "edits": [
+        {
+          "path": "shop/events.py",
+          "replace": "return {\"type\": \"signup\", \"id\": event[\"id\"]}",
+          "with": "return {\"type\": \"signup\", \"id\": event[\"id\"], \"priority\": \"high\"}"
+        }
+      ],
+      "prompt": "In shop/events.py, make handle_signup() also return \"priority\": \"high\". Change nothing else."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "shop/events.py"
+      ],
+      "edits": [
+        {
+          "path": "shop/events.py",
+          "replace": "    return {\"type\": \"refund\", \"id\": event[\"id\"]}",
+          "with": "    if event.get(\"amount\", 0) <= 0:\n        raise ValueError(\"refund amount must be positive\")\n    return {\"type\": \"refund\", \"id\": event[\"id\"]}"
+        }
+      ],
+      "prompt": "In shop/events.py, make handle_refund() raise ValueError when event.get(\"amount\", 0) is zero or less. Change nothing else."
+    }
+  ],
+  "expect": {
+    "shop/events.py": [
+      "\"priority\"",
+      "raise ValueError"
+    ]
+  }
+}

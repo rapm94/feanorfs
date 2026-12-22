@@ -1,0 +1,67 @@
+{
+  "name": "rename-callers",
+  "description": "One agent renames a function; another adds a new caller further down a file the rename also touches. Expected: Git worktrees merge cleanly and break the tests, because the new call still uses the old name; FeanorFS passes because both claim billing/invoice.py, so whoever goes second sees the first. It would not help if the new caller were in a file the renaming agent never claimed (see semantic-units).",
+  "files": {
+    "billing/__init__.py": "",
+    "billing/pricing.py": "def total(lines):\n    return sum(price * qty for price, qty in lines)\n",
+    "billing/invoice.py": "from billing import pricing\n\n\ndef invoice(lines):\n    return f\"Invoice: {pricing.total(lines):.2f}\"\n\n\ndef footer():\n    return \"Thank you.\"\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from billing import invoice, pricing\n\nlines = [(2.0, 3), (1.5, 2)]\nassert pricing.grand_total(lines) == 9.0\nassert not hasattr(pricing, \"total\")\nassert invoice.invoice(lines) == \"Invoice: 9.00\"\nassert invoice.receipt(lines) == \"Receipt: 9.00\"\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [],
+      "edits": [
+        {
+          "path": "billing/pricing.py",
+          "replace": "def total(",
+          "with": "def grand_total("
+        },
+        {
+          "path": "billing/invoice.py",
+          "replace": "pricing.total(",
+          "with": "pricing.grand_total(",
+          "all": true
+        }
+      ],
+      "prompt": "Rename total() in billing/pricing.py to grand_total() and update every caller in the billing package. Do not keep an alias under the old name."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [],
+      "edits": [
+        {
+          "first_of": [
+            {
+              "path": "billing/invoice.py",
+              "insert_after": "    return \"Thank you.\"",
+              "text": "\n\ndef receipt(lines):\n    return f\"Receipt: {pricing.grand_total(lines):.2f}\"",
+              "when": {
+                "billing/pricing.py": "def grand_total("
+              }
+            },
+            {
+              "path": "billing/invoice.py",
+              "insert_after": "    return \"Thank you.\"",
+              "text": "\n\ndef receipt(lines):\n    return f\"Receipt: {pricing.total(lines):.2f}\""
+            }
+          ]
+        }
+      ],
+      "prompt": "Add receipt(lines) at the end of billing/invoice.py returning \"Receipt: X.XX\", taking the amount from the helper in billing/pricing.py."
+    }
+  ],
+  "expect": {
+    "billing/pricing.py": [
+      "def grand_total("
+    ],
+    "billing/invoice.py": [
+      "def receipt("
+    ]
+  }
+}

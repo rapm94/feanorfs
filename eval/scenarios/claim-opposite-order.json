@@ -1,0 +1,62 @@
+{
+  "name": "claim-opposite-order",
+  "description": "Two agents edit the same two modules in opposite order, claiming each file at its first write, so each ends up holding the file the other wants. Expected: FeanorFS tells one of them that waiting cannot help; it finishes what it holds, claims the rest again, and both keep every edit. FeanorFS 0.12.1 let both wait until their claims timed out.",
+  "files": {
+    "shop/__init__.py": "",
+    "shop/prices.py": "CURRENCY = \"EUR\"\n\n\ndef net(amount):\n    return amount\n",
+    "shop/orders.py": "LIMIT = 10\n\n\ndef allowed(count):\n    return count <= LIMIT\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from shop.orders import allowed, order_total, remaining\nfrom shop.prices import bulk, net, with_tax\n\nassert net(100) == 100\nassert with_tax(100) == 121.0\nassert order_total([100, 100]) == 242.0\nassert allowed(20) and not allowed(21)\nassert remaining(5) == 15\nassert bulk(100) == 90.0\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [],
+      "edits": [
+        {
+          "path": "shop/prices.py",
+          "insert_after": "CURRENCY = \"EUR\"",
+          "text": "TAX = 0.21\n\n\ndef with_tax(amount):\n    return round(amount * (1 + TAX), 2)"
+        },
+        {
+          "path": "shop/orders.py",
+          "insert_after": "    return count <= LIMIT",
+          "text": "\n\ndef order_total(amounts):\n    from shop.prices import with_tax\n\n    return with_tax(sum(amounts))"
+        }
+      ],
+      "prompt": "Add with_tax(amount) to shop/prices.py (21% tax, rounded to 2 places). Then add order_total(amounts) to shop/orders.py: the sum of the amounts, with tax."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [],
+      "edits": [
+        {
+          "path": "shop/orders.py",
+          "replace": "LIMIT = 10\n",
+          "with": "LIMIT = 20\n\n\ndef remaining(count):\n    return max(LIMIT - count, 0)\n"
+        },
+        {
+          "path": "shop/prices.py",
+          "insert_after": "    return amount",
+          "text": "\n\ndef bulk(amount):\n    return round(amount * 0.9, 2)"
+        }
+      ],
+      "prompt": "In shop/orders.py raise LIMIT to 20 and add remaining(count): how many more fit under LIMIT, never negative. Then add bulk(amount) to shop/prices.py: 10% off, rounded to 2 places."
+    }
+  ],
+  "expect": {
+    "shop/prices.py": [
+      "def with_tax(",
+      "def bulk("
+    ],
+    "shop/orders.py": [
+      "def order_total(",
+      "def remaining(",
+      "LIMIT = 20"
+    ]
+  }
+}
