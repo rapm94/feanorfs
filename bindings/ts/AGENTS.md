@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Expose the FeanorFS agent SDK as the five-target `@feanorfs/agent` napi-rs package while keeping the JavaScript layer typed, thin, bounded, and deterministic.
+Expose the core operations of the FeanorFS agent SDK as the five-target `@feanorfs/agent` napi-rs package while keeping the JavaScript layer typed, thin, bounded, and deterministic.
 
 ## Ownership
 
@@ -13,6 +13,8 @@ Expose the FeanorFS agent SDK as the five-target `@feanorfs/agent` napi-rs packa
 
 ## Local Contracts
 
+- The surface is the 13 core agent operations. Integrator, work-intent, resolution, and coordination operations are CLI/MCP/Rust only; add no export until a consumer asks.
+- The crate keeps agent-core's default `coordination` feature: conflict materialization and `cap:<capability>` signal routing are behind it.
 - Run all synchronous core SDK work under `spawn_blocking`; do not duplicate sync, conflict, credential, or cryptographic behavior in JavaScript.
 - Reject raw JSON above 1 MiB before Serde allocation, use shared strict request types, and require explicit `all: true` rather than allowing malformed conflict subsets to broaden to all paths.
 - Agent names and paths use the central agent-core validators. Never return an actionable path through a lossy conversion.

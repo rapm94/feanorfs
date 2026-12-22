@@ -169,41 +169,6 @@ pub(crate) fn catch_i32(f: impl FnOnce() -> i32 + panic::UnwindSafe) -> i32 {
     }
 }
 
-/// Parses one required JSON input and runs `op` against the workspace.
-pub(crate) fn run_json_op<I, O>(
-    root: *const c_char,
-    input_json: *const c_char,
-    label: &str,
-    op: impl FnOnce(&Workspace, I) -> anyhow::Result<O>,
-) -> *const c_char
-where
-    I: serde::de::DeserializeOwned,
-    O: serde::Serialize,
-{
-    clear_error();
-    let input_json = match cstr_req(input_json) {
-        Ok(value) => value,
-        Err(error) => {
-            set_error(error);
-            return ptr::null();
-        }
-    };
-    let input: I = match serde_json::from_str(&input_json) {
-        Ok(value) => value,
-        Err(error) => {
-            set_error(format!("invalid {label} input: {error}"));
-            return ptr::null();
-        }
-    };
-    match workspace(root).and_then(|ws| op(&ws, input).map_err(|error| error.to_string())) {
-        Ok(result) => ok_json(&result),
-        Err(error) => {
-            set_error(error);
-            ptr::null()
-        }
-    }
-}
-
 pub(crate) fn imp_runtime_init() -> i32 {
     catch_i32(|| {
         let mut guard = match RUNTIME.lock() {

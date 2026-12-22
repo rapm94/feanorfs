@@ -1,6 +1,6 @@
 # Agent SDK JSON contract (SDK-1)
 
-Stable wire format for `feanorfs --json agent …`, `feanorfs-agent-core`, `feanorfs-ffi`, and `@feanorfs/agent`. **Semver policy:** additive fields only in minor releases; renames or removals require a major bump. The [agent runner section](#agent-runner-cli-only-current-projection) is explicitly excluded from that SDK-1 promise: it documents a current CLI-only projection, not a frozen SDK result type.
+Stable wire format for `feanorfs --json agent …`, `feanorfs-agent-core`, `feanorfs-ffi`, and `@feanorfs/agent` (C and Node cover the core operations only; see [Embeddings](#embeddings)). **Semver policy:** additive fields only in minor releases; renames or removals require a major bump. The [agent runner section](#agent-runner-cli-only-current-projection) is explicitly excluded from that SDK-1 promise: it documents a current CLI-only projection, not a frozen SDK result type.
 
 Canonical fixtures live in `common/src/agent_contract.rs`. Snapshot tests in `client/tests/contract_snapshots.rs` fail when serialized shapes drift.
 
@@ -357,6 +357,12 @@ Sentinel placeholders mark delete/create conflicts when a leg is absent.
 | C / Zig | `feanorfs-ffi` | UTF-8 JSON strings (`feanorfs.h`) |
 | TypeScript | `@feanorfs/agent` | napi-rs async native module; typed API in `api.mjs` |
 
+The C ABI and Node package cover the core operations only: the
+[Operations](#operations) table above plus `conflicts materialize`
+(`ffs_conflict_materialize` / `conflictMaterialize`). Integrator, work-intent,
+resolution, and unified-coordination operations are available through the CLI,
+MCP, and the Rust crate, not through C or Node.
+
 Each FFI / Node call opens the workspace fresh (pass `root` every time; no handle API yet).
 
 See `examples/sdk-agent-loop.sh` (CLI driver) and `examples/zig-agent/` (C ABI).
@@ -508,8 +514,7 @@ Generated header: `feanorfs-ffi/feanorfs.h` (regenerated on build when signature
 Canonical types and logic live in `common/src/integrator_contract.rs`
 (selection, ranking, `ffint1` profiles, digest bounds) and
 `agent-core/src/integrator/` (state machine, persistence, materialization).
-Adapters (CLI, FFI, TypeScript, MCP) are thin wrappers over the same
-canonical implementation.
+Adapters (CLI, MCP) are thin wrappers over the same canonical implementation.
 
 ### Operations
 
@@ -523,11 +528,7 @@ canonical implementation.
 | Reply (candidate) | `agent integrator reply accept\|result\|blocked [--assignment <id>] [--for <agent>] [--outcome <s> --verification passed\|failed\|unknown --summary <s>] [--reason <s>]` | `integrator_reply(IntegratorReplyInput)` | `IntegratorReplyResult` |
 
 MCP: `integrator` with `op` `assign`, `status`, `revoke`, `resume`, `reply`,
-and `conflicts` with `op: materialize`. FFI: `ffs_integrator_assign`,
-`ffs_integrator_status`, `ffs_integrator_revoke`, `ffs_integrator_resume`,
-`ffs_integrator_reply`, `ffs_conflict_materialize`. TypeScript:
-`integratorAssign`, `integratorStatus`, `integratorRevoke`, `integratorResume`,
-`integratorReply`, `conflictMaterialize`.
+and `conflicts` with `op: materialize`.
 
 `agent integrator reply` is the candidate side: the engine reads the offer
 from the signal stream and binds assignment id, attempt, `about_snapshot`,
@@ -715,9 +716,7 @@ lifecycle and computes the next action for each actor. Types live in
 | Coordinate (CLI-only) | `agent coordinate [--for <id>] [--watch]` | — | `CoordinatePass` |
 
 MCP: `status` (next), `work` with `op: guard`, `claim`, or `done`, and
-`agent` with `op: capabilities`. FFI: `ffs_coordination_status`,
-`ffs_guard`, `ffs_capabilities`, `ffs_claim`, `ffs_done`. TypeScript:
-`coordinationStatus`, `guard`, `capabilities`, `claim`, `done`.
+`agent` with `op: capabilities`.
 
 ### One-call protocol: claim, done, coordinate
 
@@ -731,7 +730,15 @@ per task; these commands take two, and the hooks take none.
   identical pending proposal) to the coordinator (default `human`) and blocks
   until the proposal is accepted, then until a live agent's worktree reflects
   the current head. Exit 0 for `covered`/`accepted`, 3 for `pending` (with
-  the scopes it waits on), 1 for `rejected`.
+  the scopes it waits on), 4 for `deadlocked`, 1 for `rejected`.
+- `deadlocked` means the caller and other agents wait for each other's live
+  scope, directly or in a ring. Exactly one agent in the cycle gets it, without
+  waiting for its timeout: the one whose name sorts last (byte order). `reason`
+  names the others and says what to do: `agent done` to land and release what
+  it holds, then one claim for every path it still needs. Nothing is released
+  automatically, the proposal stays queued, and claiming again while still
+  holding the scope returns `deadlocked` again. The rest of the cycle keeps
+  waiting. `agent guard --claim` reports it as a denied write.
 - `agent done` waits until the agent's edits have landed (controller idle
   or stopped after its final flush, no unlanded changes), then settles every
   task it holds with that snapshot and completes it. Verification defaults to
@@ -911,9 +918,9 @@ the recovery backstop.
 Canonical types and logic live in `common/src/work_contract.rs` (`ffwork1`
 profiles, bounds, canonical encode/parse, pure overlap evaluation, typed
 transition rejection) and `agent-core/src/work/` (deterministic reducer,
-private `work-state.json` projection). Adapters (CLI, FFI, TypeScript, MCP)
-are thin wrappers over the same canonical implementation. The hub never
-decides; there is no server route, relay metadata, or plaintext index.
+private `work-state.json` projection). Adapters (CLI, MCP) are thin wrappers
+over the same canonical implementation. The hub never decides; there is no
+server route, relay metadata, or plaintext index.
 
 ### Operations
 
@@ -929,11 +936,7 @@ decides; there is no server route, relay metadata, or plaintext index.
 | Status | `agent work status [--coordinator <name>]` | `work_status(WorkStatusInput)` | `WorkStatusResult` |
 
 MCP tools: `work_propose`, `work_decide`, `work_amend`, `work_yield`,
-`work_settle`, `work_complete`, `work_block`, `work_status`. FFI:
-`ffs_work_propose`, `ffs_work_decide`, `ffs_work_amend`, `ffs_work_yield`,
-`ffs_work_settle`, `ffs_work_complete`, `ffs_work_block`, `ffs_work_status`.
-TypeScript: `workPropose`, `workDecide`, `workAmend`, `workYield`,
-`workSettle`, `workComplete`, `workBlock`, `workStatus`.
+`work_settle`, `work_complete`, `work_block`, `work_status`.
 
 Send operations construct ordinary `AgentMessageInput` envelopes and publish
 through the existing `ffmsg1` signal channel (`agent send`). They never mutate
@@ -1082,18 +1085,7 @@ MCP tools: `resolution_prepare`, `resolution_status`, `resolution_submit`,
 `resolution_apply`, `resolution_materialize`, `resolution_put`,
 `resolution_answer`, `resolution_defer`, `resolution_protocol_status`,
 `resolution_assign`, `resolution_reply`, `resolution_revoke`,
-`resolution_publish_answer`. FFI: `ffs_resolution_prepare`,
-`ffs_resolution_status`, `ffs_resolution_submit`, `ffs_resolution_apply`,
-`ffs_resolution_materialize`, `ffs_resolution_put`,
-`ffs_resolution_answer`, `ffs_resolution_defer`,
-`ffs_resolution_protocol_status`, `ffs_resolution_assign`,
-`ffs_resolution_reply`, `ffs_resolution_revoke`,
-`ffs_resolution_publish_answer`. TypeScript:
-`resolutionPrepare`, `resolutionStatus`, `resolutionSubmit`,
-`resolutionApply`, `resolutionMaterialize`, `resolutionPut`,
-`resolutionAnswer`, `resolutionDefer`, `resolutionProtocolStatus`,
-`resolutionAssign`, `resolutionReply`, `resolutionRevoke`,
-`resolutionPublishAnswer`. NDJSON events: `resolution_prepared`,
+`resolution_publish_answer`. NDJSON events: `resolution_prepared`,
 `resolution_submitted`, `resolution_applied`, `resolution_revoked`,
 `resolution_assigned`, `resolution_result_received`,
 `resolution_human_answered` (metadata-only ids/state/counts wakeups; never
@@ -1261,9 +1253,8 @@ head. JSON out is an array of `{role, path}` with absolute paths:
 [{"role": "original", "path": "<state-root>/orchestrator/resolution/jobs/fedcba9876543210fedcba9876543210/leg-original.bin"}, {"role": "local", "path": "<state-root>/orchestrator/resolution/jobs/fedcba9876543210fedcba9876543210/leg-local.bin"}, {"role": "cloud", "path": "<state-root>/orchestrator/resolution/jobs/fedcba9876543210fedcba9876543210/leg-cloud.bin"}]
 ```
 
-`role` is `original`, `local`, or `cloud`. Adapter `put` inputs are bounded:
-the FFI/napi base64 parameter is adapter-bound (1 MiB input) and the engine
-rejects any candidate over 64 MiB plaintext.
+`role` is `original`, `local`, or `cloud`. The engine rejects any `put`
+candidate over 64 MiB plaintext.
 
 ### `resolution put`
 
@@ -1277,10 +1268,8 @@ result:
 ```
 
 The descriptor is a `CandidateDescriptor`; the engine re-validates the
-descriptor against the immutable file on every later operation. FFI:
-`ffs_resolution_put(root, job_id, base64_json)` takes base64 bytes (a JSON
-string document or bare base64); napi `resolutionPut(root, jobId, base64)`
-takes base64 directly; MCP `resolution_put` takes `{job_id, base64}`.
+descriptor against the immutable file on every later operation. MCP
+`resolution_put` takes `{job_id, base64}`.
 
 ### `resolution answer` and `resolution publish-answer`
 
@@ -1321,11 +1310,10 @@ bounded job store. Confirmed publication avoids another send but does not
 acknowledge peer consumption. The explicit-answer API retains its original
 publication-only behavior, and a
 published `submit_candidate` answer carries an explicit `Unknown`
-verification status unless the caller supplies real evidence. FFI:
-`ffs_resolution_answer(root, answer_json)` /
-`ffs_resolution_publish_answer(root, answer_json)` take the full
-`HumanResolutionAnswer` JSON (the engine validates the binding); napi and
-MCP mirror those shapes.
+verification status unless the caller supplies real evidence. MCP
+`resolution_answer` / `resolution_publish_answer` take
+`{job_id, option, candidate_base64?}` and bind every identity field from the
+status projection.
 
 ### `resolution defer`
 
@@ -1359,8 +1347,5 @@ message id:
 {"message_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 ```
 
-`revoke --superseded` marks the assignment superseded rather than revoked.
-FFI: `ffs_resolution_assign(root, job_id, flags_json)` /
-`ffs_resolution_reply(root, job_id, flags_json)` /
-`ffs_resolution_revoke(root, job_id, flags_json)` accept `null`, `{}`, or
-`{"superseded": bool}`.
+`revoke --superseded` marks the assignment superseded rather than revoked
+(MCP `resolution_revoke` takes `superseded`).

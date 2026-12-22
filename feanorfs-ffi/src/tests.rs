@@ -6,7 +6,6 @@ use feanorfs_agent_core::{
     ensure_workspace_state, load_config, save_config, ApiClient, ClientDb, Config, Runtime,
     SyncCtx, LOCAL_HUB_URL,
 };
-use serde_json::json;
 use std::ffi::{CStr, CString};
 use std::fs;
 
@@ -177,65 +176,6 @@ fn malformed_conflict_subset_does_not_broaden_to_all_paths() {
     let result = unsafe { ffs_conflict_materialize(ptr::null(), malformed.as_ptr()) };
     assert!(result.is_null());
     assert!(last_err().contains("invalid conflict_materialize input"));
-}
-
-#[test]
-fn resolution_null_and_malformed_inputs_fail_cleanly() {
-    assert_eq!(ffs_runtime_init(), 0);
-    // NULL required args never reach CStr::from_ptr.
-    let result = unsafe { ffs_resolution_prepare(ptr::null(), ptr::null(), ptr::null()) };
-    assert!(result.is_null());
-    assert!(!last_err().is_empty());
-    // Malformed prevention JSON is rejected before workspace work.
-    let malformed = CString::new(r#"{"type":"exhausted"}"#).unwrap();
-    let root = CString::new("/tmp/nope").unwrap();
-    let path = CString::new("src/main.rs").unwrap();
-    let result =
-        unsafe { ffs_resolution_prepare(root.as_ptr(), path.as_ptr(), malformed.as_ptr()) };
-    assert!(result.is_null());
-    assert!(last_err().contains("invalid resolution_prepare prevention"));
-    // Malformed result JSON for submit is rejected the same way.
-    let result = unsafe {
-        ffs_resolution_submit(
-            root.as_ptr(),
-            CString::new("j").unwrap().as_ptr(),
-            CString::new("{}").unwrap().as_ptr(),
-        )
-    };
-    assert!(result.is_null());
-    assert!(last_err().contains("invalid resolution_submit result"));
-}
-
-#[test]
-fn resolution_status_roundtrips_frozen_fixture_json() {
-    let (_tmp, ws) = setup_ws();
-    prepare_format_v3_workspace(&ws);
-    assert_eq!(ffs_runtime_init(), 0);
-    let root = CString::new(ws.to_str().unwrap()).unwrap();
-
-    // Empty store: bounded projection with the frozen schema version.
-    let status = unsafe { ffs_resolution_status(root.as_ptr(), ptr::null()) };
-    assert!(
-        !status.is_null(),
-        "resolution status failed: {}",
-        last_err()
-    );
-    let json = cstr(status);
-    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value["schema_version"], 1);
-    assert_eq!(value["jobs"], json!([]));
-
-    // Unknown job id filters to an empty projection (read-only).
-    let unknown = CString::new("0123456789abcdef0123456789abcdef").unwrap();
-    let status = unsafe { ffs_resolution_status(root.as_ptr(), unknown.as_ptr()) };
-    assert!(!status.is_null(), "status failed: {}", last_err());
-    let value: serde_json::Value = serde_json::from_str(&cstr(status)).unwrap();
-    assert_eq!(value["jobs"], json!([]));
-
-    // Apply with an unknown job fails closed with a bounded error.
-    let apply = unsafe { ffs_resolution_apply(root.as_ptr(), unknown.as_ptr()) };
-    assert!(apply.is_null());
-    assert!(!last_err().is_empty());
 }
 
 fn setup_ws() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -439,107 +379,4 @@ fn agent_send_inbox_roundtrip_local_hub() {
     let bad = CString::new("not json").unwrap();
     assert!(unsafe { ffs_agent_send(root.as_ptr(), bad.as_ptr()) }.is_null());
     assert!(!last_err().is_empty());
-}
-
-#[test]
-fn integrator_assign_status_revoke_local_hub() {
-    let (_tmp, ws) = setup_ws();
-    prepare_format_v3_workspace(&ws);
-    assert_eq!(ffs_runtime_init(), 0);
-
-    let root = CString::new(ws.to_str().unwrap()).unwrap();
-    let runtime = Runtime::new().unwrap();
-    let config = load_config(&ws).unwrap();
-    let db = runtime
-        .block_on(ClientDb::new(ensure_workspace_state(&ws).unwrap()))
-        .unwrap();
-    let api = runtime
-        .block_on(ApiClient::from_config(&ws, &config))
-        .unwrap();
-    let ctx = SyncCtx::from_config(&api, &db, &ws, &config).unwrap();
-    let head = runtime
-        .block_on(ctx.api.get_head(ctx.workspace_id()))
-        .unwrap()
-        .unwrap();
-
-    let input = serde_json::json!({
-        "about_snapshot": head,
-        "candidates": [
-            { "name": "agent-a", "capabilities": ["rust"] },
-            { "name": "agent-b", "capabilities": ["rust", "ios"] }
-        ],
-        "required_capabilities": ["rust"],
-        "task_summary": "Integrate parser implementation and tests",
-        "ack_timeout_ms": 300000
-    });
-    let input = CString::new(serde_json::to_string(&input).unwrap()).unwrap();
-    let assign_json = unsafe { ffs_integrator_assign(root.as_ptr(), input.as_ptr()) };
-    assert!(
-        !assign_json.is_null(),
-        "integrator assign failed: {}",
-        last_err()
-    );
-    let assign: feanorfs_common::IntegratorAssignResult =
-        serde_json::from_str(&cstr(assign_json)).unwrap();
-    assert_eq!(assign.attempt, 0);
-    assert!(assign.fallback_order.len() == 1);
-    assert_eq!(
-        assign.state,
-        feanorfs_common::IntegratorAssignmentState::Offered
-    );
-
-    let id = CString::new(assign.assignment_id.clone()).unwrap();
-    let status_json = unsafe { ffs_integrator_status(root.as_ptr(), id.as_ptr()) };
-    assert!(
-        !status_json.is_null(),
-        "integrator status failed: {}",
-        last_err()
-    );
-    let status: feanorfs_common::IntegratorStatusResult =
-        serde_json::from_str(&cstr(status_json)).unwrap();
-    assert_eq!(status.assignment_id, assign.assignment_id);
-    assert_eq!(
-        status.state,
-        feanorfs_common::IntegratorAssignmentState::Offered
-    );
-
-    // A second dispatcher must fail closed on the orchestration lock while
-    // the first holds it only during operations, so a second assign fails
-    // because an assignment is already active.
-    let again = CString::new(
-        serde_json::to_string(&serde_json::json!({
-            "about_snapshot": head,
-            "candidates": [{ "name": "agent-c", "capabilities": [] }],
-            "task_summary": "second batch"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(unsafe { ffs_integrator_assign(root.as_ptr(), again.as_ptr()) }.is_null());
-
-    let reason = CString::new("integrator went quiet").unwrap();
-    let revoke_json = unsafe { ffs_integrator_revoke(root.as_ptr(), id.as_ptr(), reason.as_ptr()) };
-    assert!(
-        !revoke_json.is_null(),
-        "integrator revoke failed: {}",
-        last_err()
-    );
-    let revoked: feanorfs_common::IntegratorStatusResult =
-        serde_json::from_str(&cstr(revoke_json)).unwrap();
-    assert_eq!(
-        revoked.state,
-        feanorfs_common::IntegratorAssignmentState::Cancelled,
-        "revoking an offered attempt cancels the assignment"
-    );
-
-    // Resume with no active assignment is a no-op.
-    let resume_json = unsafe { ffs_integrator_resume(root.as_ptr(), ptr::null()) };
-    assert!(
-        !resume_json.is_null(),
-        "integrator resume failed: {}",
-        last_err()
-    );
-    let resume: feanorfs_common::IntegratorObserveResult =
-        serde_json::from_str(&cstr(resume_json)).unwrap();
-    assert_eq!(resume.action, "none");
 }

@@ -1,8 +1,8 @@
 //! Exact conflict identity, resolution jobs, and closed resolution results
 //! (SDK-1 additive).
 //!
-//! This module owns every type shared by the Rust SDK, CLI, JSON, C FFI,
-//! TypeScript, MCP, and NDJSON event surfaces for automatic conflict
+//! This module owns every type shared by the Rust SDK, CLI, JSON, MCP,
+//! and NDJSON event surfaces for automatic conflict
 //! resolution: the versioned canonical [`ConflictIdentity`], its byte-exact
 //! domain-separated Blake3 fingerprint, the bounded [`ResolutionJob`], the
 //! closed [`ResolutionResult`] outcomes, the bounded human escalation

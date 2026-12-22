@@ -2,6 +2,12 @@
 
 Native Node.js bindings for the FeanorFS agent SDK (`spawn` / `status` / `refresh` / `land` / `clean` / `conflicts keep`).
 
+The package covers the core agent operations only: list, spawn, path, status,
+refresh, land, clean, history log, undo, signal send and inbox, and conflict
+keep and materialize. Coordination operations (work intent, integrator,
+resolution, `agent next`/`guard`/`claim`/`done`, capabilities) are available
+through the CLI and MCP.
+
 **Status:** release-ready, not published. CI can manually build and verify five
 native packages as a dry run, but application release tags do not publish npm
 packages. Build from source or install local tarballs.
@@ -78,7 +84,7 @@ Each call opens the workspace fresh (`local_state.json` + transport). Pass the w
 
 ## Contract
 
-JSON shapes match [docs/agent-api.md](../docs/agent-api.md). TypeScript interfaces are in `contract.d.ts`.
+JSON shapes match [docs/agent-api.md](../../docs/agent-api.md). TypeScript interfaces are in `contract.d.ts`.
 
 ## Test
 

@@ -19,7 +19,7 @@ const native = require(path.join(packageRoot, 'index.js'))
 const facade = await import(path.join(packageRoot, 'api.mjs'))
 const declarations = readFileSync(path.join(packageRoot, 'contract.d.ts'), 'utf8')
 
-// Every baseline operation: native export name, api.mjs facade name, and the
+// Every core operation: native export name, api.mjs facade name, and the
 // `declare function` name in contract.d.ts. Keep in sync with
 // client/tests/operation_matrix.rs.
 const OPERATIONS = [
@@ -35,38 +35,7 @@ const OPERATIONS = [
   ['agentSend', 'sendMessage', 'sendMessage'],
   ['agentInbox', 'inbox', 'inbox'],
   ['conflictsKeep', 'conflictsKeep', 'conflictsKeep'],
-  ['integratorAssign', 'integratorAssign', 'integratorAssign'],
-  ['integratorStatus', 'integratorStatus', 'integratorStatus'],
-  ['integratorRevoke', 'integratorRevoke', 'integratorRevoke'],
-  ['integratorResume', 'integratorResume', 'integratorResume'],
   ['conflictMaterialize', 'conflictMaterialize', 'conflictMaterialize'],
-  ['workPropose', 'workPropose', 'workPropose'],
-  ['workDecide', 'workDecide', 'workDecide'],
-  ['workAmend', 'workAmend', 'workAmend'],
-  ['workYield', 'workYield', 'workYield'],
-  ['workSettle', 'workSettle', 'workSettle'],
-  ['workComplete', 'workComplete', 'workComplete'],
-  ['workBlock', 'workBlock', 'workBlock'],
-  ['workStatus', 'workStatus', 'workStatus'],
-  ['resolutionPrepare', 'resolutionPrepare', 'resolutionPrepare'],
-  ['resolutionStatus', 'resolutionStatus', 'resolutionStatus'],
-  ['resolutionSubmit', 'resolutionSubmit', 'resolutionSubmit'],
-  ['resolutionApply', 'resolutionApply', 'resolutionApply'],
-  ['resolutionMaterialize', 'resolutionMaterialize', 'resolutionMaterialize'],
-  ['resolutionPut', 'resolutionPut', 'resolutionPut'],
-  ['resolutionAnswer', 'resolutionAnswer', 'resolutionAnswer'],
-  ['resolutionDefer', 'resolutionDefer', 'resolutionDefer'],
-  ['resolutionProtocolStatus', 'resolutionProtocolStatus', 'resolutionProtocolStatus'],
-  ['resolutionAssign', 'resolutionAssign', 'resolutionAssign'],
-  ['resolutionReply', 'resolutionReply', 'resolutionReply'],
-  ['resolutionRevoke', 'resolutionRevoke', 'resolutionRevoke'],
-  ['resolutionPublishAnswer', 'resolutionPublishAnswer', 'resolutionPublishAnswer'],
-  ['coordinationStatus', 'coordinationStatus', 'coordinationStatus'],
-  ['guard', 'guard', 'guard'],
-  ['integratorReply', 'integratorReply', 'integratorReply'],
-  ['capabilities', 'capabilities', 'capabilities'],
-  ['claim', 'claim', 'claim'],
-  ['done', 'done', 'done'],
 ]
 
 for (const [nativeName, facadeName, declareName] of OPERATIONS) {

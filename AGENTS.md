@@ -90,7 +90,7 @@ scripts/       installers, packaging, smoke tests
 6. **No auto-merge:** conflicts produce `.original`/`.local`/`.cloud` artifacts in private state; consumers resolve with `conflicts keep`.
 7. **Data isolation ≠ sandbox:** never claim process sandboxing; link [docs/threat-model.md](docs/threat-model.md).
 8. **Sync scope:** mirror disk contents including gitignored paths; hard-skip `.git/`, `.jj/`, legacy metadata, symlinks, nested valid `CACHEDIR.TAG` trees, nested linked Git worktrees; keep `DEFAULT_IGNORES` small and frozen; custom rules live in global state via `feanorfs ignore`. Never write `.git`; read only `HEAD` and the ref it names.
-9. **One operation, every surface:** new agent operations land on Rust, CLI, C FFI, napi/JS/d.ts, MCP, docs, and skill together and join `client/tests/operation_matrix.rs`.
+9. **One operation, every required surface:** new agent operations land on Rust, CLI, MCP, docs, and skill together and join `client/tests/operation_matrix.rs`. The C FFI and napi/JS/d.ts cover only the core operations until a consumer asks for more.
 10. **CI/CD:** pin actions to SHAs, keep permissions least-privilege, validate with actionlint/zizmor; never hand-edit cargo-dist's generated `release.yml`.
 11. **Changelog:** root `CHANGELOG.md` only (`changelog_path = "./CHANGELOG.md"`).
 12. **Shared pre-1.0 versions:** internal path dependencies use a pre-1.0 range so release-plz bumps every `version.workspace` crate together.
