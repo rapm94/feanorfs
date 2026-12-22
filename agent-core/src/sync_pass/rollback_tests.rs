@@ -4,7 +4,18 @@ use crate::{ApiClient, LocalHub};
 use feanorfs_common::{hash_bytes, pack_bytes, FileState, LegacyPolicy};
 use std::os::unix::fs::MetadataExt as _;
 
-async fn recover_case(hydrated: bool, replaced: bool) {
+/// What occupies the destination when recovery starts. Every case except
+/// `Published` holds the staged bytes in a different file.
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Published,
+    ReplacedNewFile,
+    ReplacedOriginal,
+    NeverMoved,
+    RestoredBeforeBackupUnlink,
+}
+
+async fn recover_case(hydrated: bool, case: Destination) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let hub_dir = tempfile::tempdir().unwrap();
@@ -34,20 +45,34 @@ async fn recover_case(hydrated: bool, replaced: bool) {
     let staged = stage.join("new/file.txt");
     let destination = workspace.path().join("file.txt");
     fs::write(&staged, bytes).await.unwrap();
-    if replaced {
+    let backup = stage.join("backup/file.txt");
+    if case == Destination::Published {
+        fs::hard_link(&staged, &destination).await.unwrap();
+    } else {
         fs::write(&destination, bytes).await.unwrap();
         assert_ne!(
             fs::metadata(&staged).await.unwrap().ino(),
             fs::metadata(&destination).await.unwrap().ino()
         );
-    } else {
-        fs::hard_link(&staged, &destination).await.unwrap();
     }
+    if case == Destination::ReplacedOriginal {
+        fs::create_dir(stage.join("backup")).await.unwrap();
+        fs::write(&backup, b"moved original").await.unwrap();
+    }
+    if case == Destination::RestoredBeforeBackupUnlink {
+        fs::create_dir(stage.join("backup")).await.unwrap();
+        fs::hard_link(&destination, &backup).await.unwrap();
+    }
+    let destination_inode = fs::metadata(&destination).await.unwrap().ino();
+    let had_original = !matches!(case, Destination::Published | Destination::ReplacedNewFile);
     let journal = MaterializationJournal {
         phase: "activating".into(),
         publication_progress_recorded: false,
-        original_paths: Vec::new(),
-        original_readonly: Default::default(),
+        original_paths: vec!["file.txt".into()],
+        original_readonly: had_original
+            .then(|| ("file.txt".to_string(), false))
+            .into_iter()
+            .collect(),
         downloads: vec![JournalDownload {
             file: FileState {
                 path: "file.txt".into(),
@@ -70,18 +95,34 @@ async fn recover_case(hydrated: bool, replaced: bool) {
         .unwrap();
     for _ in 0..2 {
         let result = recover_materialization_stages(&ctx).await;
-        if replaced {
-            assert!(
-                result.is_err(),
-                "ambiguous ownership must retain recovery state"
-            );
+        match case {
+            Destination::Published => {
+                result.unwrap();
+                assert!(!destination.exists());
+                assert!(!stage.exists());
+            }
+            Destination::ReplacedNewFile | Destination::ReplacedOriginal => {
+                assert!(
+                    result.is_err(),
+                    "ambiguous ownership must retain recovery state"
+                );
+                assert_eq!(fs::read(&staged).await.unwrap(), bytes);
+                assert!(stage.join("journal.json").exists());
+                if case == Destination::ReplacedOriginal {
+                    assert_eq!(fs::read(&backup).await.unwrap(), b"moved original");
+                }
+            }
+            Destination::NeverMoved | Destination::RestoredBeforeBackupUnlink => {
+                result.unwrap();
+                assert!(!stage.exists());
+            }
+        }
+        if case != Destination::Published {
             assert_eq!(fs::read(&destination).await.unwrap(), bytes);
-            assert_eq!(fs::read(&staged).await.unwrap(), bytes);
-            assert!(stage.join("journal.json").exists());
-        } else {
-            result.unwrap();
-            assert!(!destination.exists());
-            assert!(!stage.exists());
+            assert_eq!(
+                fs::metadata(&destination).await.unwrap().ino(),
+                destination_inode
+            );
         }
     }
 }
@@ -133,15 +174,30 @@ async fn backup_recovery_retries_after_previous_backup_was_restored() {
 
 #[tokio::test]
 async fn recovery_preserves_same_bytes_different_inode() {
-    recover_case(true, true).await;
+    recover_case(true, Destination::ReplacedNewFile).await;
 }
 
 #[tokio::test]
 async fn recovery_preserves_replaced_lazy_placeholder() {
-    recover_case(false, true).await;
+    recover_case(false, Destination::ReplacedNewFile).await;
 }
 
 #[tokio::test]
 async fn recovery_removes_only_retained_publication_inode() {
-    recover_case(true, false).await;
+    recover_case(true, Destination::Published).await;
+}
+
+#[tokio::test]
+async fn recovery_refuses_replaced_publication_while_its_backup_exists() {
+    for hydrated in [true, false] {
+        recover_case(hydrated, Destination::ReplacedOriginal).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_an_original_that_already_equals_the_download() {
+    for hydrated in [true, false] {
+        recover_case(hydrated, Destination::NeverMoved).await;
+        recover_case(hydrated, Destination::RestoredBeforeBackupUnlink).await;
+    }
 }

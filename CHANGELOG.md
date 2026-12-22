@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishing. It lands the last edits once instead of chasing up to four newer
   versions first. Changes that did not land stay in the agent's worktree.
 - `log` ends where the hub no longer keeps a snapshot's files instead of failing.
+- A sync interrupted just before it replaced a file no longer blocks every later
+  sync of that folder when the file already matched the download, as with a
+  mode-only change or an updated `--lazy` placeholder.
 
 ## [0.12.1](https://github.com/rapm94/feanorfs/compare/v0.12.0...v0.12.1) - 2026-09-03
 
