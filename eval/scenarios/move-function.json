@@ -1,0 +1,91 @@
+{
+  "name": "move-function",
+  "description": "One agent moves a function to a new module; another fixes a bug inside it. Expected: Git worktrees report a conflict (the fixed lines were deleted) and lose the fix; FeanorFS keeps both because the claims overlap on lib/utils.py, so the move carries the fix or the fix follows the move. When it follows the move, the fixer claims lib/text.py as a second claim.",
+  "files": {
+    "lib/__init__.py": "",
+    "lib/utils.py": "def clamp(value, low, high):\n    return max(low, min(value, high))\n\n\ndef slugify(title):\n    return title.lower().replace(\" \", \"-\")\n",
+    "lib/pages.py": "from lib.utils import slugify\n\n\ndef url(title):\n    return \"/p/\" + slugify(title)\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from lib import utils\nfrom lib.pages import url\nfrom lib.text import slugify\n\nassert slugify(\"  Hello   World \") == \"hello-world\"\nassert url(\"A  B\") == \"/p/a-b\"\nassert not hasattr(utils, \"slugify\")\nassert utils.clamp(5, 0, 3) == 3\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "lib/utils.py",
+        "lib/text.py",
+        "lib/pages.py"
+      ],
+      "edits": [
+        {
+          "first_of": [
+            {
+              "path": "lib/text.py",
+              "write": "def slugify(title):\n    return \"-\".join(title.lower().split())\n",
+              "when": {
+                "lib/utils.py": "\"-\".join(title.lower().split())"
+              }
+            },
+            {
+              "path": "lib/text.py",
+              "write": "def slugify(title):\n    return title.lower().replace(\" \", \"-\")\n"
+            }
+          ]
+        },
+        {
+          "first_of": [
+            {
+              "path": "lib/utils.py",
+              "replace": "\n\ndef slugify(title):\n    return \"-\".join(title.lower().split())\n",
+              "with": ""
+            },
+            {
+              "path": "lib/utils.py",
+              "replace": "\n\ndef slugify(title):\n    return title.lower().replace(\" \", \"-\")\n",
+              "with": ""
+            }
+          ]
+        },
+        {
+          "path": "lib/pages.py",
+          "replace": "from lib.utils import",
+          "with": "from lib.text import"
+        }
+      ],
+      "prompt": "Move slugify() from lib/utils.py into a new module lib/text.py, keeping its current behaviour, remove it from lib/utils.py, and update the code that imports it."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "lib/utils.py"
+      ],
+      "edits": [
+        {
+          "first_of": [
+            {
+              "path": "lib/text.py",
+              "replace": "title.lower().replace(\" \", \"-\")",
+              "with": "\"-\".join(title.lower().split())"
+            },
+            {
+              "path": "lib/utils.py",
+              "replace": "title.lower().replace(\" \", \"-\")",
+              "with": "\"-\".join(title.lower().split())"
+            }
+          ]
+        }
+      ],
+      "prompt": "Fix slugify (defined in lib/utils.py unless it has moved) so leading, trailing and repeated whitespace collapses into single dashes: return `\"-\".join(title.lower().split())`."
+    }
+  ],
+  "expect": {
+    "lib/text.py": [
+      "def slugify(",
+      ".split()"
+    ]
+  }
+}

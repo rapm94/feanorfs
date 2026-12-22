@@ -1,0 +1,66 @@
+{
+  "name": "claim-per-file",
+  "description": "One agent edits a module, edits a second, then returns to the first, claiming each file at its first write as `--hooks` and the claim prompt make a real agent do; another agent edits an unrelated file. Expected: both modes keep every edit. Regression check for FeanorFS 0.12.1, where only one of an agent's separate claims guarded the automatic land, so neither file landed.",
+  "files": {
+    "shop/__init__.py": "",
+    "shop/tax.py": "RATE = 0.20\n",
+    "shop/checkout.py": "def total(net):\n    return net\n",
+    "shop/stock.py": "def in_stock(count):\n    return count > 0\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from shop.checkout import total\nfrom shop.stock import sold_out\n\nassert total(100) == 121.0\nassert sold_out(0) and not sold_out(1)\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [],
+      "edits": [
+        {
+          "path": "shop/tax.py",
+          "insert_after": "RATE = 0.20",
+          "text": "\n\ndef with_tax(net):\n    return round(net * (1 + RATE), 2)"
+        },
+        {
+          "path": "shop/checkout.py",
+          "replace": "def total(net):\n    return net",
+          "with": "from shop.tax import with_tax\n\n\ndef total(net):\n    return with_tax(net)"
+        },
+        {
+          "path": "shop/tax.py",
+          "replace": "RATE = 0.20",
+          "with": "RATE = 0.21"
+        }
+      ],
+      "prompt": "Add with_tax(net) to shop/tax.py (net plus RATE, rounded to 2 places) and make total() in shop/checkout.py use it. Then go back to shop/tax.py and set RATE to 0.21."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "shop/stock.py"
+      ],
+      "edits": [
+        {
+          "path": "shop/stock.py",
+          "insert_after": "    return count > 0",
+          "text": "\n\ndef sold_out(count):\n    return count <= 0"
+        }
+      ],
+      "prompt": "Add sold_out(count) to shop/stock.py, the opposite of in_stock()."
+    }
+  ],
+  "expect": {
+    "shop/tax.py": [
+      "def with_tax(",
+      "0.21"
+    ],
+    "shop/checkout.py": [
+      "with_tax("
+    ],
+    "shop/stock.py": [
+      "def sold_out("
+    ]
+  }
+}

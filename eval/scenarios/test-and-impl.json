@@ -1,0 +1,53 @@
+{
+  "name": "test-and-impl",
+  "description": "One agent implements a feature; another writes its tests from the same spec in a new test file. Expected: Git worktrees do at least as well (different files, clean merge); FeanorFS is equally correct.",
+  "files": {
+    "dur/__init__.py": "",
+    "dur/parse.py": "def parse_duration(text):\n    \"\"\"Seconds in `text`.\"\"\"\n    return int(text)\n",
+    "tests/__init__.py": "",
+    "tests/test_parse.py": "import unittest\n\nfrom dur.parse import parse_duration\n\n\nclass ParseTest(unittest.TestCase):\n    def test_bare_number(self):\n        self.assertEqual(parse_duration(\"5\"), 5)\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "import unittest\n\nfrom dur.parse import parse_duration\n\nassert parse_duration(\"45s\") == 45 and parse_duration(\"2m\") == 120\nassert parse_duration(\"1h\") == 3600 and parse_duration(\"7\") == 7\nresult = unittest.TextTestRunner().run(unittest.defaultTestLoader.discover(\"tests\", top_level_dir=\".\"))\nassert result.wasSuccessful()\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "dur/parse.py"
+      ],
+      "edits": [
+        {
+          "path": "dur/parse.py",
+          "replace": "    return int(text)",
+          "with": "    units = {\"s\": 1, \"m\": 60, \"h\": 3600}\n    if text[-1:] in units:\n        return int(text[:-1]) * units[text[-1]]\n    return int(text)"
+        }
+      ],
+      "prompt": "Extend parse_duration() in dur/parse.py to accept the suffixes s, m and h (\"2m\" is 120, \"1h\" is 3600). A bare number stays seconds."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "tests/test_suffixes.py"
+      ],
+      "edits": [
+        {
+          "path": "tests/test_suffixes.py",
+          "write": "import unittest\n\nfrom dur.parse import parse_duration\n\n\nclass SuffixTest(unittest.TestCase):\n    def test_suffixes(self):\n        self.assertEqual(parse_duration(\"45s\"), 45)\n        self.assertEqual(parse_duration(\"2m\"), 120)\n        self.assertEqual(parse_duration(\"1h\"), 3600)\n"
+        }
+      ],
+      "prompt": "Write unittest tests in tests/test_suffixes.py for parse_duration() in dur/parse.py with suffixes: \"45s\" is 45, \"2m\" is 120, \"1h\" is 3600. Another agent implements them, so do not edit dur/parse.py and expect your tests to fail until that lands."
+    }
+  ],
+  "expect": {
+    "dur/parse.py": [
+      "3600"
+    ],
+    "tests/test_suffixes.py": [
+      "def test_"
+    ]
+  }
+}

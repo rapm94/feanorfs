@@ -242,3 +242,102 @@ ahead with an added file):
   main@d0ddf61".
 
 The same check on two physical machines remains a founder field step (F6).
+
+## Multi-agent eval: 16 scripted scenarios (2026-12-22)
+
+Scripted agents only, on one macOS host, with a debug build of 0.12.1 plus the
+controller and land fixes described below. A scripted agent applies fixed
+edits, so this measures how edits are transported and merged, not what a model
+does. **Real-agent repeats have not been run.**
+
+```bash
+python3 eval/check_scenarios.py
+python3 eval/run.py eval/scenarios --bin <feanorfs> --repeat 3 --jobs 5 --timeout 90
+python3 eval/run.py eval/scenarios --bin <feanorfs> --repeat 3 --jobs 1 --timeout 90
+```
+
+`check_scenarios.py` passed for all 16: every order of agent turns keeps all
+edits, and dropping any one agent or edit is caught by `expect` or `verify`.
+
+Each count is runs out of 6: three with five runs side by side, three one at a
+time. Wall times come only from the second three.
+
+| Scenario | Worktrees: lost edits | Worktrees: failed tests | FeanorFS: lost edits | FeanorFS: failed tests | Median wall s (worktrees / FeanorFS) |
+|---|---|---|---|---|---|
+| claim-per-file | 0 | 0 | 0 | 0 | 0.20 / 4.9 |
+| delete-vs-edit | 0 | 0 | 0 | 0 | 0.20 / 4.2 |
+| disjoint | 0 | 0 | 0 | 0 | 0.30 / 4.1 |
+| docs-and-code | 0 | 0 | 0 | 0 | 0.30 / 4.2 |
+| import-block | 6 | 6 | 0 | 0 | 0.20 / 4.3 |
+| independent-modules | 0 | 0 | 0 | 0 | 0.20 / 5.5 |
+| large-file | 0 | 0 | 0 | 0 | 0.20 / 4.1 |
+| move-function | 6 | 6 | 0 | 0 | 0.20 / 5.3 |
+| overlap | 6 | 6 | 0 | 0 | 0.30 / 4.4 |
+| polyrepo-flow | 0 | 0 | 0 | 0 | 0.30 / 5.8 |
+| rename-callers | 0 | 6 | 0 | 0 | 0.20 / 4.8 |
+| same-function | 6 | 6 | 0 | 0 | 0.20 / 4.3 |
+| semantic-units | 0 | 6 | 0 | 6 (expected) | 0.20 / 4.0 |
+| shared-registry | 6 | 6 | 0 | 0 | 0.20 / 5.8 |
+| test-and-impl | 0 | 0 | 0 | 0 | 0.20 / 4.3 |
+| three-way | 6 | 6 | 0 | 0 | 0.30 / 9.6 |
+
+No FeanorFS run reported a conflict. Worktree conflicts occurred in exactly
+the rows with worktree lost edits.
+
+Reading:
+
+- FeanorFS kept every edit in all 96 runs. It gets this result on overlapping
+  work by making agents take turns: an overlapping claim waits until the
+  earlier one has landed.
+- A worktree "lost edit" is a merge that conflicted and was aborted by the
+  harness. A person resolving the conflict would keep the edit; the count
+  measures merges that need one.
+- Worktrees kept every edit with passing tests on 8 of 16 scenarios, in under
+  a second of harness time. Both modes fail `semantic-units`: neither reads
+  what the code means.
+- In the build measured here, two agents that claimed each other's files in
+  opposite order waited until a claim timed out, and no scenario covered it.
+  One of them is now told at once and `claim-opposite-order` covers it; see
+  [eval/README.md](../eval/README.md#claims-in-opposite-order).
+
+### What the scenarios and the review of the fixes found
+
+On released 0.12.1, `claim-per-file` failed in all 10 of its FeanorFS runs and
+`move-function` in 2 of 8. An agent holding two separate claims had only one of
+them guard the automatic land, so its own other file stayed in its worktree and
+never reached the shared folder. No agent overwrote another one's edit in those
+runs. Every defect below except the CPU use, which was only measured, has a
+regression test that fails without its fix:
+
+| Defect | 0.12.1 | After |
+|---|---|---|
+| Two claims by one agent | the second file never lands | both land |
+| A change outside the claim, `agent run` CPU over 20 s | 32% of a core | about 1% |
+| SIGTERM while such a change is held | ignored for 20 s | exits in 0.1 s |
+| SIGTERM while another machine keeps publishing | ignored for 20 s | exits in 4 to 6 s |
+| Edit written just before the command exits, claim accepted within 30 s | exits at once, not landed | waits, lands |
+| Unclaimed edit to a file also changed remotely, then a claimed file lands, then `agent land` | **replaces the remote edit without a conflict** (3 of 3) | keeps it and reports a conflict (3 of 3) |
+
+The last one is data loss. It needs an agent that edits a file before claiming
+it, and no other remote change; the scenarios always claim first, so only the
+review found it. The replaced version stays in the snapshot history
+(`feanorfs log`, `feanorfs undo`).
+
+Old and new builds alternating, five runs each, nothing else running: median
+wall time for `overlap` went from 5.4 s (4.9 to 8.1) to 4.8 s (4.3 to 5.3), and
+for `disjoint` from 5.9 s (4.1 to 6.5) to 4.2 s (3.7 to 4.3).
+
+### Cost of a full real-agent run (estimate, not measured)
+
+16 scenarios, both modes, 3 repeats. The scenarios have 35 agents, so each
+mode is 105 agent runs. Per-agent prices come from the two-agent `overlap` and
+`disjoint` rows above:
+
+| Basis | FeanorFS per agent | Worktrees per agent | Total for 105 + 105 agent runs |
+|---|---|---|---|
+| 2026-10-02, hooks | ($0.24 + $0.27) / 4 = $0.1275 | ($0.21 + $0.25) / 4 = $0.115 | $13.39 + $12.08 = **$25.46** |
+| 2026-10-01, before the one-call protocol | ($0.58 + $1.16) / 4 = $0.435 | ($0.19 + $0.25) / 4 = $0.11 | $45.68 + $11.55 = **$57.23** |
+
+Those were single runs of two small scenarios; the cost of the others is
+unmeasured. The command is in [eval/README.md](../eval/README.md); it caps
+spending with `--max-cost-usd 40`.

@@ -1,0 +1,78 @@
+{
+  "name": "same-function",
+  "description": "Two agents add a keyword parameter to the same function signature. Expected: Git worktrees conflict on the signature line and drop the second branch; FeanorFS keeps both because the claims overlap, so the second agent edits the first one's result.",
+  "files": {
+    "shop/__init__.py": "",
+    "shop/pricing.py": "def order_total(items):\n    subtotal = sum(item[\"price\"] * item[\"qty\"] for item in items)\n    return round(subtotal, 2)\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from shop.pricing import order_total\n\nitems = [{\"price\": 10.0, \"qty\": 3}, {\"price\": 5.0, \"qty\": 2}]\nassert order_total(items) == 40.0\nassert order_total(items, discount=0.25) == 30.0\nassert order_total(items, tax=0.1) == 44.0\nassert order_total(items, discount=0.25, tax=0.1) == 33.0\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "shop/pricing.py"
+      ],
+      "edits": [
+        {
+          "first_of": [
+            {
+              "path": "shop/pricing.py",
+              "replace": "(items, tax=0.0):",
+              "with": "(items, discount=0.0, tax=0.0):"
+            },
+            {
+              "path": "shop/pricing.py",
+              "replace": "(items):",
+              "with": "(items, discount=0.0):"
+            }
+          ]
+        },
+        {
+          "path": "shop/pricing.py",
+          "insert_after": "    subtotal = sum(item[\"price\"] * item[\"qty\"] for item in items)",
+          "text": "    subtotal *= 1 - discount"
+        }
+      ],
+      "prompt": "Add an optional keyword parameter `discount=0.0` to order_total in shop/pricing.py: the fraction taken off the subtotal before rounding. Keep any other parameter the function already has."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "shop/pricing.py"
+      ],
+      "edits": [
+        {
+          "first_of": [
+            {
+              "path": "shop/pricing.py",
+              "replace": "(items, discount=0.0):",
+              "with": "(items, discount=0.0, tax=0.0):"
+            },
+            {
+              "path": "shop/pricing.py",
+              "replace": "(items):",
+              "with": "(items, tax=0.0):"
+            }
+          ]
+        },
+        {
+          "path": "shop/pricing.py",
+          "replace": "return round(subtotal, 2)",
+          "with": "return round(subtotal * (1 + tax), 2)"
+        }
+      ],
+      "prompt": "Add an optional keyword parameter `tax=0.0` to order_total in shop/pricing.py: the fraction added on top, after any discount and before rounding. Keep any other parameter the function already has."
+    }
+  ],
+  "expect": {
+    "shop/pricing.py": [
+      "discount",
+      "tax"
+    ]
+  }
+}

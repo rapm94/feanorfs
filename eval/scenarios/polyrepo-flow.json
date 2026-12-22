@@ -1,11 +1,10 @@
 {
   "name": "polyrepo-flow",
-  "description": "Three-repo company flow service-orders -> bff-gateway -> mfe-checkout. The provider adds an uncommitted DTO currency field, the gateway asks about optionality and passes it through, and the checkout consumer uses it. Agents edit their own repo slice and verify_flow.py checks the whole chain.",
+  "description": "Three-repo company flow service-orders -> bff-gateway -> mfe-checkout. The provider adds an uncommitted DTO currency field, the gateway passes it through, and the checkout consumer uses it; each agent owns one repo slice and verify_flow.py checks the whole chain. Expected: both modes pass with scripted agents (no file is shared), Git at least as cheaply. FeanorFS can only help a real downstream agent see the upstream change while it is still uncommitted.",
   "files": {
     "service-orders/orders.py": "class OrderDTO:\n    def __init__(self, total):\n        self.total = total\n\n    def to_dict(self):\n        return {\"total\": self.total}\n",
     "bff-gateway/gateway.py": "import importlib.util\nfrom pathlib import Path\n\n\ndef _orders_module():\n    path = Path(__file__).resolve().parents[1] / \"service-orders\" / \"orders.py\"\n    spec = importlib.util.spec_from_file_location(\"service_orders\", path)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\ndef order_payload(total):\n    return _orders_module().OrderDTO(total).to_dict()\n",
-    "mfe-checkout/checkout.py": "def checkout_label(payload):\n    return f\"{payload['total']} USD\"\n",
-    "verify_flow.py": "import importlib.util\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parent\n\n\ndef load(name, relative):\n    spec = importlib.util.spec_from_file_location(name, ROOT / relative)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\norders = load(\"orders\", \"service-orders/orders.py\")\ngateway = load(\"gateway\", \"bff-gateway/gateway.py\")\ncheckout = load(\"checkout\", \"mfe-checkout/checkout.py\")\n\nassert orders.OrderDTO(10).to_dict() == {\"total\": 10, \"currency\": \"USD\"}\nassert gateway.order_payload(10, \"EUR\")[\"currency\"] == \"EUR\"\nassert checkout.checkout_label(gateway.order_payload(10, \"EUR\")) == \"10 EUR\"\nprint(\"polyrepo-flow ok\")\n"
+    "mfe-checkout/checkout.py": "def checkout_label(payload):\n    return f\"{payload['total']} USD\"\n"
   },
   "verify": "python3 verify_flow.py",
   "agents": [
@@ -62,5 +61,8 @@
     "mfe-checkout/checkout.py": [
       "currency"
     ]
+  },
+  "verify_files": {
+    "verify_flow.py": "import importlib.util\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parent\n\n\ndef load(name, relative):\n    spec = importlib.util.spec_from_file_location(name, ROOT / relative)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n\n\norders = load(\"orders\", \"service-orders/orders.py\")\ngateway = load(\"gateway\", \"bff-gateway/gateway.py\")\ncheckout = load(\"checkout\", \"mfe-checkout/checkout.py\")\n\nassert orders.OrderDTO(10).to_dict() == {\"total\": 10, \"currency\": \"USD\"}\nassert gateway.order_payload(10, \"EUR\")[\"currency\"] == \"EUR\"\nassert checkout.checkout_label(gateway.order_payload(10, \"EUR\")) == \"10 EUR\"\nprint(\"polyrepo-flow ok\")\n"
   }
 }

@@ -1,13 +1,13 @@
 {
   "name": "overlap",
-  "description": "Two machines insert at the same place in one file; parallel branches conflict, scoped turns do not.",
+  "description": "Two machines insert at the same place in one file. Expected: Git worktrees conflict and drop the second branch; FeanorFS keeps both because the claims overlap, so the agents take turns.",
   "files": {
     "src/__init__.py": "",
     "src/parser.py": "def parse(text):\n    return text.split()\n",
     "tests/__init__.py": "",
     "tests/test_parser.py": "import unittest\n\nfrom src.parser import parse\n\n\nclass ParseTest(unittest.TestCase):\n    def test_split(self):\n        self.assertEqual(parse(\"a b\"), [\"a\", \"b\"])\n"
   },
-  "verify": "python3 -m unittest discover -s tests -t .",
+  "verify": "python3 -m unittest discover -s tests -t . && python3 eval_check.py",
   "agents": [
     {
       "name": "linux-dev",
@@ -45,5 +45,8 @@
       "def count(text):",
       "def first(text):"
     ]
+  },
+  "verify_files": {
+    "eval_check.py": "from src.parser import count, first\n\nassert count(\"a b\") == 2\nassert first(\"a b\") == \"a\" and first(\"\") is None\n"
   }
 }

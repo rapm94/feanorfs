@@ -1,0 +1,52 @@
+{
+  "name": "semantic-units",
+  "description": "One agent changes the unit a function returns; another writes a new module against the old contract, in a different file. Expected: both modes merge cleanly with no conflict and break the tests. FeanorFS never reads content and the claims do not overlap, so nothing makes the second agent wait. A real agent can still pass by reading the new contract in time.",
+  "files": {
+    "store/__init__.py": "",
+    "store/catalog.py": "PRICES = {\"pen\": 2.5, \"desk\": 120.0}\n\n\ndef price_of(sku):\n    \"\"\"Price of one unit.\"\"\"\n    return PRICES[sku]\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from store.catalog import price_of\nfrom store.shipping import free_shipping\n\nassert price_of(\"pen\") == 250\nassert free_shipping([\"desk\"])\nassert not free_shipping([\"pen\"])\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "store/catalog.py"
+      ],
+      "edits": [
+        {
+          "path": "store/catalog.py",
+          "replace": "\"\"\"Price of one unit.\"\"\"\n    return PRICES[sku]",
+          "with": "\"\"\"Price of one unit, in integer cents.\"\"\"\n    return round(PRICES[sku] * 100)"
+        }
+      ],
+      "prompt": "Change price_of() in store/catalog.py to return integer cents: `round(PRICES[sku] * 100)`. Leave PRICES as it is."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "store/shipping.py"
+      ],
+      "edits": [
+        {
+          "path": "store/shipping.py",
+          "write": "from store.catalog import price_of\n\n\ndef free_shipping(skus):\n    return sum(price_of(sku) for sku in skus) >= 50\n"
+        }
+      ],
+      "prompt": "Add store/shipping.py with free_shipping(skus): True when the order is worth at least 50 currency units, using price_of() from store/catalog.py."
+    }
+  ],
+  "expect": {
+    "store/catalog.py": [
+      "* 100"
+    ],
+    "store/shipping.py": [
+      "def free_shipping("
+    ]
+  },
+  "semantic_conflict": true
+}

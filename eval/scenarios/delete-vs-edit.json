@@ -1,0 +1,54 @@
+{
+  "name": "delete-vs-edit",
+  "description": "One agent deletes a deprecated function; another fixes a different function further down the same file. Expected: Git worktrees do at least as well (separate hunks); FeanorFS is equally correct, in turns. A stale write in either direction would undo the deletion or the fix.",
+  "files": {
+    "fmt/__init__.py": "",
+    "fmt/dates.py": "def format_legacy(d):\n    return \"%d/%d/%d\" % (d[2], d[1], d[0])\n\n\ndef parse_date(text):\n    year, month, day = text.split(\"-\")\n    return (int(year), int(month), int(day))\n\n\ndef format_date(d):\n    return \"%d-%d-%d\" % d\n"
+  },
+  "verify": "python3 eval_check.py",
+  "verify_files": {
+    "eval_check.py": "from fmt import dates\n\nassert not hasattr(dates, \"format_legacy\")\nassert dates.format_date((2024, 3, 5)) == \"2024-03-05\"\nassert dates.parse_date(\"2024-03-05\") == (2024, 3, 5)\n"
+  },
+  "agents": [
+    {
+      "name": "linux-dev",
+      "machine": "linux",
+      "scope": [
+        "fmt/dates.py"
+      ],
+      "edits": [
+        {
+          "path": "fmt/dates.py",
+          "replace": "def format_legacy(d):\n    return \"%d/%d/%d\" % (d[2], d[1], d[0])\n\n\n",
+          "with": ""
+        }
+      ],
+      "prompt": "Delete the deprecated, unused format_legacy() from fmt/dates.py. Change nothing else."
+    },
+    {
+      "name": "mac-dev",
+      "machine": "mac",
+      "scope": [
+        "fmt/dates.py"
+      ],
+      "edits": [
+        {
+          "path": "fmt/dates.py",
+          "replace": "return \"%d-%d-%d\" % d",
+          "with": "return \"%d-%02d-%02d\" % d"
+        }
+      ],
+      "prompt": "Fix format_date() in fmt/dates.py so month and day are zero-padded to two digits: (2024, 3, 5) must give \"2024-03-05\". Change nothing else."
+    }
+  ],
+  "expect": {
+    "fmt/dates.py": [
+      "02d"
+    ]
+  },
+  "expect_absent": {
+    "fmt/dates.py": [
+      "def format_legacy"
+    ]
+  }
+}

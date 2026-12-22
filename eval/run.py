@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """FeanorFS multi-agent evaluation harness.
 
-Runs one scenario two ways and reports comparable metrics:
+Runs each scenario two ways and reports comparable metrics:
 
 * ``feanorfs``: every machine gets its own FEANORFS_HOME and Git clone, one
   HTTP hub connects them, agents run under ``feanorfs agent run``, and an
-  auto-coordinator stands in for the human (every decision it makes counts
-  as a human interruption).
+  auto-coordinator stands in for the human (its decisions are counted apart
+  from human interruptions).
 * ``worktrees``: the same agents work in Git worktrees on separate branches
   that are merged afterwards; every merge conflict counts as an interruption
   and its branch's edits are lost.
 
 Agents are either the deterministic ``scripted_agent.py`` or a real harness
 given with ``--agent-cmd`` (``{prompt}``, ``{name}``, and ``{machine}`` are
-substituted, shell-quoted). Results are one JSON object per mode.
+substituted, shell-quoted). Stdout carries one JSON object per run; with more
+than one scenario or ``--repeat``, a summary table follows on stderr. Runs
+happen in a fixed order: repeat, then scenario, then mode.
 """
 
 import argparse
@@ -24,14 +26,22 @@ import secrets
 import shlex
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from scripted_agent import apply_edit
 
 HERE = Path(__file__).resolve().parent
 POLL_SECONDS = 0.5
+VERIFY_TIMEOUT_SECONDS = 120
+# A free port is only reserved once its hub listens on it.
+HUB_START = threading.Lock()
 
 PROMPT = """You are coding agent `{name}` on machine `{machine}` in a FeanorFS \
 workspace shared with other agents. Task: {task}
@@ -62,9 +72,9 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def wait_port(port, timeout=30):
+def wait_port(port, hub, timeout=30):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and hub.poll() is None:
         with socket.socket() as sock:
             if sock.connect_ex(("127.0.0.1", port)) == 0:
                 return
@@ -72,19 +82,30 @@ def wait_port(port, timeout=30):
     raise SystemExit(f"hub did not listen on {port}")
 
 
-def expectations_missing(root, expect):
-    missing = 0
-    for rel, needles in expect.items():
-        path = root / rel
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
-        missing += sum(needle not in text for needle in needles)
-    return missing
+def lost_edits(root, scenario):
+    """Counts `expect` strings that are missing and `expect_absent` strings (a
+    deletion or rename that was undone) that are still there."""
+    lost = 0
+    for key, wanted in (("expect", True), ("expect_absent", False)):
+        for rel, needles in scenario.get(key, {}).items():
+            path = root / rel
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+            lost += sum((needle in text) is not wanted for needle in needles)
+    return lost
 
 
-def verify(root, command):
+def verify(root, scenario):
+    """Runs `verify` in the final tree. `verify_files` are written only now, so
+    agents never see the acceptance checks."""
+    command = scenario.get("verify")
     if not command:
         return None
-    return subprocess.run(command, shell=True, cwd=root, capture_output=True).returncode == 0
+    write_fixture(root, scenario.get("verify_files", {}))
+    try:
+        return subprocess.run(command, shell=True, cwd=root, capture_output=True,
+                              timeout=VERIFY_TIMEOUT_SECONDS).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def agent_command(args, scenario_path, agent, plain=False, settings=None):
@@ -205,7 +226,7 @@ class Machine:
         # Agents call `feanorfs` by name: resolve it to the binary under test,
         # never an older installed release.
         env.update(FEANORFS_HOME=str(self.home), FEANORFS_EVAL_BIN=str(self.binary),
-                   FEANORFS_NO_LAUNCH="1",
+                   FEANORFS_NO_LAUNCH="1", FEANORFS_CREDENTIAL_STORE="file",
                    PATH=f"{self.binary.parent}{os.pathsep}{env.get('PATH', '')}")
         return env
 
@@ -247,9 +268,9 @@ def coordinate(machine, stats):
         stats["coordinator_decisions"] += len(json.loads(result.stdout)["accepted"])
 
 
-def run_feanorfs(args, scenario, scenario_path, tmp):
-    stats = {"mode": "feanorfs", "human_interruptions": 0, "coordinator_decisions": 0,
-             "conflicts": 0, "guard_blocks": 0, "tokens": 0, "agents_failed": 0}
+def run_feanorfs(args, scenario, scenario_path, tmp, stats):
+    stats.update(human_interruptions=0, coordinator_decisions=0, conflicts=0,
+                 guard_blocks=0, tokens=0, agents_failed=0)
     started = time.monotonic()
     origin = tmp / "origin"
     write_fixture(origin, scenario["files"])
@@ -257,18 +278,22 @@ def run_feanorfs(args, scenario, scenario_path, tmp):
     git(origin, "add", "-A")
     git(origin, "commit", "-q", "-m", "fixture")
 
-    port, token = free_port(), secrets.token_hex(32)
+    token = secrets.token_hex(32)
     hub_home = tmp / "hub-home"
     hub_home.mkdir()
-    hub = subprocess.Popen(
-        [str(args.bin), "serve", "--allow-http", "--port", str(port),
-         "--data-dir", str(tmp / "hub-data"), "--token", token],
-        env={**os.environ, "FEANORFS_HOME": str(hub_home)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    hub = None
     processes = []
     try:
-        wait_port(port)
+        with HUB_START:
+            port = free_port()
+            hub = subprocess.Popen(
+                [str(args.bin), "serve", "--allow-http", "--bind", "127.0.0.1",
+                 "--port", str(port), "--data-dir", str(tmp / "hub-data"), "--token", token],
+                env={**os.environ, "FEANORFS_HOME": str(hub_home),
+                     "FEANORFS_CREDENTIAL_STORE": "file", "FEANORFS_NO_LAUNCH": "1"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            wait_port(port, hub)
         url, key = f"http://127.0.0.1:{port}", secrets.token_hex(32)
         names = sorted({agent["machine"] for agent in scenario["agents"]})
         machines = {name: Machine(args.bin, tmp, name) for name in names}
@@ -306,7 +331,8 @@ def run_feanorfs(args, scenario, scenario_path, tmp):
                 stats["agents_failed"] += 1
                 view = machines[agent["machine"]].run(
                     "--json", "agent", "next", "--for", agent["name"], check=False)
-                print(f"[{agent['name']}] exit {process.returncode}: {err.strip()[-400:]}\n"
+                print(f"[{scenario['name']}/{agent['name']}] exit {process.returncode}: "
+                      f"{err.strip()[-400:]}\n"
                       f"  next: {view.stdout.strip()[:1500]} {view.stderr.strip()[:300]}",
                       file=sys.stderr)
         for watcher in watchers:
@@ -317,53 +343,63 @@ def run_feanorfs(args, scenario, scenario_path, tmp):
         stats["conflicts"] = sum(len(m.json("conflicts")) for m in machines.values())
         stats["human_interruptions"] += stats["conflicts"]
         final = machines[names[0]].folder
-        stats["lost_edits"] = expectations_missing(final, scenario.get("expect", {}))
-        stats["tests_pass"] = verify(final, scenario.get("verify"))
+        stats["lost_edits"] = lost_edits(final, scenario)
+        stats["tests_pass"] = verify(final, scenario)
     finally:
         for _, _, process in processes:
             stop(process)
-        hub.terminate()
-        hub.wait()
+        if hub:
+            hub.terminate()
+            hub.wait()
     stats["wall_seconds"] = round(time.monotonic() - started, 1)
-    return stats
 
 
-def run_worktrees(args, scenario, scenario_path, tmp):
-    stats = {"mode": "worktrees", "human_interruptions": 0, "conflicts": 0,
-             "tokens": 0, "agents_failed": 0}
+def run_plain_agent(args, scenario_path, agent, path, log):
+    """Runs one real agent in its Git worktree. Returns whether it succeeded;
+    its output is kept even when it runs out of time."""
+    with open(f"{log}.out", "w", encoding="utf-8") as out, \
+            open(f"{log}.err", "w", encoding="utf-8") as err:
+        try:
+            return subprocess.run(agent_command(args, scenario_path, agent, plain=True), cwd=path,
+                                  stdout=out, stderr=err, timeout=args.timeout).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+
+def run_worktrees(args, scenario, scenario_path, tmp, stats):
+    stats.update(human_interruptions=0, conflicts=0, tokens=0, agents_failed=0)
     started = time.monotonic()
     repo = tmp / "repo"
     write_fixture(repo, scenario["files"])
     git(repo, "init", "-q", "-b", "main")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "fixture")
+    # Real agents that run tests leave bytecode behind; committing it would
+    # charge Git with conflicts no real repository has.
+    (repo / ".git/info/exclude").write_text("__pycache__/\n", encoding="utf-8")
     worktrees = {}
     for agent in scenario["agents"]:
         path = tmp / f"wt-{agent['name']}"
         git(repo, "worktree", "add", "-q", "-b", agent["name"], str(path))
         worktrees[agent["name"]] = path
-    sys.path.insert(0, str(HERE))
-    from scripted_agent import apply_edit  # noqa: PLC0415
-
+    if args.agent_cmd:
+        # Side by side, as in feanorfs mode, so wall times compare.
+        logs = [tmp / f"agent-{agent['name']}" for agent in scenario["agents"]]
+        with ThreadPoolExecutor(len(logs)) as pool:
+            passed = list(pool.map(
+                lambda agent, log: run_plain_agent(
+                    args, scenario_path, agent, worktrees[agent["name"]], log),
+                scenario["agents"], logs))
+        stats["agents_failed"] = passed.count(False)
+        for log in logs:
+            out = Path(f"{log}.out").read_text(encoding="utf-8")
+            stats["tokens"] += tokens_from(out)
+            stats["cost_usd"] = round(stats.get("cost_usd", 0) + cost_from(out), 4)
     for agent in scenario["agents"]:
         path = worktrees[agent["name"]]
-        if args.agent_cmd:
-            result = subprocess.run(agent_command(args, scenario_path, agent, plain=True), cwd=path,
-                                    capture_output=True, text=True, timeout=args.timeout)
-            log = tmp / f"agent-{agent['name']}"
-            Path(f"{log}.out").write_text(result.stdout, encoding="utf-8")
-            Path(f"{log}.err").write_text(result.stderr, encoding="utf-8")
-            stats["tokens"] += tokens_from(result.stdout)
-            stats["cost_usd"] = round(stats.get("cost_usd", 0) + cost_from(result.stdout), 4)
-            stats["agents_failed"] += result.returncode != 0
-        else:
-            cwd = os.getcwd()
-            os.chdir(path)
-            try:
-                for edit in agent["edits"]:
-                    apply_edit(edit)
-            finally:
-                os.chdir(cwd)
+        if not args.agent_cmd:
+            for edit in agent["edits"]:
+                apply_edit(edit, path)
         git(path, "add", "-A")
         git(path, "commit", "-q", "--allow-empty", "-m", agent["name"])
     for agent in scenario["agents"]:
@@ -375,50 +411,131 @@ def run_worktrees(args, scenario, scenario_path, tmp):
             stats["conflicts"] += 1
             stats["human_interruptions"] += 1
             git(repo, "merge", "--abort")
-    stats["lost_edits"] = expectations_missing(repo, scenario.get("expect", {}))
-    stats["tests_pass"] = verify(repo, scenario.get("verify"))
+    stats["lost_edits"] = lost_edits(repo, scenario)
+    stats["tests_pass"] = verify(repo, scenario)
     stats["wall_seconds"] = round(time.monotonic() - started, 1)
-    return stats
+
+
+def is_clean(result, scenario, scripted):
+    """The gate. The worktree baseline is a comparison: its conflicts and lost
+    edits are the measurement. FeanorFS runs must be clean, except that a
+    `semantic_conflict` scenario breaks its tests by design: FeanorFS never
+    reads content, so fixed scripted edits must fail them."""
+    if result["agents_failed"] or "error" in result:
+        return False
+    if result["mode"] != "feanorfs":
+        return True
+    if scenario.get("semantic_conflict"):
+        tests_ok = not scripted or result["tests_pass"] is False
+    else:
+        tests_ok = result["tests_pass"] is not False
+    return tests_ok and result["lost_edits"] == 0 and result["conflicts"] == 0
+
+
+def spread(values):
+    if not values:
+        return "-"
+    return f"{statistics.median(values):g} ({min(values):g}..{max(values):g})"
+
+
+def summarise(results):
+    """One row per scenario and mode; counts are numbers of runs. A run the
+    harness could not finish has no final tree to judge: it counts only under
+    `errors`, and `runs` shows how many were judged."""
+    rows = {}
+    for result in results:
+        rows.setdefault((result["scenario"], result["mode"]), []).append(result)
+    lines = ["| scenario | mode | runs | errors | lost edits | conflicts | failed tests "
+             "| failed agents | wall s | tokens | cost USD |", "|---" * 11 + "|"]
+    for (name, mode), every in rows.items():
+        runs = [r for r in every if "error" not in r]
+        lines.append("| " + " | ".join(str(cell) for cell in (
+            name, mode, len(runs), len(every) - len(runs),
+            sum(r["lost_edits"] > 0 for r in runs),
+            sum(r["conflicts"] > 0 for r in runs),
+            sum(r["tests_pass"] is False for r in runs),
+            sum(r["agents_failed"] > 0 for r in runs),
+            spread([r["wall_seconds"] for r in runs]),
+            spread([r["tokens"] for r in runs]),
+            spread([r.get("cost_usd", 0) for r in every]),
+        )) + " |")
+    return "\n".join(lines)
+
+
+def positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenario", type=Path)
+    parser.add_argument("scenarios", type=Path, nargs="+", metavar="scenario",
+                        help="scenario file, or a directory of *.json")
     parser.add_argument("--bin", type=Path, default=HERE.parent / "target/debug/feanorfs")
     parser.add_argument("--mode", choices=["feanorfs", "worktrees", "both"], default="both")
     parser.add_argument("--agent-cmd", help="real agent command template; default: scripted")
+    parser.add_argument("--repeat", type=positive, default=1, help="runs per scenario and mode")
+    parser.add_argument("--jobs", type=positive, default=1,
+                        help="runs side by side; compare wall times only with 1")
+    parser.add_argument("--max-cost-usd", type=float,
+                        help="start no further real-agent run once reported cost reaches this")
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--hooks", action="store_true",
                         help="real agents get claim/done hooks and the bare task prompt")
     parser.add_argument("--keep", action="store_true", help="keep the temporary directory")
     args = parser.parse_args()
     args.bin = args.bin.resolve()
-    scenario = json.loads(args.scenario.read_text(encoding="utf-8"))
+    paths = [path for given in args.scenarios
+             for path in (sorted(given.glob("*.json")) if given.is_dir() else [given])]
+    if not paths:
+        parser.error("no scenario files found")
+    scenarios = [(path.resolve(), json.loads(path.read_text(encoding="utf-8"))) for path in paths]
     modes = ["feanorfs", "worktrees"] if args.mode == "both" else [args.mode]
-    results = []
-    for mode in modes:
+    runs = [(repeat, path, scenario, mode) for repeat in range(1, args.repeat + 1)
+            for path, scenario in scenarios for mode in modes]
+    spent, spent_lock = [0.0], threading.Lock()
+
+    def one(run):
+        repeat, path, scenario, mode = run
+        if args.agent_cmd and args.max_cost_usd is not None and spent[0] >= args.max_cost_usd:
+            return run, None
         tmp = Path(tempfile.mkdtemp(prefix=f"feanorfs-eval-{mode}-")).resolve()
+        result = {"mode": mode}
         try:
             runner = run_feanorfs if mode == "feanorfs" else run_worktrees
-            result = runner(args, scenario, args.scenario.resolve(), tmp)
-            result["scenario"] = scenario["name"]
-            results.append(result)
-            print(json.dumps(result))
+            runner(args, scenario, path, tmp, result)
+        except (Exception, SystemExit) as error:  # one broken run must not lose the others
+            result["error"] = f"{type(error).__name__}: {error}"[:600]
         finally:
             if args.keep:
                 print(f"kept {tmp}", file=sys.stderr)
             else:
                 shutil.rmtree(tmp, ignore_errors=True)
-    # The worktree baseline is a comparison, not a gate: its conflicts and
-    # lost edits are the measurement. FeanorFS runs must be clean.
-    clean = all(
-        r["agents_failed"] == 0
-        and (r["mode"] != "feanorfs"
-             or (r["lost_edits"] == 0 and r["conflicts"] == 0 and r["tests_pass"] is not False))
-        for r in results
-    )
-    return 0 if clean else 1
+        with spent_lock:
+            spent[0] += result.get("cost_usd", 0)
+        result["scenario"] = scenario["name"]
+        if args.repeat > 1:
+            result["repeat"] = repeat
+        return run, result
+
+    results, skipped, clean = [], [], True
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for (repeat, _, scenario, mode), result in pool.map(one, runs):
+            if result is None:
+                skipped.append(f"{scenario['name']}/{mode} #{repeat}")
+                continue
+            results.append(result)
+            clean &= is_clean(result, scenario, not args.agent_cmd)
+            print(json.dumps(result), flush=True)
+    if len(scenarios) > 1 or args.repeat > 1:
+        print(summarise(results), file=sys.stderr)
+    if skipped:
+        print(f"cost limit ${args.max_cost_usd:g} reached (reported ${spent[0]:.2f}); "
+              f"{len(skipped)} of {len(runs)} runs not run: {', '.join(skipped)}", file=sys.stderr)
+    return 0 if clean and not skipped else 1
 
 
 if __name__ == "__main__":
