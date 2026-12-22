@@ -191,8 +191,9 @@ pub enum AgentAction {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Show what is in flight across work intent, integrator assignment,
-    /// and conflict resolution, with the exact next command for each actor.
+    /// Show what is in flight and the next command for each actor.
+    ///
+    /// Covers work intent, integrator assignment, and conflict resolution.
     Next {
         /// Agent identity; defaults to FEANORFS_AGENT or human.
         #[arg(long = "for")]
@@ -217,9 +218,12 @@ pub enum AgentAction {
         #[arg(long = "set", value_name = "CAPABILITY")]
         set: Vec<String>,
     },
+    /// Claim paths before you edit them.
+    ///
     /// Claim scope in one call: propose the paths and wait for the
     /// coordinator's decision. Exits 0 when held or accepted, 3 when still
-    /// pending, 1 when rejected.
+    /// pending, 4 when you and another agent wait for each other's scope (run
+    /// `agent done`, then claim again), 1 when rejected.
     Claim {
         /// Workspace paths or `dir/**` globs you are about to edit.
         #[arg(required = true)]
@@ -234,6 +238,8 @@ pub enum AgentAction {
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
+    /// Finish your claims (`agent run` does this on a clean exit).
+    ///
     /// Finish in one call: wait for your edits to land, then settle and
     /// complete every task you hold.
     Done {
