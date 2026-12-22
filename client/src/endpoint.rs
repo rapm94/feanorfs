@@ -60,6 +60,19 @@ pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<Ap
                 // This is a local transport fallback, not proof that the
                 // CA-bound name resolves on the network. Preserve the
                 // configured endpoint until a direct or mDNS probe succeeds.
+                if config.mesh.is_some() {
+                    let own = own_addresses(stable.port);
+                    // The race dials a numeric URL host as is, so one this
+                    // machine no longer owns would time out every time.
+                    let outdated = url_ip(&config.server_url)
+                        .is_some_and(|ip| own.iter().all(|address| address.ip() != ip));
+                    let url = if outdated {
+                        format!("https://{address}")
+                    } else {
+                        config.server_url.clone()
+                    };
+                    persist_authenticated_addresses(workspace, config, &url, &own);
+                }
                 return Ok(resolved);
             }
         }
@@ -72,7 +85,8 @@ pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<Ap
         config.tls_ca_pem.as_deref(),
     )?;
     if probe(&direct).await {
-        persist_stable_url(workspace, config, &stable.url);
+        let addresses = resolved_addresses(config, &stable).await;
+        persist_authenticated_addresses(workspace, config, &stable.url, &addresses);
         return Ok(direct);
     }
 
@@ -98,7 +112,7 @@ pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<Ap
             &addresses,
         )?;
         if probe(&resolved).await {
-            persist_authenticated_mdns(workspace, config, &stable.url, &addresses);
+            persist_authenticated_addresses(workspace, config, &stable.url, &addresses);
             return Ok(resolved);
         }
     }
@@ -138,6 +152,32 @@ fn same_machine_address_in(
         .ok()
         .filter(|port| *port != 0 && *port == stable.port)?;
     Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn url_ip(url: &str) -> Option<IpAddr> {
+    reqwest::Url::parse(url).ok()?.host_str()?.parse().ok()
+}
+
+/// This machine's addresses, for a hub that just authenticated over loopback.
+fn own_addresses(port: u16) -> Vec<SocketAddr> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|interface| SocketAddr::new(interface.ip(), port))
+        .filter(SocketAddr::is_ipv4)
+        .collect()
+}
+
+/// Addresses behind the stable name, for a hub that just authenticated by it.
+async fn resolved_addresses(config: &Config, stable: &StableEndpoint) -> Vec<SocketAddr> {
+    if config.mesh.is_none() {
+        return Vec::new();
+    }
+    let lookup = tokio::net::lookup_host((stable.hostname.as_str(), stable.port));
+    match tokio::time::timeout(PROBE_TIMEOUT, lookup).await {
+        Ok(Ok(addresses)) => addresses.filter(SocketAddr::is_ipv4).collect(),
+        _ => Vec::new(),
+    }
 }
 
 async fn probe(client: &ApiClient) -> bool {
@@ -463,7 +503,9 @@ fn persist_stable_url(workspace: &Path, config: &Config, url: &str) {
     persist_connection_update(workspace, config, url, None);
 }
 
-fn persist_authenticated_mdns(
+/// Replaces outdated LAN candidates once the hub authenticated another way, so
+/// only the first command after an address change waits for the dead ones.
+fn persist_authenticated_addresses(
     workspace: &Path,
     config: &Config,
     url: &str,
@@ -511,19 +553,21 @@ fn refresh_lan_candidates(
     mesh: &MeshConfig,
     addresses: &[SocketAddr],
 ) -> anyhow::Result<MeshConfig> {
-    let mut candidates = mesh
-        .candidates()
+    let mut candidates = addresses
         .iter()
-        .filter(|candidate| candidate.kind() != MeshCandidateKind::Lan)
-        .cloned()
+        .filter_map(|address| {
+            MeshCandidate::new(MeshTransport::Tcp, MeshCandidateKind::Lan, *address).ok()
+        })
         .collect::<Vec<_>>();
-    for address in addresses {
-        if let Ok(candidate) =
-            MeshCandidate::new(MeshTransport::Tcp, MeshCandidateKind::Lan, *address)
-        {
-            candidates.push(candidate);
-        }
+    if candidates.is_empty() {
+        return Ok(mesh.clone());
     }
+    candidates.extend(
+        mesh.candidates()
+            .iter()
+            .filter(|candidate| candidate.kind() != MeshCandidateKind::Lan)
+            .cloned(),
+    );
     candidates.sort_unstable();
     candidates.dedup();
     candidates.sort_unstable_by_key(|candidate| {
@@ -654,5 +698,9 @@ mod tests {
             candidate.kind() == MeshCandidateKind::Lan && candidate.address() == current
         }));
         assert!(refreshed.candidates().len() <= MAX_MESH_CANDIDATES);
+
+        // Without a usable new address the saved ones stay.
+        let loopback: SocketAddr = "127.0.0.1:3031".parse().unwrap();
+        assert_eq!(refresh_lan_candidates(&mesh, &[loopback]).unwrap(), mesh);
     }
 }

@@ -29,6 +29,10 @@ TLS + bearer probe wins a candidate; losers are abandoned. The winning path
 and per-attempt counters persist locally in bounded `mesh-state.json`
 (rebuildable, never authoritative).
 
+When the race fails but the hub authenticates by same-machine loopback, its
+stable name, or mDNS, the client replaces its saved LAN candidates with the
+hub's current addresses, so an outdated address costs one command, not all.
+
 ## D4 — WAN reachability
 
 UPnP IGD mapping runs on the hub host with a short bounded
