@@ -1,7 +1,7 @@
 //! Canonical encrypted work-intent contracts (`ffwork1`, schema 1).
 //!
-//! This module owns every type shared by the Rust SDK, CLI, JSON, C FFI,
-//! TypeScript, MCP, and NDJSON event surfaces for the work-intent protocol:
+//! This module owns every type shared by the Rust SDK, CLI, JSON, MCP,
+//! and NDJSON event surfaces for the work-intent protocol:
 //! the `ffwork1` profiles carried inside `ffmsg1` bodies, the explicit bound
 //! constants, canonical encode/parse, exact-path / directory / supported-glob
 //! overlap evaluation, and typed transition rejection. Adapters must never

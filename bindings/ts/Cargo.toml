@@ -11,7 +11,6 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-base64 = { workspace = true }
 feanorfs-agent-core = { workspace = true }
 feanorfs-common = { workspace = true }
 napi = { workspace = true, features = ["napi4", "async", "dyn-symbols"] }

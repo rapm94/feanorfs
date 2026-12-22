@@ -21,18 +21,6 @@ export declare function agentSpawn(root: string, name: string, opts?: SpawnOptio
 export declare function agentStatus(root: string, name: string): Promise<string>
 
 /**
- * Announce capabilities (when `announce` is set) and read the roster.
- * JSON in: `CapabilitiesInput`; JSON out: `CapabilityRoster`.
- */
-export declare function capabilities(root: string, inputJson: string): Promise<string>
-
-/**
- * Claim scope in one call (propose and wait for the decision).
- * JSON in: `ClaimInput`; JSON out: `ClaimResult`.
- */
-export declare function claim(root: string, inputJson: string): Promise<string>
-
-/**
  * Materialize the encrypted conflict triple for a snapshot.
  * JSON in: object with `about_snapshot` and exactly one of non-empty `paths` or `all: true`;
  * JSON out: `ConflictMaterializeResult`.
@@ -42,150 +30,12 @@ export declare function conflictMaterialize(root: string, inputJson: string): Pr
 /** keep: 0=local, 1=cloud, 2=both, 3=file (requires filePath) */
 export declare function conflictsKeep(root: string, path: string, keep: number, filePath?: string | undefined | null): Promise<void>
 
-/**
- * Unified coordination lifecycle and prefilled next actions.
- * JSON out: `CoordinationStatus`.
- */
-export declare function coordinationStatus(root: string, agent?: string | undefined | null): Promise<string>
-
-/**
- * Finish in one call (wait for edits to land, settle, complete).
- * JSON in: `DoneInput`; JSON out: `DoneResult`.
- */
-export declare function done(root: string, inputJson: string): Promise<string>
-
-/**
- * Evaluate whether an agent may write workspace paths now.
- * JSON in: `GuardInput`; JSON out: `GuardResult`.
- */
-export declare function guard(root: string, inputJson: string): Promise<string>
-
 export declare function historyLog(root: string, limit?: number | undefined | null): Promise<string>
-
-/**
- * Assign one batch to a randomly ranked integrator.
- * JSON in: `IntegratorAssignInput`; JSON out: `IntegratorAssignResult`.
- */
-export declare function integratorAssign(root: string, inputJson: string): Promise<string>
-
-/**
- * Send one typed candidate-side integrator reply.
- * JSON in: `IntegratorReplyInput`; JSON out: `IntegratorReplyResult`.
- */
-export declare function integratorReply(root: string, inputJson: string): Promise<string>
-
-/**
- * Resume dispatcher observation after a restart.
- * Options JSON: object with optional `ack_timeout_ms` and `fallback_on_blocked`;
- * JSON out: `IntegratorObserveResult`.
- */
-export declare function integratorResume(root: string, optionsJson?: string | undefined | null): Promise<string>
-
-/**
- * Explicitly revoke the active integrator assignment.
- * JSON out: `IntegratorStatusResult`.
- */
-export declare function integratorRevoke(root: string, assignmentId: string, reason: string): Promise<string>
-
-/**
- * Read the active integrator assignment (or one by id).
- * JSON out: `IntegratorStatusResult`.
- */
-export declare function integratorStatus(root: string, assignmentId?: string | undefined | null): Promise<string>
 
 export interface LandOptionsJs {
   clean?: boolean
   propose?: boolean
 }
-
-/**
- * Record one typed human answer bound to one exact escalation. JSON in:
- * `HumanResolutionAnswer`; JSON out: the recorded answer. The local engine
- * validates the full binding (job/assignment/attempt/fingerprint/question
- * generation) and, for `submit_candidate`, runs the inline verification.
- */
-export declare function resolutionAnswer(root: string, answerJson: string): Promise<string>
-
-/**
- * Apply a submitted resolution result with guarded publication.
- * JSON out: `ResolutionApplyOutcome`.
- */
-export declare function resolutionApply(root: string, jobId: string): Promise<string>
-
-/**
- * Publish the `ffres1` assignment profile (with the complete immutable job)
- * for one locally prepared job. JSON out: `{"message_id": "..."}`.
- */
-export declare function resolutionAssign(root: string, jobId: string): Promise<string>
-
-/**
- * Record the terminal `Deferred` state for one assignment without any
- * publication. JSON out: `null`.
- */
-export declare function resolutionDefer(root: string, jobId: string): Promise<string>
-
-/**
- * Materialize the authenticated base/ours/theirs legs of one resolution job
- * into the engine-owned job directory (create-new, no-follow, fsync'd).
- * JSON out: array of `{"role", "path"}`. Read-only: never changes the
- * worktree, conflict registry, artifacts, or head.
- */
-export declare function resolutionMaterialize(root: string, jobId: string): Promise<string>
-
-/**
- * Prepare one automatic resolution job for the exact current conflict.
- * JSON in: `PreventionReason` (`{"type":"exhausted"|"violated","detail":…}`);
- * JSON out: `ResolutionJob`.
- */
-export declare function resolutionPrepare(root: string, path: string, preventionJson: string): Promise<string>
-
-/**
- * Observe the encrypted signal stream through the `ffres1` reducer and
- * report the bounded metadata-only projection (ids/state/counts only).
- * `rebuild` resets the cursor and re-observes the bounded window.
- */
-export declare function resolutionProtocolStatus(root: string, rebuild?: boolean | undefined | null): Promise<string>
-
-/**
- * Publish one typed human answer as an `ffres1` profile. JSON in:
- * `HumanResolutionAnswer`; JSON out: `{"message_id": "..."}`. The engine
- * validates the full answer (including `submit_candidate` verification
- * evidence) before sending.
- */
-export declare function resolutionPublishAnswer(root: string, answerJson: string): Promise<string>
-
-/**
- * Write the immutable engine-owned candidate file for one job from bounded
- * base64 bytes (create-new, no-follow, fsync'd). The base64 parameter is
- * adapter-bound (1 MiB); JSON out: `CandidateDescriptor`.
- */
-export declare function resolutionPut(root: string, jobId: string, base64: string): Promise<string>
-
-/**
- * Publish the `ffres1` result profile for one locally submitted job.
- * JSON out: `{"message_id": "..."}`.
- */
-export declare function resolutionReply(root: string, jobId: string): Promise<string>
-
-/**
- * Publish the `ffres1` revoke/supersede profile for one local job.
- * JSON out: `{"message_id": "..."}`.
- */
-export declare function resolutionRevoke(root: string, jobId: string, superseded?: boolean | undefined | null): Promise<string>
-
-/**
- * Read the bounded resolution status projection (ids/state/counts only).
- * JSON out: `ResolutionStatusProjection`; pass null `job_id` for the whole
- * store.
- */
-export declare function resolutionStatus(root: string, jobId?: string | undefined | null): Promise<string>
-
-/**
- * Submit one resolution result. JSON in: `ResolutionResult`; JSON out:
- * `ResolutionResult`. Submission NEVER applies: it validates and records
- * the result without mutating the worktree, registry, artifacts, or head.
- */
-export declare function resolutionSubmit(root: string, jobId: string, resultJson: string): Promise<string>
 
 export interface SpawnOptionsJs {
   noSync?: boolean
@@ -193,52 +43,3 @@ export interface SpawnOptionsJs {
 }
 
 export declare function undo(root: string, snapshotId: string): Promise<string>
-
-/**
- * Amend an accepted intent's scope.
- * JSON in: `WorkAmendInput`; JSON out: `WorkSendResult`.
- */
-export declare function workAmend(root: string, inputJson: string): Promise<string>
-
-/**
- * Send a terminal blocker.
- * JSON in: `WorkBlockInput`; JSON out: `WorkSendResult`.
- */
-export declare function workBlock(root: string, inputJson: string): Promise<string>
-
-/**
- * Send a terminal completion.
- * JSON in: `WorkCompleteInput`; JSON out: `WorkSendResult`.
- */
-export declare function workComplete(root: string, inputJson: string): Promise<string>
-
-/**
- * Send one coordinator decision.
- * JSON in: `WorkDecideInput`; JSON out: `WorkSendResult`.
- */
-export declare function workDecide(root: string, inputJson: string): Promise<string>
-
-/**
- * Propose one encrypted work intent.
- * JSON in: `WorkProposeInput`; JSON out: `WorkSendResult`.
- */
-export declare function workPropose(root: string, inputJson: string): Promise<string>
-
-/**
- * Send a settled profile with verification evidence.
- * JSON in: `WorkSettleInput`; JSON out: `WorkSendResult`.
- */
-export declare function workSettle(root: string, inputJson: string): Promise<string>
-
-/**
- * Observe signals through the `ffwork1` reducer and report the bounded
- * projection. JSON in: `WorkStatusInput` (optional); JSON out:
- * `WorkStatusResult`.
- */
-export declare function workStatus(root: string, inputJson?: string | undefined | null): Promise<string>
-
-/**
- * Send an explicit yield.
- * JSON in: `WorkYieldInput`; JSON out: `WorkSendResult`.
- */
-export declare function workYield(root: string, inputJson: string): Promise<string>

@@ -20,21 +20,23 @@ something or a command tells you to.
    name.
 2. **Claim, then edit.** Run `feanorfs agent claim <path>…` before editing;
    it waits until the paths are yours (exit 3 means still waiting: run it
-   again later; exit 1 means rejected). If your harness installed the
+   again later; exit 1 means rejected). Claim every path you need in one
+   call. "Deadlocked" (exit 4, or a refused write) means you and another agent
+   each hold what the other wants, and waiting will not help: run
+   `feanorfs agent done`, then claim every path you still need, including any
+   you just released, and re-read those files before editing. If your harness installed the
    FeanorFS hooks, claiming and finishing happen automatically: just work.
-3. **Finish.** Under `agent run` (`FEANORFS_AGENT_DIR` is set), exiting
-   cleanly finishes your claim (verification `skipped`). Otherwise, or to
-   record checks you actually ran, finish in one call:
+3. **Exit.** Under `agent run` (`FEANORFS_AGENT_DIR` is set), exiting
+   cleanly finishes your claim (verification `skipped`); run nothing else.
+   Outside `agent run`, in a runner child (see below), or when asked to
+   report the checks you ran, finish in one call:
    `feanorfs agent done --verification passed --summary '<what you did>'`
    (use `failed` or `skipped` honestly). It waits for your edits to land.
-4. **For anything else, ask.** `feanorfs agent next` (MCP: `status`) lists
+4. **Only when asked or told.** `feanorfs agent next` (MCP: `status`) lists
    integrator offers, conflicts, resolution jobs, and decisions owed by each
    actor as ready `tool` + `args` calls; `--wait` blocks until something is
    yours. `human` actions are escalations: tell the user. While
    `projection_incomplete` is true, stop mutating.
-5. **Check before risky writes.** `feanorfs agent guard <path>…` denies
-   paths inside another agent's accepted scope or after your integrator
-   attempt was superseded.
 
 Lifecycle stages (`items[].stage`):
 
@@ -67,14 +69,14 @@ reconciled continuously:
 | Need | Command |
 |---|---|
 | Claim before editing | `feanorfs agent claim <path>…` |
-| Finish | `feanorfs agent done --verification passed --summary '<s>'` |
+| Finish outside `agent run` | `feanorfs agent done --verification passed --summary '<s>'` |
 | What next | `feanorfs agent next [--for <name>] [--wait]` |
-| Safe to edit? | `feanorfs agent guard <path>… [--require-scope]` |
+| Check without claiming (another agent's scope, superseded integrator attempt) | `feanorfs agent guard <path>… [--require-scope]` |
 | Read signals | `feanorfs agent inbox [--for <name>] [--after <cursor>]` |
 | Send a signal | `feanorfs agent send <to> --kind <kind> [--about <snapshot>] [--reply-to <id>] "<body>"` |
 | Who can do what | `feanorfs agent capabilities` (announce yours with `--set <cap>`) |
 | Route by capability | `feanorfs agent send cap:ios-build --kind request "<body>"` |
-| Claim scope | `feanorfs agent work propose --task <id> --sequence <n> --path <p>…` |
+| Propose scope by hand (`claim` does this) | `feanorfs agent work propose --task <id> --sequence <n> --path <p>…` |
 | Decide (coordinator) | `feanorfs agent work decide <proposal-id> --kind accept` |
 | Change scope | `feanorfs agent work amend` |
 | Hand scope back | `feanorfs agent work yield` |
@@ -130,7 +132,8 @@ Only when an already-configured local runner started this process:
    shared control root.
 3. stdout/stderr are diagnostics only. Publish one terminal `result` or
    `blocked` with `feanorfs agent send` to `message.from` with
-   `--reply-to <message-id>` and an accurate `--about`.
+   `--reply-to <message-id>` and an accurate `--about`. Exiting does not
+   finish claims here: if you claimed paths, run `feanorfs agent done` first.
 4. On `cursor_reset`, `pending_overflow`, `ambiguous_execution`,
    `delivery_unknown`, or `preparation_failed`, stop for operator
    inspection; never replay the request yourself.

@@ -1,7 +1,7 @@
 //! Canonical randomized integrator assignment contracts (SDK-1 additive).
 //!
-//! This module owns every type shared by the Rust SDK, CLI, JSON, C FFI,
-//! TypeScript, MCP, and NDJSON event surfaces: candidate descriptors,
+//! This module owns every type shared by the Rust SDK, CLI, JSON, MCP,
+//! and NDJSON event surfaces: candidate descriptors,
 //! eligibility and neutrality filtering, the auditable Blake3 ranking, the
 //! `ffint1` assignment/reply profiles carried inside `ffmsg1` bodies, and the
 //! bounded human digest. Adapters must never reimplement selection,

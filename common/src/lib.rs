@@ -712,11 +712,6 @@ pub fn pack_bytes(data: &[u8], password: &str, path: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decrypts packed blob (ChaCha20-Poly1305 or legacy XOR per policy).
-pub fn unpack_bytes(data: &[u8], password: &str, path: &str) -> Result<Vec<u8>> {
-    unpack_bytes_checked(data, password, path, LegacyPolicy::AllowXorFallback, None)
-}
-
 /// Decrypt with an explicit legacy-blob policy (format v2 uses `Reject`).
 pub fn unpack_bytes_with_policy(
     data: &[u8],
@@ -1283,7 +1278,8 @@ mod tests {
         let plain = b"hello aead world";
         let packed = pack_bytes(plain, "pw", "path/file.txt").unwrap();
         assert_eq!(packed.first(), Some(&AEAD_PREFIX_BYTE));
-        let recovered = unpack_bytes(&packed, "pw", "path/file.txt").unwrap();
+        let recovered =
+            unpack_bytes_with_policy(&packed, "pw", "path/file.txt", LegacyPolicy::Reject).unwrap();
         assert_eq!(recovered, plain);
     }
 
@@ -1291,7 +1287,9 @@ mod tests {
     fn unpack_legacy_xor_still_works_with_allow_policy() {
         let plain = b"legacy blob";
         let xored = crypt_bytes(plain, "pw", "legacy.txt");
-        let recovered = unpack_bytes(&xored, "pw", "legacy.txt").unwrap();
+        let recovered =
+            unpack_bytes_with_policy(&xored, "pw", "legacy.txt", LegacyPolicy::AllowXorFallback)
+                .unwrap();
         assert_eq!(recovered, plain);
     }
 
