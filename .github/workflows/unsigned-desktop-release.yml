@@ -151,7 +151,7 @@ jobs:
             exit 1
           fi
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
@@ -323,7 +323,7 @@ jobs:
             exit 1
           fi
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: 1.100.1
       - name: Build CLI and tray

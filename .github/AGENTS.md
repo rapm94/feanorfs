@@ -6,7 +6,7 @@ Own CI, security analysis, fuzzing, the multi-agent eval gate, dependency update
 
 ## Ownership
 
-- `workflows/ci.yml` — fast Linux PR gates (fmt, Clippy, tests including explicit `agent_jail` and `--no-default-features` feature checks, dependency policy, workflow lint); on `main`: MSRV, cross-platform tests (including macOS Seatbelt `agent_jail`), upgrade/source smokes, `agent-eval` (scripted `eval/` scenarios; any FeanorFS conflict or lost edit fails), docs, builds, SDK, tray, relay container, dependency and workflow lint.
+- `workflows/ci.yml` — fast Linux PR gates (fmt, Clippy, tests including explicit `agent_jail` and `--no-default-features` feature checks, dependency policy, workflow lint); on `main`: MSRV, cross-platform tests (including macOS Seatbelt `agent_jail`), upgrade/source smokes, `agent-eval` (scripted `eval/` scenarios; any FeanorFS conflict, lost edit, or unexpected test result fails), docs, builds, SDK, tray, relay container, dependency and workflow lint.
 - `workflows/security.yml` — CodeQL, zizmor, scheduled `cargo deny`, and `fuzz` (each cargo-fuzz target in `/fuzz` for two minutes outside PRs; crashing inputs uploaded).
 - `workflows/release-plz.yml` — post-CI version PRs and tags.
 - `workflows/release.yml` — cargo-dist generated; configure via `dist-workspace.toml`.
@@ -19,7 +19,7 @@ Own CI, security analysis, fuzzing, the multi-agent eval gate, dependency update
 
 ## Local Contracts
 
-- Pin repository-owned actions to commit SHAs with version comments; cargo-dist's commits live in `dist-workspace.toml` and change only by regeneration. Never patch `release.yml`; triage its zizmor findings at the generator.
+- Pin repository-owned actions to commit SHAs with exact version comments (`# v6.0.3`). Never use a bare moving ref (`# master`, `# v1`) as the comment: zizmor's `ref-version-mismatch` fails every PR as soon as upstream moves it. Actions without release tags (`dtolnay/rust-toolchain`, `kunobi-ninja/kache-action`) say `# tracks <ref> (…)` instead, and Dependabot advances their SHAs. cargo-dist's commits live in `dist-workspace.toml` and change only by regeneration. Never patch `release.yml`; triage its zizmor findings at the generator.
 - Permissions default to read-only or empty; grant write scopes per job. Signing, announcement, and registry publication jobs use the `prod` environment. Checkout uses `persist-credentials: false`. Shell interpolation goes through `env`.
 - `ci.yml` compiles through SHA-pinned `kunobi-ninja/kache-action` with an explicit kache `version` past the 7-day Dependabot cooldown (Dependabot does not track that input), `cache-key-prefix: kache-<job-id>` per job (the action's key omits the job, so shared prefixes starve every job but the first saver), `pr-comment: false` (no `pull-requests: write`), and the workflow-level `KACHE_MAX_SIZE` store cap. Release, product, and security workflows stay uncached.
 - PRs require fast Linux gates (fmt, Clippy, tests, dependency policy, workflow lint) plus the exact-head Windows runner lifecycle suites; expensive gates run on `main` before release.
@@ -30,7 +30,7 @@ Own CI, security analysis, fuzzing, the multi-agent eval gate, dependency update
 - Linux products are staged only after architecture, dependency, payload, install-script, `ldd`, checksum, clean-container, and attestation checks. Windows products require Authenticode on both executables and the installer before staging.
 - The relay image reuses `feanorfs serve --relay`, runs non-root with a read-only-capable root, builds natively per architecture with the pinned Bookworm toolchain, passes a blocking Trivy scan, and publishes SBOM/provenance; never add a second relay implementation or an open-hub default.
 - npm publication stays manual and dry-run until an explicit product decision; the dormant job keeps `id-token: write` and integrity checks.
-- The fuzz job installs a pinned `cargo-fuzz` on nightly and runs the same properties the stable `common/tests/parser_fuzz.rs` checks every test run. The eval job builds the CLI and runs every `eval/scenarios/*.json` with `shell: bash` (pipefail) so a failing run fails the step.
+- The fuzz job installs a pinned `cargo-fuzz` on nightly and runs the same properties the stable `common/tests/parser_fuzz.rs` checks every test run. The eval job first runs `eval/check_scenarios.py` (every scenario must catch a dropped edit), then builds the CLI and runs every `eval/scenarios/*.json` in one `eval/run.py` call with `shell: bash` (pipefail) so a failing run fails the step. It runs scripted agents only; real-agent runs cost money and stay out of CI.
 
 ## Work Guidance
 

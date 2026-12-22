@@ -221,7 +221,7 @@ jobs:
           "$RUNNER_TEMP/nfpm/nfpm" --version | grep -F "${NFPM_VERSION}"
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: 1.100.1
       - name: Build CLI and tray
@@ -366,7 +366,7 @@ jobs:
             throw "Checkout is $actual, expected $env:EXPECTED_SHA."
           }
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: 1.100.1
       - name: Build CLI and tray

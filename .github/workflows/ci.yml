@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
           components: rustfmt
@@ -50,11 +50,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
           components: clippy
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-clippy
@@ -75,10 +75,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust 1.100
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: "1.100.1"
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-msrv
@@ -98,10 +98,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-test
@@ -133,10 +133,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-cross-platform
@@ -162,10 +162,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-upgrade-smoke
@@ -205,10 +205,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-source-smoke
@@ -234,26 +234,26 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-agent-eval
           pr-comment: false
+      # Cheap and needs no build: every scenario must notice a lost edit.
+      - name: Check scenarios
+        run: python3 eval/check_scenarios.py
       - name: Build CLI
         run: cargo build --locked --bin feanorfs
-      # Two simulated machines per scenario; FeanorFS runs must finish with
-      # no conflicts or lost edits, and the worktree baseline is reported
+      # Simulated machines per scenario; FeanorFS runs must finish with no
+      # conflicts or lost edits, and the worktree baseline is reported
       # alongside for comparison.
       - name: Run scenarios
         # Explicit bash enables pipefail so a failing run fails the step.
         shell: bash
-        run: |
-          for scenario in eval/scenarios/*.json; do
-            python3 eval/run.py "$scenario" --timeout 240 | tee -a eval-report.jsonl
-          done
+        run: python3 eval/run.py eval/scenarios --jobs 4 --timeout 240 | tee eval-report.jsonl
       - name: Upload report
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -273,10 +273,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-docs
@@ -299,10 +299,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-build
@@ -326,10 +326,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-sdk
@@ -424,13 +424,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
           components: clippy
       - name: Install MSRV Rust
         run: rustup toolchain install 1.100.1 --profile minimal
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-tray
@@ -556,13 +556,13 @@ jobs:
           [void][scriptblock]::Create((Get-Content -Raw scripts/smoke-windows-installer.ps1))
           scripts/test-install-routing.ps1
       - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # tracks master (no release tags)
         with:
           toolchain: stable
           components: clippy
       - name: Install MSRV Rust
         run: rustup toolchain install 1.100.1 --profile minimal
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # tracks v1 (moving tag)
         with:
           version: v2.2.0
           cache-key-prefix: kache-desktop-tray
