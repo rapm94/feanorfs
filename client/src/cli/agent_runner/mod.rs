@@ -288,6 +288,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_sync_lock_is_retried_and_never_stops_the_runner() {
+        let (base, store) = setup_active_runner();
+        let session = store
+            .execution_session(base.path(), RunnerExecutionMode::Supervised)
+            .unwrap();
+        let _held = feanorfs_agent_core::lock::SyncLock::acquire(base.path()).unwrap();
+        let outcome = refresh_before_launch(&session, async {
+            feanorfs_agent_core::lock::SyncLock::acquire(base.path()).map(drop)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, Some(CycleOutcome::RemoteUnavailable));
+        assert!(store.status().unwrap().attention.is_none());
+    }
+
+    #[tokio::test]
     async fn local_refresh_failure_stops_before_child_launch_and_requires_reset() {
         let (base, store) = setup_active_runner();
         let session = store

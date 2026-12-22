@@ -185,11 +185,15 @@ fn set_private_file(_path: &Path) -> Result<()> {
 // Bounded status persistence
 // ---------------------------------------------------------------------------
 
+/// File the live controller replaces on every status publication.
+pub(crate) fn continuous_status_path(base: &Path, agent: &str) -> Result<std::path::PathBuf> {
+    Ok(agent_state_dir(base, agent)?.join(STATUS_FILE))
+}
+
 /// Reads the persisted status projection, or `None` when absent or written by
 /// a newer schema this build cannot interpret.
 pub fn read_continuous_status(base: &Path, agent: &str) -> Result<Option<ContinuousAgentStatus>> {
-    let state_dir = agent_state_dir(base, agent)?;
-    let path = state_dir.join(STATUS_FILE);
+    let path = continuous_status_path(base, agent)?;
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -246,8 +250,7 @@ pub fn write_continuous_status(
     if bytes.len() as u64 > MAX_STATUS_BYTES {
         bail!("continuous status for agent '{agent}' exceeds its size bound");
     }
-    let state_dir = agent_state_dir(base, agent)?;
-    durable::atomic_overwrite(&state_dir.join(STATUS_FILE), &bytes)
+    durable::atomic_overwrite(&continuous_status_path(base, agent)?, &bytes)
 }
 
 fn validate_status(agent: &str, status: &ContinuousAgentStatus) -> Result<()> {

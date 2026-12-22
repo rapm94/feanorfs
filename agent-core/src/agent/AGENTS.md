@@ -34,6 +34,10 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 - A land adds exactly its landed paths to the last-synced view. Never record a fresh folder scan there: unsynced edits would read as agreed and the next pass would replace them.
 - Folder changes after land gating must divert rather than overwrite.
 - Conflict content is surfaced, never auto-merged into working files.
+- One scope filter (`scope.rs::filter_diff_by_scope`) guards every land diff,
+  CAS-retry recomputes included. A conflict it holds back keeps the agent base
+  on the local working copy: against the committed head, the agent's side would
+  read as a fresh edit and replace the remote one once the path is claimed.
 - After a conflict land, the agent base records its exact published local
   legs. Safe refresh refuses an unresolved shared tree, then accepts an
   explicitly resolved version only where the agent has not edited those

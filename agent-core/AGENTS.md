@@ -21,7 +21,7 @@ Embeddable Rust engine (`feanorfs-agent-core`) for snapshot sync, agent workspac
   - `integrator/` — `ffint1` dispatcher state machine, offers seen by candidates, typed candidate replies, owner designation, conflict materialization.
   - `resolution/`, `resolution_protocol.rs` — exact-fingerprint jobs, guarded publication, `ffres1` reducer.
   - `coordination.rs` — pure lifecycle derivation (`agent next`, `--wait`), edit guard, capability roster and `ffcap1` announcements, `agent_identity`.
-  - `claim.rs` — one-call protocol: `claim_scope` (propose + wait), `finish_work` (wait for landing, settle + complete), `coordinate_pass` (auto-accept non-overlapping scope); pure policies `claim_covered` and `auto_decisions`.
+  - `claim.rs` — one-call protocol: `claim_scope` (propose + wait), `finish_work` (wait for landing, settle + complete), `coordinate_pass` (auto-accept non-overlapping scope); pure policies `claim_covered`, `claim_deadlock`, and `auto_decisions`.
   - `git_baseline.rs` — read-only `.git/HEAD` baseline and `ffbase1` mismatch detection.
   - `api/`, `hub.rs` + `hub/`, `hub_state/`, `tunnel.rs`, `mesh/`, `head.rs` — transports, embedded hub, opaque relay, mesh dialing/NAT/STUN/QUIC, bounded head waits.
   - `ctx.rs`, `crypto.rs`, `fs_util.rs`, `durable.rs`, `lock.rs`, `paths.rs` — shared helpers; path helpers live in `paths.rs` to avoid agent ↔ conflicts cycles.
@@ -69,8 +69,10 @@ Embeddable Rust engine (`feanorfs-agent-core`) for snapshot sync, agent workspac
 - Work, integrator, resolution, and capability senders default to `FEANORFS_AGENT`, then `human`.
 - `coordination_status` reads every projection once and fails soft: a source error becomes a warning plus `projection_incomplete`. `derive_coordination` and `evaluate_guard` stay pure and unit-tested. Items ≤64, actions ≤8, warnings ≤16, text ≤512 bytes.
 - `claim_scope` never sends a signal for covered paths and reuses an identical pending proposal; `finish_work` settles only with a snapshot proven landed (controller idle or stopped after its final flush, no unlanded changes) and defaults verification to `skipped`; `agent run` calls it after a clean, settled child exit; `coordinate_pass` only accepts (never rejects or narrows) proposals addressed to its identity that overlap no other agent's live scope.
+- When agents wait for each other's live scope, `claim_deadlock` picks one from the shared projection (the cycle member whose name sorts last) and its `claim_scope` returns `Deadlocked` on the next look instead of at its deadline. It never releases or yields scope: the agent runs `finish_work`, which proves its edits landed. The proposal stays queued because `ffwork1` cannot withdraw a proposed intent.
+- With a live controller, a waiting claim or done looks again when `continuous-status.json` is replaced (one local read every 25 ms, 500 ms backstop without a publication); the wait holds no hub head waiter, and each publication costs one ordinary look. `finish_work` runs the worktree diff only once the controller is quiet, clean, and settled.
 - Capability roster = newest `ffcap1` announcement per sender plus work-intent capabilities. `cap:` routing resolves to exactly one agent or errors; `integrator_assign` with no candidates uses the roster.
-- Keep this crate free of `clap`, `notify`, and `tracing-subscriber`. New agent-facing operations land here first and on every surface in the operation matrix.
+- Keep this crate free of `clap`, `notify`, and `tracing-subscriber`. New agent-facing operations land here first and on every required surface in the operation matrix (CLI and MCP; the C ABI and Node package cover core operations only).
 
 ## Work Guidance
 

@@ -6,7 +6,7 @@ use feanorfs_agent_core::{
 };
 use feanorfs_common::{ContinuousAgentStatus, ContinuousAttention, ContinuousPhase};
 
-use super::{ControllerCore, LIVE_BACKOFF};
+use super::{ControllerCore, LIVE_BACKOFF, LOCK_BACKOFF, LOCK_RETRIES};
 
 impl ControllerCore {
     pub(super) fn current_status(&self) -> ContinuousAgentStatus {
@@ -66,13 +66,17 @@ impl ControllerCore {
 
     pub(super) fn mark_local_dirty(&mut self) {
         self.pending_local = true;
+        self.release_hold();
         self.settled_snapshot = None;
         if self.attention.is_none() {
             self.set_phase(self.pending_phase());
         }
     }
 
-    pub(super) fn apply_probe(&mut self, probe: feanorfs_agent_core::ContinuousProbe) {
+    pub(in crate::cli::agent_live) fn apply_probe(
+        &mut self,
+        probe: feanorfs_agent_core::ContinuousProbe,
+    ) {
         self.offline_failures = 0;
         self.retry_at = None;
         if self.observed_tree != probe.head_tree {
@@ -105,11 +109,24 @@ impl ControllerCore {
         )
     }
 
-    pub(super) fn classify_operation_error(&mut self, error: &anyhow::Error) {
+    pub(in crate::cli::agent_live) fn classify_operation_error(&mut self, error: &anyhow::Error) {
         match classify_continuous_error(error) {
             ContinuousErrorClass::Retryable => {
-                self.offline_failures = self.offline_failures.saturating_add(1);
-                let backoff = LIVE_BACKOFF.delay(self.offline_failures);
+                let backoff = if feanorfs_agent_core::lock::is_lock_contention(error) {
+                    self.lock_failures = self.lock_failures.saturating_add(1);
+                    if self.lock_failures <= LOCK_RETRIES {
+                        // The phase stays as it is: a pass is in progress.
+                        let backoff = LOCK_BACKOFF.delay(self.lock_failures);
+                        self.retry_at = Some(tokio::time::Instant::now() + backoff);
+                        tracing::debug!(?error, agent = self.agent, "waiting for another pass");
+                        return;
+                    }
+                    LIVE_BACKOFF.delay(self.lock_failures - LOCK_RETRIES)
+                } else {
+                    self.lock_failures = 0;
+                    self.offline_failures = self.offline_failures.saturating_add(1);
+                    LIVE_BACKOFF.delay(self.offline_failures)
+                };
                 self.retry_at = Some(tokio::time::Instant::now() + backoff);
                 self.set_phase(ContinuousPhase::Offline);
                 tracing::warn!(

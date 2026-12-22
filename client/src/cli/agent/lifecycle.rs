@@ -253,7 +253,7 @@ fn render_live_outcome(name: &str, outcome: &crate::cli::agent_live::LiveFinalOu
         )
     } else if outcome.offline {
         format!(
-            "Agent '{name}' finished offline: changes are preserved. Run `feanorfs agent run {name} -- <command>` again when the hub is reachable to reconcile them."
+            "Agent '{name}' finished with changes that have not landed: they are preserved in its worktree. Run `feanorfs agent run {name} -- <command>` again once the hub is reachable and their scope is accepted."
         )
     } else if outcome.settled {
         format!("Agent '{name}' settled{settled}.")

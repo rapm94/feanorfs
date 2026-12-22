@@ -325,12 +325,14 @@ fn claim_label(outcome: ClaimOutcome) -> &'static str {
         ClaimOutcome::Covered => "already held",
         ClaimOutcome::Accepted => "accepted",
         ClaimOutcome::Pending => "still pending",
+        ClaimOutcome::Deadlocked => "deadlocked",
         ClaimOutcome::Rejected => "rejected",
     }
 }
 
 /// `agent claim`: one call to propose scope and wait for the decision.
-/// Exits 0 when held or accepted, 3 when still pending, 1 when rejected.
+/// Exits 0 when held or accepted, 3 when still pending, 4 when deadlocked
+/// with another agent's claim, 1 when rejected.
 pub async fn run_claim(
     current_dir: &Path,
     agent: Option<&str>,
@@ -373,6 +375,7 @@ pub async fn run_claim(
     match claim.outcome {
         ClaimOutcome::Covered | ClaimOutcome::Accepted => Ok(()),
         ClaimOutcome::Pending => std::process::exit(3),
+        ClaimOutcome::Deadlocked => std::process::exit(4),
         ClaimOutcome::Rejected => std::process::exit(1),
     }
 }

@@ -9,12 +9,13 @@ use feanorfs_common::{ContinuousAttention, ContinuousPhase, WORK_MAX_PATHS};
 use std::time::Duration;
 
 use super::policy::LandGuard;
-use super::{bounded_detail, ControllerCore, LiveFinalOutcome, Owner};
+use super::{bounded_detail, ControllerCore, LiveFinalOutcome, Owner, LIVE_BACKOFF};
 
 impl ControllerCore {
     /// Outbound: publish one quiet local generation through the existing land
     /// engine with `clean=false` and `propose=false`.
     pub(super) async fn do_land(&mut self) {
+        self.held = None;
         if self.attention.is_some() {
             return;
         }
@@ -55,7 +56,7 @@ impl ControllerCore {
                 // Enforced runner with no active accepted work: nothing may
                 // publish. Keep the local generation queued; a later admitted
                 // request binds a scope that guards it.
-                self.set_phase(self.pending_phase());
+                self.hold_local().await;
             }
             LandGuard::Refused { reason, detail } => {
                 // Fail-closed: no land; the conflict/worktree stays
@@ -93,14 +94,79 @@ impl ControllerCore {
                     .await;
                     // Keep the local generation queued and stay visible until
                     // an accepted amendment brings the paths in scope.
-                    self.set_phase(self.pending_phase());
+                    self.hold_local().await;
                     return;
                 }
                 if partition.in_scope_changes == 0 {
-                    self.set_phase(self.pending_phase());
+                    self.hold_local().await;
                     return;
                 }
                 self.land_scoped(&scope).await;
+            }
+        }
+    }
+
+    /// Parks a local generation the current scope refuses. Inbound work still
+    /// applies, so the agent never edits a stale copy while it waits.
+    async fn hold_local(&mut self) {
+        let judged = self.observed_head.clone();
+        if self.pending_remote {
+            self.do_refresh().await;
+        } else {
+            self.set_phase(self.pending_phase());
+        }
+        // The refresh may have acknowledged a newer head than the scope was
+        // judged against; an acceptance in it would never be observed again.
+        if self.pending_local && self.observed_head == judged {
+            self.held = Some(tokio::time::Instant::now() + LIVE_BACKOFF.delay(self.holds));
+            self.holds = self.holds.saturating_add(1);
+        }
+    }
+
+    /// A file or the hub head changed: judge a held change again at once.
+    pub(super) fn release_hold(&mut self) {
+        self.held = None;
+        self.holds = 0;
+    }
+
+    /// Gives the last local edits a bounded chance to come in scope once the
+    /// agent command has exited, then leaves them in the worktree. `stop` ends
+    /// the wait, never a land that is already running.
+    pub(in crate::cli::agent_live) async fn await_scope(
+        &mut self,
+        budget: Duration,
+        stop: impl std::future::Future<Output = ()>,
+    ) {
+        let mut stop = std::pin::pin!(stop);
+        let deadline = tokio::time::Instant::now() + budget;
+        // The event for the last write may still be on its way: judge the tree
+        // itself at least once.
+        self.mark_local_dirty();
+        // Only lock contention is worth waiting out here; the final flush
+        // reports an unreachable hub.
+        while self.pending_local
+            && self.attention.is_none()
+            && (self.retry_at.is_none() || self.lock_failures > 0)
+        {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let judge_at = self.retry_at.unwrap_or(now).min(deadline);
+            tokio::select! {
+                biased;
+                () = &mut stop => return,
+                () = tokio::time::sleep_until(judge_at), if self.held.is_none() => {
+                    self.retry_at = None;
+                    self.do_land().await;
+                }
+                observed = self.observer.observe(deadline - now), if self.held.is_some() => {
+                    match observed {
+                        Ok(observed) if observed.changed => self.held = None,
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
             }
         }
     }
@@ -178,6 +244,7 @@ impl ControllerCore {
         match result {
             Ok(landed) => {
                 self.offline_failures = 0;
+                self.lock_failures = 0;
                 self.retry_at = None;
                 let conflicts = landed.conflicts.len();
                 if conflicts > 0 {
@@ -281,6 +348,7 @@ impl ControllerCore {
         match result {
             Ok(refreshed) => {
                 self.offline_failures = 0;
+                self.lock_failures = 0;
                 self.retry_at = None;
                 self.deferred_count = refreshed.deferred.len() as u32;
                 match self.probe_authoritative_state().await {
@@ -340,9 +408,21 @@ impl ControllerCore {
 
         // Bound retries even if a concurrently advancing head keeps producing
         // new work. A successful land already performs its own inbound pass.
-        for _ in 0..4 {
-            if self.attention.is_some() || !self.has_pending_work() || self.retry_at.is_some() {
+        // Another pass holding the sync lock is waited for, up to the budget.
+        self.held = None;
+        let mut passes = 0;
+        while passes < 4 {
+            if self.attention.is_some() || !self.has_pending_work() || self.held.is_some() {
                 break;
+            }
+            if let Some(retry_at) = self.retry_at {
+                if self.lock_failures == 0 || retry_at >= deadline {
+                    break;
+                }
+                tokio::time::sleep_until(retry_at).await;
+                self.retry_at = None;
+            } else {
+                passes += 1;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
