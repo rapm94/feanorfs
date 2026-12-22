@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sync interrupted just before it replaced a file no longer blocks every later
   sync of that folder when the file already matched the download, as with a
   mode-only change or an updated `--lazy` placeholder.
+- Commands no longer wait 1.5 s each time when the hub's saved LAN address is
+  outdated: the first command that reaches the hub another way now saves its
+  current addresses.
 
 ## [0.12.1](https://github.com/rapm94/feanorfs/compare/v0.12.0...v0.12.1) - 2026-09-03
 
