@@ -49,31 +49,19 @@ const ROOT_GROUPS: &[HelpGroup] = &[
     },
 ];
 
-const AGENT_GROUPS: &[HelpGroup] = &[
-    HelpGroup {
-        title: "Everyday Agent Loop",
-        commands: &["run", "claim", "done", "status", "guard", "next"],
-    },
-    HelpGroup {
-        title: "Workspaces & Hygiene",
-        commands: &["spawn", "land", "refresh", "clean", "hibernate", "prune"],
-    },
-    HelpGroup {
-        title: "Messaging & Fleet Awareness",
-        commands: &["send", "inbox", "notify", "ask", "presence", "capabilities"],
-    },
-    HelpGroup {
-        title: "Coordination & Protocol (Advanced)",
-        commands: &["coordinate", "runner", "work", "integrator", "resolution"],
-    },
-];
+/// `agent --help` describes only these; every other visible subcommand is named
+/// on a compact line derived from the clap definition.
+const AGENT_GROUPS: &[HelpGroup] = &[HelpGroup {
+    title: "Everyday Commands",
+    commands: &["spawn", "run", "claim", "done", "status", "next"],
+}];
 
 /// Decorates the root `feanorfs` command and its `agent` subcommand with
-/// progressive-disclosure grouped `--help` output while leaving leaf
-/// subcommands with Clap's native per-command help.
+/// progressive-disclosure `--help` output while leaving leaf subcommands with
+/// Clap's native per-command help.
 pub fn decorate_cli(mut cmd: Command) -> Command {
     let mut built_root = cmd.clone();
-    let root_help = render_grouped_help(&mut built_root, ROOT_GROUPS, "Other Commands");
+    let root_help = render_grouped_help(&mut built_root, ROOT_GROUPS, false);
     let root_bin = built_root
         .get_bin_name()
         .unwrap_or_else(|| built_root.get_name())
@@ -84,7 +72,7 @@ pub fn decorate_cli(mut cmd: Command) -> Command {
             let agent_name = built_agent.get_name().to_owned();
             built_agent = built_agent.bin_name(format!("{root_bin} {agent_name}"));
         }
-        render_grouped_help(&mut built_agent, AGENT_GROUPS, "Other Agent Commands")
+        render_grouped_help(&mut built_agent, AGENT_GROUPS, true)
     });
 
     cmd = cmd.override_help(root_help);
@@ -94,7 +82,7 @@ pub fn decorate_cli(mut cmd: Command) -> Command {
     cmd
 }
 
-fn render_grouped_help(cmd: &mut Command, groups: &[HelpGroup], other_heading: &str) -> StyledStr {
+fn render_grouped_help(cmd: &mut Command, groups: &[HelpGroup], compact_rest: bool) -> StyledStr {
     let styles = cmd.get_styles().clone();
     let header = styles.get_header();
     let mut out = StyledStr::new();
@@ -118,8 +106,10 @@ fn render_grouped_help(cmd: &mut Command, groups: &[HelpGroup], other_heading: &
         .get_subcommands()
         .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
         .collect();
+    // Compactly named commands have no description column to widen.
     let max_name_width = visible
         .iter()
+        .filter(|sub| !compact_rest || groups.iter().any(|g| g.commands.contains(&sub.get_name())))
         .map(|sub| sub.get_name().chars().count())
         .max()
         .unwrap_or(0)
@@ -151,7 +141,26 @@ fn render_grouped_help(cmd: &mut Command, groups: &[HelpGroup], other_heading: &
         .filter(|sub| !placed.contains(sub.get_name()))
         .collect();
     if !remaining.is_empty() {
-        write_command_group(&mut out, other_heading, &remaining, max_name_width, &styles);
+        if compact_rest {
+            let bin = cmd.get_bin_name().unwrap_or_else(|| cmd.get_name());
+            let literal = styles.get_literal();
+            let names: Vec<&str> = remaining.iter().map(|sub| sub.get_name()).collect();
+            let _ = writeln!(
+                out,
+                "\n{header}Other Commands{header:#} (`{bin} <command> --help`):"
+            );
+            for line in wrap_text(&names.join(", "), HELP_LINE_WIDTH - INDENT.len()) {
+                let _ = writeln!(out, "{INDENT}{literal}{line}{literal:#}");
+            }
+        } else {
+            write_command_group(
+                &mut out,
+                "Other Commands",
+                &remaining,
+                max_name_width,
+                &styles,
+            );
+        }
     }
 
     let options = collect_visible_options(cmd);
@@ -391,6 +400,22 @@ mod tests {
             .count()
     }
 
+    /// Lines of the block under the first heading starting with `heading`.
+    fn block<'a>(help: &'a str, heading: &'a str) -> impl Iterator<Item = &'a str> {
+        help.lines()
+            .skip_while(move |line| !line.starts_with(heading))
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+    }
+
+    fn compact_names(help: &str) -> Vec<&str> {
+        block(help, "Other Commands (")
+            .flat_map(|line| line.split(','))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
     #[test]
     fn decorated_cli_parses_commands_cleanly() {
         for args in [
@@ -473,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_help_groups_all_visible_subcommands_cleanly() {
+    fn agent_help_describes_everyday_commands_and_names_the_rest() {
         let long_help = help_output(&["feanorfs", "agent", "--help"]);
         let short_help = help_output(&["feanorfs", "agent", "-h"]);
         let subcmd_help = help_output(&["feanorfs", "agent", "help"]);
@@ -484,23 +509,22 @@ mod tests {
 
         assert!(long_help.contains("Isolated agent workspaces (copy-on-write snapshots)"));
         assert!(long_help.contains("Usage: feanorfs agent [OPTIONS] [COMMAND]"));
-        for group in AGENT_GROUPS {
-            assert!(
-                long_help.contains(&format!("{}:", group.title)),
-                "missing agent group header `{}`",
-                group.title
-            );
-        }
-        assert!(
-            !long_help.contains("Other Agent Commands:"),
-            "unexpected Other Agent Commands section when all agent subcommands are grouped:\n{long_help}"
-        );
+        assert!(long_help.contains("(`feanorfs agent <command> --help`):"));
         assert!(long_help.contains("Options:"));
         assert!(long_help.contains("--json"));
         assert!(long_help.contains("-h, --help"));
         assert!(!long_help.contains("--version"));
-        assert!(long_help.contains("cap:<capability>"));
-        assert!(long_help.contains("single CAS"));
+
+        // One line per everyday command: a wrapped description would add a row.
+        let everyday: Vec<&str> = block(&long_help, "Everyday Commands:")
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            everyday,
+            ["spawn", "run", "claim", "done", "status", "next"],
+            "{long_help}"
+        );
+        let others = compact_names(&long_help);
 
         let base = crate::Cli::command();
         let agent_cmd = base
@@ -510,12 +534,27 @@ mod tests {
             .get_subcommands()
             .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
         {
+            let name = sub.get_name();
             assert_eq!(
-                command_entry_occurrences(&long_help, sub.get_name()),
+                everyday
+                    .iter()
+                    .chain(&others)
+                    .filter(|&&n| n == name)
+                    .count(),
                 1,
-                "visible agent subcommand `{}` must appear once in agent help:\n{long_help}",
-                sub.get_name()
+                "visible agent subcommand `{name}` must be listed once:\n{long_help}"
             );
+            help_output(&["feanorfs", "agent", name, "--help"]);
+        }
+
+        // Detail dropped from the listing stays in each command's own help.
+        for (name, detail) in [
+            ("claim", "3 when still pending"),
+            ("capabilities", "cap:<capability>"),
+            ("resolution", "single CAS"),
+        ] {
+            let leaf = help_output(&["feanorfs", "agent", name, "--help"]);
+            assert!(leaf.contains(detail), "`{name} --help`:\n{leaf}");
         }
 
         // Bare `feanorfs agent` defaults to status rather than displaying help.
@@ -561,8 +600,8 @@ mod tests {
             assert!(run_help.contains("--ephemeral"));
             assert!(run_help.contains("--jail"));
             assert!(run_help.contains("--readonly"));
-            assert!(!run_help.contains("Everyday Agent Loop:"));
-            assert!(!run_help.contains("Coordination & Protocol (Advanced):"));
+            assert!(!run_help.contains("Everyday Commands:"));
+            assert!(!run_help.contains("Other Commands ("));
         }
     }
 
@@ -597,9 +636,8 @@ mod tests {
             .try_get_matches_from(["feanorfs", "agent", "--help"])
             .unwrap_err();
         let agent_help = agent_err.to_string();
-        assert!(agent_help.contains("Other Agent Commands:"));
-        assert_eq!(command_entry_occurrences(&agent_help, "custom-agent"), 1);
-        assert_eq!(command_entry_occurrences(&agent_help, "hidden-agent"), 0);
+        assert!(compact_names(&agent_help).contains(&"custom-agent"));
+        assert!(!agent_help.contains("hidden-agent"));
     }
 
     #[test]
