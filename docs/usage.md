@@ -5,28 +5,29 @@ and blob hub (`feanorfs serve`).
 
 ## Install
 
-macOS and Linux use one platform-aware installer:
+On Linux, use the platform-aware installer:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
   https://raw.githubusercontent.com/rapm94/feanorfs/main/scripts/install.sh | sh
 ```
 
-It installs the signed/notarized universal package on macOS. On Linux x86-64
-or ARM64 it prefers a checksummed native `.deb` for Debian/Ubuntu or `.rpm` for
-Fedora/RHEL, letting `apt`, `dnf`, or `yum` resolve the tray dependencies. The
-installer verifies package identity and architecture and rejects embedded
-install scripts. A checked tar bundle is retained for custom install prefixes;
-older or unsupported releases fall back explicitly to the CLI-only installer.
+On x86-64 or ARM64 it prefers a checksummed native `.deb` for Debian/Ubuntu or
+`.rpm` for Fedora/RHEL, letting `apt`, `dnf`, or `yum` resolve the tray
+dependencies. The installer verifies package identity and architecture and
+rejects embedded install scripts. A checked tar bundle is retained for custom
+install prefixes. If a release has no desktop product for your platform, the
+installer stops with an error and installs nothing.
 
-Windows uses the checksummed, Authenticode-gated desktop installer:
+**macOS** has no released package yet, so the same installer stops there. Build
+[from source](../README.md#from-source).
 
-```powershell
-irm https://github.com/rapm94/feanorfs/releases/latest/download/feanorfs-windows-installer.ps1 | iex
-```
+**Windows** has no released desktop installer yet. Use the CLI-only
+`feanorfs-client-x86_64-pc-windows-msvc.zip` from
+[GitHub Releases](https://github.com/rapm94/feanorfs/releases/latest), or build
+from source.
 
-Both paths install the CLI and tray together when a trusted desktop product is
-available. After verification succeeds, an interactive desktop install opens
+Desktop products install the CLI and tray together. After verification succeeds, an interactive desktop install opens
 the tray with equal native choices to **Start Mirroring a Folder…**, **Join
 Another Computer…**, or continue later. Both setup paths reuse the existing
 secure tray actions without opening Terminal. Existing workspaces never
@@ -376,7 +377,7 @@ Log verbosity can be tuned via `RUST_LOG` (see [Environment](#environment) below
 | `update` | Check the official stable release; `--apply` replaces a standalone binary after checksum verification |
 | `serve` | Run a blob hub |
 | `migrate` | Upgrade legacy workspaces to format v3 encrypted snapshots |
-| `agent` | Isolated agent workspaces (`status`, `spawn`, `land`, …) |
+| `agent` | Isolated agent workspaces (`spawn`, `run`, `claim`, …) |
 | `conflicts` | List and resolve sync conflicts (`keep`, `show`) |
 | `peer` | Read, search, diff, and watch linked workspaces without a checkout |
 | `fleet` / `flow` | Build or join a cross-workspace fleet manifest, or render its flow graph |
@@ -850,71 +851,34 @@ A workspace keeps its whole history until it passes 250,000 stored objects, or a
 
 ### `agent` — isolated workspace copies
 
-```bash
-feanorfs agent                    # list agents (one-line state when online)
-feanorfs agent status [NAME]      # list all, or preview one agent
-feanorfs agent spawn <NAME> [--no-sync] [--replace]
-feanorfs agent refresh <NAME> [--replace]
-feanorfs agent land <NAME> [--clean] [--propose]
-feanorfs agent clean <NAME>
-feanorfs agent run <NAME> [--capability <CAP>...] [--ephemeral] [--jail|--readonly] -- <COMMAND> [ARGS...]
-feanorfs agent send <TO> --kind <request|status|result|blocked> [--about <SNAPSHOT>] [--about-workspace <ALIAS>] [--reply-to <MSG-ID>] [--from <NAME>] "<BODY>"
-feanorfs agent inbox [--for <NAME>] [--after <HEAD>] [--limit <N>]
-feanorfs agent notify <SUMMARY> [--downstream] [--upstream] [--about <SNAPSHOT>] [--about-workspace <ALIAS>]
-feanorfs agent ask [TARGET] <QUESTION> [--upstream] [--downstream] [--wait]
-feanorfs agent presence [--paths <PATH>...]
-feanorfs agent hibernate <NAME>
-feanorfs agent prune [--idle-minutes 30]
-feanorfs agent claim <PATH>...               # claim scope and wait for the decision
-feanorfs agent done [--verification passed] [--summary <S>]
-feanorfs agent coordinate [--watch]          # auto-accept non-overlapping scope for human
-feanorfs agent next [--for <NAME>]           # what is in flight + the next command per actor
-feanorfs agent guard <PATH>... [--for <NAME>] [--require-scope] [--hook]
-```
-
-| Subcommand | Description |
-|---|---|
-| `status` | List all agents (enriched when server reachable; names-only offline). Use `agent status <NAME>` to preview one agent's changes. |
-| `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; ignored paths such as `node_modules/` are not copied |
-| `refresh` | Pull cloud changes the agent hasn't touched. `--replace` discards agent-local edits after preserving them as a parent snapshot. |
-| `land` | Apply clean work, upload, register conflicts |
-| `clean` | Remove agent dir and snapshot rows |
-| `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
-| `send` | Publish one encrypted signal tied to a snapshot; sender defaults to `FEANORFS_AGENT`, then `human`. `--about-workspace <ALIAS>` names a foreign peer workspace. |
-| `inbox` | Read signals addressed to you (or `*` broadcasts); pass `--after` the previous cursor for new-signal deltas; a reset cursor means older signals may have been missed |
-| `notify` | Record and route a bounded WIP summary to downstream consumers (`--downstream`) or upstream providers (`--upstream`); `--about-workspace` defaults to the local workspace. |
-| `ask` | Ask one target, or every upstream/downstream peer, a bounded question; `--wait` waits up to 300 seconds for an answer. |
-| `presence` | Record the paths this agent is touching, or display active fleet presence when no `--paths` are given. |
-| `hibernate` | Remove regeneratable build artifacts from one dormant agent worktree without deleting its snapshots. |
-| `prune` | Hibernate every agent idle for at least `--idle-minutes` (default 30). |
-| `next` | One lifecycle over work intent, integrator offers, conflicts, and resolution jobs, with the exact next command (and MCP call) for each actor. Start every agent turn here. |
-| `guard` | Advisory pre-edit check: exits 2 when a path is inside another agent's accepted scope or your integrator attempt was superseded; warns on pending conflicts and open proposals. `--hook` reads a Claude Code PreToolUse payload from stdin and allows the edit on any internal error. |
-
-### Route work to the machine that can do it
-
-Agents on different machines have different tools. Each machine announces
-what it can do, and work that needs a capability goes to that machine:
+The everyday loop is **claim, edit, exit**:
 
 ```bash
-# On the Mac (Xcode, iOS simulator)
-feanorfs agent run mac-test --capability ios-build -- claude
+feanorfs agent spawn <NAME>              # once: create the agent's own copy
+feanorfs agent run <NAME> -- <COMMAND>   # start the agent in it
 
-# On Linux: write code, then ask the Mac to verify it
-feanorfs agent send cap:ios-build --kind request "Run the iOS simulator tests for src/parser"
-feanorfs agent capabilities            # who advertises what
+# the agent, inside that run:
+feanorfs agent claim <PATH>...           # waits until the paths are yours
+# edit, test, exit: a clean exit finishes the claim
 ```
 
-`cap:<capability>` resolves to the one agent advertising it and refuses to
-guess when several do; `feanorfs agent integrator assign --require ios-build`
-(no `--candidate`) chooses fairly among every capable agent instead.
+`claim` exits 0 when held or accepted, 3 when still pending, 4 when
+deadlocked, and 1 when rejected. Once every edit has landed, a clean exit under `agent run` settles
+and completes the work. `feanorfs agent done --verification passed --summary
+'<s>'` does the same by hand (it waits for the edits to land first); call it
+outside `agent run`, or to report checks you actually ran.
 
-Agents coordinate in two calls: `feanorfs agent claim <path>…` before
-editing (it waits until the paths are theirs) and `feanorfs agent done
---verification passed --summary '<s>'` afterwards (it waits for the edits to
-land, then settles and completes). Under `feanorfs agent run`, a clean exit
-runs the second call for them; calling it reports verification. Run `feanorfs agent coordinate --watch` on
-one machine to accept non-overlapping scope automatically for `human`;
-overlapping claims wait their turn, and nothing is rejected without you.
+Claims need a decision: run `feanorfs agent coordinate --watch` on one machine
+to accept non-overlapping scope automatically for `human`; overlapping claims
+wait their turn, and nothing is rejected without you.
+
+Agents that each hold a file and claim the other's would wait forever, so one
+of them, always the one whose name sorts last, is told at once (exit 4, or a
+refused write from the claiming hook). It should run `feanorfs agent done`,
+which lands and releases what it holds, then claim every path it still needs in
+one call. FeanorFS never releases scope for it; the other agents just keep
+waiting, and its own claim stays queued. Claiming every path in one call from
+the start avoids this.
 
 Claude Code can run all of it for the agent:
 `feanorfs integrate --host claude --auto-claim` adds a claiming PreToolUse
@@ -929,12 +893,26 @@ are copies: after upgrading FeanorFS, `feanorfs integrate status` reports a
 host whose skill differs from the new binary's as partially configured, and
 `feanorfs integrate` refreshes it.
 
-**Isolation caveat:** data isolation only — see [threat-model.md](threat-model.md). When running untrusted or parallel agent commands locally, pass `feanorfs agent run --jail <name> -- <command>` to confine child filesystem writes to `$FEANORFS_AGENT_DIR`, temp directories, and any shared `CARGO_TARGET_DIR` (or `--readonly` to deny filesystem writes), enforced via macOS Seatbelt or Linux Landlock and failing closed on unsupported platforms as defense in depth.
+```bash
+feanorfs agent                    # list agents (one-line state when online)
+feanorfs agent spawn <NAME> [--no-sync] [--replace]
+feanorfs agent run <NAME> [--capability <CAP>...] [--ephemeral] [--jail|--readonly] -- <COMMAND> [ARGS...]
+feanorfs agent claim <PATH>...               # claim scope and wait for the decision
+feanorfs agent done [--verification passed] [--summary <S>]
+feanorfs agent status [NAME]      # list all, or preview one agent
+feanorfs agent next [--for <NAME>]           # what is in flight + the next command per actor
+```
 
-Agent signals are encrypted snapshots with no file-tree changes: they create
-no project files, never dirty Git, and keep the hub opaque. See
-[agent-communication.md](agent-communication.md) for the protocol, JSON
-contracts, and safety rules.
+| Subcommand | Description |
+|---|---|
+| `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; ignored paths such as `node_modules/` are not copied |
+| `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
+| `claim` | Claim the paths you are about to edit and wait for the coordinator's decision. Exits 0 when held or accepted, 3 when still pending, 4 when you and another agent wait for each other's scope (run `done`, then claim again), 1 when rejected. |
+| `done` | Wait for your edits to land, then settle and complete every task you hold. `agent run` does this on a clean exit. |
+| `status` | List all agents (enriched when server reachable; names-only offline). Use `agent status <NAME>` to preview one agent's changes. |
+| `next` | One lifecycle over work intent, integrator offers, conflicts, and resolution jobs, with the exact next command (and MCP call) for each actor. The loop above does not need it; run it when asked for something or when work is waiting on you. |
+
+**Isolation caveat:** data isolation only — see [threat-model.md](threat-model.md). When running untrusted or parallel agent commands locally, pass `feanorfs agent run --jail <name> -- <command>` to confine child filesystem writes to `$FEANORFS_AGENT_DIR`, temp directories, and any shared `CARGO_TARGET_DIR` (or `--readonly` to deny filesystem writes), enforced via macOS Seatbelt or Linux Landlock and failing closed on unsupported platforms as defense in depth.
 
 ### Continuous active agents
 
@@ -975,12 +953,13 @@ reconciliation attempt, then prints the honest outcome:
 
 ```text
 Agent 'worker' settled (snapshot <64-hex>).        # everything reconciled
-Agent 'worker' finished offline: …                 # work preserved; reactivate to retry
+Agent 'worker' finished with changes that have not landed: … # work preserved; run it again
 Agent 'worker' needs attention (pending_conflicts) # explicit resolution required
 ```
 
 An interactive controller stops with its child, including after an offline
-final attempt. Run `agent run` again after connectivity returns to reconcile
+final attempt. If the child leaves changes outside the agent's accepted scope,
+the controller first waits up to 30 seconds for them to be accepted. Run `agent run` again after connectivity returns to reconcile
 the preserved work. An enabled configured runner continues retrying only while
 its worker/controller remains active.
 
@@ -1002,7 +981,105 @@ with optional bounded wait parameters; old hubs ignore them, and clients
 detect that and keep bounded periodic polling — never a busy loop. Continuous
 reconciliation requires a format-v3 workspace.
 
-### Agent runner
+### Advanced agent commands
+
+Workspace upkeep and the protocol underneath the loop. An agent needs these
+only when someone asks it for something or a command tells it to.
+`feanorfs agent --help` names them; `feanorfs agent <command> --help`
+documents each one.
+
+```bash
+feanorfs agent refresh <NAME> [--replace]
+feanorfs agent land <NAME> [--clean] [--propose]
+feanorfs agent clean <NAME>
+feanorfs agent hibernate <NAME>
+feanorfs agent prune [--idle-minutes 30]
+feanorfs agent send <TO> --kind <request|status|result|blocked> [--about <SNAPSHOT>] [--about-workspace <ALIAS>] [--reply-to <MSG-ID>] [--from <NAME>] "<BODY>"
+feanorfs agent inbox [--for <NAME>] [--after <HEAD>] [--limit <N>]
+feanorfs agent notify <SUMMARY> [--downstream] [--upstream] [--about <SNAPSHOT>] [--about-workspace <ALIAS>]
+feanorfs agent ask [TARGET] <QUESTION> [--upstream] [--downstream] [--wait]
+feanorfs agent presence [--paths <PATH>...]
+feanorfs agent capabilities [--for <NAME>] [--set <CAP>...]
+feanorfs agent coordinate [--watch]          # auto-accept non-overlapping scope for human
+feanorfs agent guard <PATH>... [--for <NAME>] [--require-scope] [--hook]
+```
+
+| Subcommand | Description |
+|---|---|
+| `refresh` | Pull cloud changes the agent hasn't touched. `--replace` discards agent-local edits after preserving them as a parent snapshot. |
+| `land` | Apply clean work, upload, register conflicts |
+| `clean` | Remove agent dir and snapshot rows |
+| `hibernate` | Remove regeneratable build artifacts from one dormant agent worktree without deleting its snapshots. |
+| `prune` | Hibernate every agent idle for at least `--idle-minutes` (default 30). |
+| `send` | Publish one encrypted signal tied to a snapshot; sender defaults to `FEANORFS_AGENT`, then `human`. `--about-workspace <ALIAS>` names a foreign peer workspace. |
+| `inbox` | Read signals addressed to you (or `*` broadcasts); pass `--after` the previous cursor for new-signal deltas; a reset cursor means older signals may have been missed |
+| `notify` | Record and route a bounded WIP summary to downstream consumers (`--downstream`) or upstream providers (`--upstream`); `--about-workspace` defaults to the local workspace. |
+| `ask` | Ask one target, or every upstream/downstream peer, a bounded question; `--wait` waits up to 300 seconds for an answer. |
+| `presence` | Record the paths this agent is touching, or display active fleet presence when no `--paths` are given. |
+| `guard` | Advisory pre-edit check: exits 2 when a path is inside another agent's accepted scope or your integrator attempt was superseded; warns on pending conflicts and open proposals. `--hook` reads a Claude Code PreToolUse payload from stdin and allows the edit on any internal error. |
+
+`work`, `integrator`, `resolution`, and `runner` are the protocols themselves:
+see [agent communication](agent-communication.md) for `work`,
+[the dispatcher](#multi-agent-authority-agent-integrator-dispatcher) for
+`integrator`, [reviewing a resolution](#reviewing-a-resolution) for
+`resolution`, and [the runner runbook](#agent-runner) for `runner`.
+
+Agent signals are encrypted snapshots with no file-tree changes: they create
+no project files, never dirty Git, and keep the hub opaque. See
+[agent-communication.md](agent-communication.md) for the protocol, JSON
+contracts, and safety rules.
+
+#### Route work to the machine that can do it
+
+Agents on different machines have different tools. Each machine announces
+what it can do, and work that needs a capability goes to that machine:
+
+```bash
+# On the Mac (Xcode, iOS simulator)
+feanorfs agent run mac-test --capability ios-build -- claude
+
+# On Linux: write code, then ask the Mac to verify it
+feanorfs agent send cap:ios-build --kind request "Run the iOS simulator tests for src/parser"
+feanorfs agent capabilities            # who advertises what
+```
+
+`cap:<capability>` resolves to the one agent advertising it and refuses to
+guess when several do; `feanorfs agent integrator assign --require ios-build`
+(no `--candidate`) chooses fairly among every capable agent instead.
+
+#### Multi-agent authority: `agent integrator` (dispatcher)
+
+When several agents produce overlapping work, one authorized **dispatcher**
+orchestrator picks one temporary **integrator** per batch by auditable random
+draw and coordinates through encrypted signals. Assignment is advisory, not a
+security claim; the hub never selects an integrator; FeanorFS never merges
+file content.
+
+```bash
+feanorfs agent integrator assign --about <SNAPSHOT> \
+  --candidate <AGENT>... [--require <CAP>...] [--exclude <AGENT>...] \
+  [--exclude-author <AGENT>...] [--ack-timeout <DURATION>] "<TASK SUMMARY>"
+feanorfs agent integrator status [<ASSIGNMENT-ID>]
+feanorfs agent integrator revoke <ASSIGNMENT-ID> --reason "<SUMMARY>"
+feanorfs agent integrator resume [--ack-timeout <DURATION>] [--fallback-on-blocked]
+```
+
+| Subcommand | Description |
+|---|---|
+| `assign` | Filter the explicit roster (capabilities, availability, exclusions, neutral-author preference), draw 128-bit assignment id + 256-bit nonce from the OS CSPRNG, rank with domain-separated Blake3, offer the winner an `ffint1` request |
+| `status` | Active assignment state, selected agent, fallback order, attempt audit trail, optional digest |
+| `revoke` | Explicitly stop an integrator and record the reason; replaces an accepted/active integrator with the next recorded candidate when one remains |
+| `resume` | Crash-safe observation pass: processes `ffint1` replies since the persisted cursor; never re-sends a recorded request; cursor reset stops automatic mutation |
+
+Pre-acceptance timeout may advance to the next recorded candidate; after
+acceptance, timeout alone never activates a fallback. A second dispatcher
+fails closed on the workspace orchestration lock. Dispatcher state lives in
+`~/.feanorfs/workspaces/<opaque-id>/orchestrator/integrator-state.json`
+(schema-versioned, atomic, no secrets). See
+[agent-communication.md](agent-communication.md) for the lifecycle,
+troubleshooting, and `ffint1` details.
+
+#### Agent runner
 
 The optional agent runner is the local delivery path for one already-spawned
 agent. This is the canonical operator runbook. It does not replace `ffmsg1`
@@ -1039,7 +1116,7 @@ refuses to reconfigure a launching or running request. It still does not
 launch work. To configure a different agent, first run `remove
 --discard-pending` for the existing runner.
 
-#### Start, foreground, stop, and status
+##### Start, foreground, stop, and status
 
 Normal `start` enables the runner, registers it with the existing FeanorFS
 supervisor, and waits for that supervised worker to be running. The supervisor
@@ -1082,7 +1159,7 @@ is not relaunched. Stop/restart recovery therefore preserves the checkpoint
 and asks for explicit inspection and discard rather than guessing whether a
 child ran.
 
-#### What the runner executes
+##### What the runner executes
 
 The runner reads the normal agent inbox, so an operator can still read
 broadcasts with `agent inbox`. For execution, however, it admits only a
@@ -1117,7 +1194,7 @@ cancellation, and direct-child exit all tear down admitted descendants before
 the runner reports the cycle complete. This is process ownership, not process
 sandboxing; `agent run` still isolates data only.
 
-#### Attention and recovery
+##### Attention and recovery
 
 Runner runtime checkpoints retain cursors, request/session IDs, phases,
 timestamps, and terminal IDs—not request bodies or child output. Public status
@@ -1217,38 +1294,6 @@ Version files use `.original`/`.local`/`.cloud` suffixes.
 | `keep` | Resolve by keeping local, cloud, both, or a reconciled file |
 | `show` | Unified diff; `--open` launches editor compare |
 | `materialize` | Read-only cross-machine conflict triple materialization (`--about <snapshot>` selects the snapshot; `--path` restricts) |
-
-### Multi-agent authority: `agent integrator` (dispatcher)
-
-When several agents produce overlapping work, one authorized **dispatcher**
-orchestrator picks one temporary **integrator** per batch by auditable random
-draw and coordinates through encrypted signals. Assignment is advisory, not a
-security claim; the hub never selects an integrator; FeanorFS never merges
-file content.
-
-```bash
-feanorfs agent integrator assign --about <SNAPSHOT> \
-  --candidate <AGENT>... [--require <CAP>...] [--exclude <AGENT>...] \
-  [--exclude-author <AGENT>...] [--ack-timeout <DURATION>] "<TASK SUMMARY>"
-feanorfs agent integrator status [<ASSIGNMENT-ID>]
-feanorfs agent integrator revoke <ASSIGNMENT-ID> --reason "<SUMMARY>"
-feanorfs agent integrator resume [--ack-timeout <DURATION>] [--fallback-on-blocked]
-```
-
-| Subcommand | Description |
-|---|---|
-| `assign` | Filter the explicit roster (capabilities, availability, exclusions, neutral-author preference), draw 128-bit assignment id + 256-bit nonce from the OS CSPRNG, rank with domain-separated Blake3, offer the winner an `ffint1` request |
-| `status` | Active assignment state, selected agent, fallback order, attempt audit trail, optional digest |
-| `revoke` | Explicitly stop an integrator and record the reason; replaces an accepted/active integrator with the next recorded candidate when one remains |
-| `resume` | Crash-safe observation pass: processes `ffint1` replies since the persisted cursor; never re-sends a recorded request; cursor reset stops automatic mutation |
-
-Pre-acceptance timeout may advance to the next recorded candidate; after
-acceptance, timeout alone never activates a fallback. A second dispatcher
-fails closed on the workspace orchestration lock. Dispatcher state lives in
-`~/.feanorfs/workspaces/<opaque-id>/orchestrator/integrator-state.json`
-(schema-versioned, atomic, no secrets). See
-[agent-communication.md](agent-communication.md) for the lifecycle,
-troubleshooting, and `ffint1` details.
 
 ### Orchestrator surfaces (hidden)
 
