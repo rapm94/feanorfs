@@ -338,7 +338,11 @@ pub(super) async fn refresh_before_launch<T>(
 ) -> anyhow::Result<Option<CycleOutcome>> {
     match refresh.await {
         Ok(_) => Ok(None),
-        Err(error) if feanorfs_client::api::is_retryable_transport_error(&error) => {
+        // Another pass on this folder holds the lock only briefly; retry later.
+        Err(error)
+            if feanorfs_client::api::is_retryable_transport_error(&error)
+                || feanorfs_agent_core::lock::is_lock_contention(&error) =>
+        {
             Ok(Some(CycleOutcome::RemoteUnavailable))
         }
         Err(error) => {

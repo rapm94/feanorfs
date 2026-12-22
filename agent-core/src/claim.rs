@@ -1,12 +1,13 @@
 //! One-call coordination so agents spend turns on work, not protocol.
 //!
-//! `claim_scope` proposes scope and waits for the decision; `finish_work`
-//! waits for the agent's edits to land, then settles and completes every
-//! task it holds; `coordinate_pass` is the automatic coordinator that
-//! accepts proposals whose scope overlaps no other agent's live scope.
+//! `claim_scope` proposes scope and waits for the decision, unless waiting can
+//! never end (`claim_deadlock`); `finish_work` waits for the agent's edits to
+//! land, then settles and completes every task it holds; `coordinate_pass` is
+//! the automatic coordinator that accepts proposals whose scope overlaps no
+//! other agent's live scope.
 //! Everything is built from the existing `ffwork1` operations.
 
-use crate::agent::continuous::live_continuous_status;
+use crate::agent::continuous::{continuous_status_path, live_continuous_status};
 use crate::ctx::SyncCtx;
 use crate::work::{work_complete, work_decide, work_propose, work_settle, work_status};
 use anyhow::{bail, ensure, Result};
@@ -17,10 +18,15 @@ use feanorfs_common::{
     WorkProposeInput, WorkSettleInput, WorkStatusInput, WorkStatusResult, WorkTaskState,
     WorkVerification, WorkVerificationStatus,
 };
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Backstop between looks when no controller publishes anything.
 const POLL: Duration = Duration::from_millis(500);
+/// How often a waiting claim or done re-reads the controller's status file.
+const STATUS_POLL: Duration = Duration::from_millis(25);
 /// Longest a claim waits for the worktree to catch up after acceptance.
 const FRESH_WORKTREE_WAIT: Duration = Duration::from_secs(30);
 
@@ -74,16 +80,76 @@ pub fn claim_covered(work: &WorkStatusResult, agent: &str, paths: &[String]) -> 
     })
 }
 
+/// Other agents' live proposals whose scope overlaps `paths`.
+fn holders<'a>(
+    work: &'a WorkStatusResult,
+    agent: &'a str,
+    paths: &'a [String],
+) -> impl Iterator<Item = (&'a str, &'a WorkProposalStatus)> {
+    proposals(work).filter(move |(_, proposal)| {
+        proposal.agent != agent
+            && is_live(proposal)
+            && overlaps(paths, &proposal.accepted_scope.paths)
+    })
+}
+
 /// Other agents' live scopes that overlap `paths`, as `agent (task)`.
 fn blockers(work: &WorkStatusResult, agent: &str, paths: &[String]) -> Vec<String> {
-    proposals(work)
-        .filter(|(_, proposal)| {
-            proposal.agent != agent
-                && is_live(proposal)
-                && overlaps(paths, &proposal.accepted_scope.paths)
-        })
+    holders(work, agent, paths)
         .map(|(task, proposal)| format!("{} ({task})", proposal.agent))
         .collect()
+}
+
+fn pending_claims<'a>(
+    work: &'a WorkStatusResult,
+    agent: &'a str,
+) -> impl Iterator<Item = &'a [String]> {
+    proposals(work)
+        .filter(move |(_, proposal)| {
+            proposal.agent == agent && proposal.state == WorkTaskState::Proposed
+        })
+        .map(|(_, proposal)| proposal.accepted_scope.paths.as_slice())
+}
+
+/// Everyone `agent` waits for when it asks for `paths`: the holders, then
+/// whoever their own pending claims wait for. Contains `agent` on a cycle.
+fn waits_for<'a>(
+    work: &'a WorkStatusResult,
+    agent: &'a str,
+    paths: &'a [String],
+) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::new();
+    let mut next = vec![(agent, paths)];
+    while let Some((waiter, wanted)) = next.pop() {
+        for (_, holder) in holders(work, waiter, wanted) {
+            let name = holder.agent.as_str();
+            if found.insert(name) && name != agent {
+                next.extend(pending_claims(work, name).map(|paths| (name, paths)));
+            }
+        }
+    }
+    found
+}
+
+/// The other agents in a wait cycle that `agent`, waiting for `paths`, has to
+/// break; `None` when there is no cycle or another member breaks it. Everyone
+/// in a cycle reads the same projection and the member whose name sorts last
+/// backs off, so exactly one does.
+#[must_use]
+pub fn claim_deadlock<'a>(
+    work: &'a WorkStatusResult,
+    agent: &'a str,
+    paths: &'a [String],
+) -> Option<Vec<&'a str>> {
+    let cycle: Vec<&str> = waits_for(work, agent, paths)
+        .into_iter()
+        .filter(|other| {
+            *other != agent
+                && pending_claims(work, other)
+                    .any(|wanted| waits_for(work, other, wanted).contains(agent))
+        })
+        .collect();
+    (cycle.last()? < &agent).then_some(cycle)
 }
 
 /// Proposals `coordinator` may accept now: addressed to it, and
@@ -148,12 +214,34 @@ async fn observe(ctx: &SyncCtx<'_>) -> Result<WorkStatusResult> {
     work_status(ctx, WorkStatusInput::default()).await
 }
 
+fn read_status(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}
+
+/// Waits until the agent's controller publishes a status other than `seen`,
+/// for at most `window`. The controller already long-polls the hub head, so a
+/// decision or a landed edit shows up here without a second head waiter. Read
+/// `seen` before looking for what is awaited.
+async fn status_change(path: &Path, seen: Option<&[u8]>, window: Duration) {
+    let until = Instant::now() + window;
+    while Instant::now() < until {
+        tokio::time::sleep(STATUS_POLL).await;
+        if read_status(path).as_deref() != seen {
+            return;
+        }
+    }
+}
+
 /// Waits (bounded) until a live agent's worktree reflects the current hub
 /// head, so an accepted claim never edits a stale copy. Agents without a
 /// live controller return immediately.
 async fn wait_for_fresh_worktree(ctx: &SyncCtx<'_>, agent: &str, deadline: Instant) {
     let deadline = deadline.min(Instant::now() + FRESH_WORKTREE_WAIT);
+    let Ok(status) = continuous_status_path(ctx.base, agent) else {
+        return;
+    };
     while Instant::now() < deadline {
+        let seen = read_status(&status);
         let Ok(Some(live)) = live_continuous_status(ctx.base, agent) else {
             return;
         };
@@ -166,13 +254,15 @@ async fn wait_for_fresh_worktree(ctx: &SyncCtx<'_>, agent: &str, deadline: Insta
         {
             return;
         }
-        tokio::time::sleep(POLL).await;
+        status_change(&status, seen.as_deref(), POLL).await;
     }
 }
 
 /// Claims `paths` for `agent`: returns at once when already covered,
 /// otherwise proposes (or reuses an identical pending proposal) and waits
-/// for the coordinator's decision.
+/// for the coordinator's decision. When agents wait for each other's scope,
+/// one of them returns `Deadlocked` at once with what to do; its proposal
+/// stays queued and nothing it holds is released here.
 ///
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
@@ -238,7 +328,9 @@ pub async fn claim_scope(
             (task_id, sent.message_id)
         }
     };
+    let status = continuous_status_path(ctx.base, agent)?;
     loop {
+        let seen = read_status(&status);
         let work = observe(ctx).await?;
         let state = proposals(&work)
             .find(|(_, proposal)| proposal.intent_message_id == intent)
@@ -253,10 +345,25 @@ pub async fn claim_scope(
                     None,
                 ));
             }
-            Some((WorkTaskState::Proposed, _)) | None if Instant::now() < deadline => {
-                tokio::time::sleep(POLL).await;
-            }
             Some((WorkTaskState::Proposed, _)) | None => {
+                if let Some(cycle) = claim_deadlock(&work, agent, &paths) {
+                    let reason = format!(
+                        "you and {} hold scope the other waits for, so waiting cannot help: run \
+                         `feanorfs agent done --for {agent}` to land and release what you hold, \
+                         then claim every path you still need in one call",
+                        cycle.join(", ")
+                    );
+                    return Ok(result(
+                        ClaimOutcome::Deadlocked,
+                        Some(&task_id),
+                        Some(&intent),
+                        Some(reason),
+                    ));
+                }
+                if Instant::now() < deadline {
+                    status_change(&status, seen.as_deref(), POLL).await;
+                    continue;
+                }
                 let held = blockers(&work, agent, &paths);
                 let reason = if held.is_empty() {
                     "no coordinator decision yet (is `feanorfs agent coordinate` running?)"
@@ -287,7 +394,9 @@ pub async fn claim_scope(
 /// snapshot to record as inspected: the live settled snapshot, or the hub
 /// head for an agent without a live controller.
 async fn landed_snapshot(ctx: &SyncCtx<'_>, agent: &str, deadline: Instant) -> Result<String> {
+    let status = continuous_status_path(ctx.base, agent)?;
     loop {
+        let seen = read_status(&status);
         match live_continuous_status(ctx.base, agent)? {
             None => {
                 return ctx
@@ -304,24 +413,27 @@ async fn landed_snapshot(ctx: &SyncCtx<'_>, agent: &str, deadline: Instant) -> R
                         attention.detail
                     );
                 }
-                let unlanded = crate::agent::check_agent(
-                    ctx.base,
-                    ctx.db,
-                    ctx.api,
-                    ctx.workspace_id(),
-                    agent,
-                    ctx.password(),
-                )
-                .await
-                .map(|check| !check.our_changes.is_empty())
-                .unwrap_or(true);
                 // An idle controller, or one that stopped after its final flush.
                 let quiet = live.phase == ContinuousPhase::Idle
                     || (!live.active && live.phase == ContinuousPhase::Stopping);
-                if let (false, true, false, Some(snapshot)) =
-                    (unlanded, quiet, live.pending_local, live.settled_snapshot)
+                // The diff is the costly look: take it only once the
+                // controller reports nothing left to do.
+                if let (true, false, Some(snapshot)) =
+                    (quiet, live.pending_local, live.settled_snapshot)
                 {
-                    return Ok(snapshot);
+                    let landed = crate::agent::check_agent(
+                        ctx.base,
+                        ctx.db,
+                        ctx.api,
+                        ctx.workspace_id(),
+                        agent,
+                        ctx.password(),
+                    )
+                    .await
+                    .is_ok_and(|check| check.our_changes.is_empty());
+                    if landed {
+                        return Ok(snapshot);
+                    }
                 }
             }
         }
@@ -329,7 +441,7 @@ async fn landed_snapshot(ctx: &SyncCtx<'_>, agent: &str, deadline: Instant) -> R
             Instant::now() < deadline,
             "edits have not landed yet; finish again shortly"
         );
-        tokio::time::sleep(POLL).await;
+        status_change(&status, seen.as_deref(), POLL).await;
     }
 }
 
@@ -542,6 +654,73 @@ mod tests {
             auto_decisions(&busy, "human"),
             (vec![], vec!["b".repeat(64)])
         );
+    }
+
+    #[test]
+    fn exactly_one_agent_breaks_a_wait_cycle() {
+        use WorkTaskState::{Accepted, Proposed};
+        let paths = |p: &[&str]| p.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let (a, b, c) = (paths(&["a.txt"]), paths(&["b.txt"]), paths(&["c.txt"]));
+
+        // Opposite order: whoever looks, the same one backs off.
+        let mut tasks = vec![
+            ("1", proposal("linux", Accepted, &["a.txt"], '1')),
+            ("2", proposal("mac", Accepted, &["b.txt"], '2')),
+            ("3", proposal("linux", Proposed, &["b.txt"], '3')),
+            ("4", proposal("mac", Proposed, &["a.txt"], '4')),
+        ];
+        let opposite = work(tasks.clone());
+        assert_eq!(claim_deadlock(&opposite, "mac", &a), Some(vec!["linux"]));
+        assert_eq!(claim_deadlock(&opposite, "linux", &b), None);
+        tasks.reverse();
+        let reordered = work(tasks.clone());
+        assert_eq!(claim_deadlock(&reordered, "mac", &a), Some(vec!["linux"]));
+        assert_eq!(claim_deadlock(&reordered, "linux", &b), None);
+
+        // Once it released its scope, its queued claim is plain waiting.
+        tasks.retain(|(task, _)| *task != "2");
+        let released = work(tasks);
+        assert_eq!(claim_deadlock(&released, "mac", &a), None);
+        assert_eq!(claim_deadlock(&released, "linux", &b), None);
+
+        // Three in a ring, and an outsider that only waits behind them.
+        let ring = work(vec![
+            ("1", proposal("ci", Accepted, &["a.txt"], '1')),
+            ("2", proposal("linux", Accepted, &["b.txt"], '2')),
+            ("3", proposal("mac", Accepted, &["c.txt"], '3')),
+            ("4", proposal("ci", Proposed, &["b.txt"], '4')),
+            ("5", proposal("linux", Proposed, &["c.txt"], '5')),
+            ("6", proposal("mac", Proposed, &["a.txt"], '6')),
+            ("7", proposal("windows", Accepted, &["d.txt"], '7')),
+            ("8", proposal("windows", Proposed, &["a.txt"], '8')),
+        ]);
+        assert_eq!(claim_deadlock(&ring, "mac", &a), Some(vec!["ci", "linux"]));
+        assert_eq!(claim_deadlock(&ring, "ci", &b), None);
+        assert_eq!(claim_deadlock(&ring, "linux", &c), None);
+        assert_eq!(claim_deadlock(&ring, "windows", &a), None);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_claim_wakes_on_the_next_status_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("continuous-status.json");
+        std::fs::write(&path, "before").unwrap();
+        let seen = read_status(&path);
+        // A window no test waits out: only the publication can end this wait.
+        let mut woken = std::pin::pin!(status_change(
+            &path,
+            seen.as_deref(),
+            Duration::from_secs(600)
+        ));
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut woken).await;
+        assert!(early.is_err(), "an unchanged status keeps waiting");
+        std::fs::write(&path, "after").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), woken)
+            .await
+            .expect("woken by the publication");
+        // Without a publication the window bounds the wait.
+        let seen = read_status(&path);
+        status_change(&path, seen.as_deref(), Duration::from_millis(50)).await;
     }
 
     #[test]

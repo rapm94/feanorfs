@@ -9,6 +9,7 @@ use super::clean_agent_with_runner_guard;
 use super::diff::{build_land_candidate, compute_agent_diff};
 use super::proposal::write_proposal_if_clean;
 use super::runner::RunnerOperationGuard;
+use super::scope::filter_diff_by_scope;
 use crate::api::ApiClient;
 use crate::conflict_artifacts::{enrich_conflict_edit, enrich_conflict_edit_preview};
 use crate::conflicts::{
@@ -63,21 +64,7 @@ pub(super) async fn land_agent_with_ctx(
     }
     let snapshots = SnapshotEngine::new(ctx);
     let agent_base = snapshots.read_agent_base(name).await?;
-    // Canonical accepted-scope path entries (sorted, unique) that publication
-    // re-applies on every CAS-retry recompute, so no retry path can publish
-    // an unfiltered diff.
-    let scope_paths = scope
-        .map(|scope| {
-            let mut entries = scope.paths.clone();
-            entries.sort();
-            entries.dedup();
-            entries
-        })
-        .unwrap_or_default();
-    let mut diff = compute_agent_diff(ctx, name).await?;
-    if let Some(scope) = scope {
-        diff = super::scope::filter_diff_by_scope(diff, scope);
-    }
+    let mut diff = filter_diff_by_scope(compute_agent_diff(ctx, name).await?, scope);
     let initial = build_land_candidate(&snapshots, &diff).await?;
     let current_snapshot = snapshots.load_snapshot(&diff.current_head).await?;
     let current_root = current_snapshot.root.clone();
@@ -101,10 +88,7 @@ pub(super) async fn land_agent_with_ctx(
                 blocked.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
-        diff = compute_agent_diff(ctx, name).await?;
-        if let Some(scope) = scope {
-            diff = super::scope::filter_diff_by_scope(diff, scope);
-        }
+        diff = filter_diff_by_scope(compute_agent_diff(ctx, name).await?, scope);
     }
     let agent_path = agent_dir(ctx.base, name)?;
     let gate_local = if let Some(previous_head) = recovery_gate_head.as_deref() {
@@ -170,7 +154,7 @@ pub(super) async fn land_agent_with_ctx(
             name,
             agent_base: &agent_base,
             agent_path: &agent_path,
-            scope_paths,
+            scope,
         },
         diff,
     )
@@ -224,52 +208,57 @@ pub(super) async fn land_agent_with_ctx(
             .await?
             .conflicts
             .is_empty();
-        let base_snapshot =
-            if diff.their_changes.is_empty() && diff.conflicts.is_empty() && !shared_conflicts {
-                // The committed head exactly describes the agent worktree's new
-                // agreed view, so retain the ordinary fast path.
-                snapshot_id.clone()
-            } else {
-                // The shared head may include disjoint remote paths that are not
-                // in this agent worktree yet. Advancing the agent base straight
-                // to that head would make those absent paths look like agent-local
-                // deletions on the next pass. Record a local-only working-copy
-                // base instead: old base plus the agent changes committed to the
-                // head. Those paths already describe the agent worktree even when
-                // shared-folder materialization was safely diverted. Ordinary
-                // refresh can then see and materialize every still-inbound remote
-                // path.
-                let mut base_state = snapshots.load_state(&agent_base).await?;
-                for change in &diff.our_changes {
-                    if change.deleted {
-                        base_state.files.remove(&change.path);
-                    } else {
-                        base_state.files.insert(change.path.clone(), change.clone());
+        let base_snapshot = if diff.their_changes.is_empty()
+            && diff.conflicts.is_empty()
+            && !diff.conflict_held
+            && !shared_conflicts
+        {
+            // The committed head exactly describes the agent worktree's new
+            // agreed view, so retain the ordinary fast path.
+            snapshot_id.clone()
+        } else {
+            // The shared head may include disjoint remote paths that are not
+            // in this agent worktree yet. Advancing the agent base straight
+            // to that head would make those absent paths look like agent-local
+            // deletions on the next pass. Record a local-only working-copy
+            // base instead: old base plus the agent changes committed to the
+            // head. Those paths already describe the agent worktree even when
+            // shared-folder materialization was safely diverted. Ordinary
+            // refresh can then see and materialize every still-inbound remote
+            // path, and a conflict outside the scope stays a conflict: against
+            // the head, the agent's side would read as a fresh edit and
+            // replace the remote one once its path is claimed.
+            let mut base_state = snapshots.load_state(&agent_base).await?;
+            for change in &diff.our_changes {
+                if change.deleted {
+                    base_state.files.remove(&change.path);
+                } else {
+                    base_state.files.insert(change.path.clone(), change.clone());
+                }
+            }
+            // The local conflict leg was published too. Remember exactly
+            // those bytes so a later explicit resolution is an inbound
+            // change, while edits made after this land remain local edits.
+            for (conflict, _) in &diff.conflicts {
+                match conflict.ours.as_ref().filter(|file| !file.deleted) {
+                    Some(file) => {
+                        base_state.files.insert(conflict.path.clone(), file.clone());
+                    }
+                    None => {
+                        base_state.files.remove(&conflict.path);
                     }
                 }
-                // The local conflict leg was published too. Remember exactly
-                // those bytes so a later explicit resolution is an inbound
-                // change, while edits made after this land remain local edits.
-                for (conflict, _) in &diff.conflicts {
-                    match conflict.ours.as_ref().filter(|file| !file.deleted) {
-                        Some(file) => {
-                            base_state.files.insert(conflict.path.clone(), file.clone());
-                        }
-                        None => {
-                            base_state.files.remove(&conflict.path);
-                        }
-                    }
-                }
-                snapshots
-                    .write_local(crate::snapshot::SnapshotInput {
-                        files: &base_state.files,
-                        conflicts: &base_state.conflicts,
-                        parents: vec![agent_base.clone()],
-                        author: name,
-                        message: Some("post-land working-copy base".to_string()),
-                    })
-                    .await?
-            };
+            }
+            snapshots
+                .write_local(crate::snapshot::SnapshotInput {
+                    files: &base_state.files,
+                    conflicts: &base_state.conflicts,
+                    parents: vec![agent_base.clone()],
+                    author: name,
+                    message: Some("post-land working-copy base".to_string()),
+                })
+                .await?
+        };
         snapshots.write_agent_base(name, &base_snapshot).await?;
     }
     let message = if landed.is_empty() && conflicts.is_empty() {

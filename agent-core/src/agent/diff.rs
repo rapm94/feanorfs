@@ -14,6 +14,9 @@ pub(super) struct AgentDiff {
     pub(super) their_changes: Vec<FileState>,
     pub(super) conflicts: Vec<(ConcurrentEdit, ConflictKind)>,
     pub(super) conflict_risk: Vec<String>,
+    /// The scope filter kept a conflict out of this land: the shared head holds
+    /// a remote version of that path the agent has not seen.
+    pub(super) conflict_held: bool,
 }
 
 pub(super) struct LandCandidate {
@@ -210,5 +213,6 @@ pub(super) async fn compute_agent_diff(ctx: &SyncCtx<'_>, name: &str) -> Result<
         their_changes,
         conflicts,
         conflict_risk,
+        conflict_held: false,
     })
 }

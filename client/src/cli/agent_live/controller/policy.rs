@@ -111,6 +111,50 @@ pub fn revalidate_pinned_generation(
     Ok(())
 }
 
+/// Scope an interactive agent may land under: the paths of every task it
+/// holds, as `claim_covered` grants them. Within one task the newest accepted
+/// generation wins, so an amendment can still narrow it. Also returns the
+/// newest task and proposal, which name a scope-change request.
+pub fn held_scope<'a>(
+    projection: &'a feanorfs_common::WorkStatusResult,
+    agent: &str,
+) -> Option<(
+    &'a str,
+    &'a feanorfs_common::WorkProposalStatus,
+    feanorfs_common::WorkScope,
+)> {
+    let generation = |proposal: &'a feanorfs_common::WorkProposalStatus| {
+        (
+            proposal.sequence,
+            std::cmp::Reverse(proposal.intent_message_id.as_str()),
+        )
+    };
+    let held: Vec<_> = projection
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            task.proposals
+                .iter()
+                .filter(|proposal| {
+                    proposal.agent == agent && proposal.state == WorkTaskState::Accepted
+                })
+                .max_by_key(|proposal| generation(proposal))
+                .map(|proposal| (task.task_id.as_str(), proposal))
+        })
+        .collect();
+    let &(task_id, newest) = held
+        .iter()
+        .max_by_key(|(_, proposal)| generation(proposal))?;
+    let mut scope = newest.accepted_scope.clone();
+    scope.paths = held
+        .iter()
+        .flat_map(|(_, proposal)| proposal.accepted_scope.paths.iter().cloned())
+        .collect();
+    scope.paths.sort();
+    scope.paths.dedup();
+    Some((task_id, newest, scope))
+}
+
 impl ControllerCore {
     /// Resolves the accepted-work guard for the next automatic land.
     ///
@@ -121,8 +165,8 @@ impl ControllerCore {
     /// generation, an incomplete projection, or an unknown send outcome
     /// refuses the land fail-closed. When the runner is enforced but has no
     /// active accepted work, automatic publication is skipped entirely.
-    /// Interactive controllers guard with the latest accepted intent for the
-    /// agent; without one, legacy all-path behavior is preserved.
+    /// Interactive controllers guard with every scope the agent holds (see
+    /// [`held_scope`]); without one, legacy all-path behavior is preserved.
     pub(super) async fn land_guard(&mut self) -> Option<LandGuard> {
         match &self.owner {
             Owner::Runner(ownership) => {
@@ -213,8 +257,8 @@ impl ControllerCore {
         revalidate_pinned_generation(&projection, descriptor)
     }
 
-    /// Latest accepted nonterminal intent for the agent, resolved through the
-    /// reducer projection (interactive guard source).
+    /// Accepted nonterminal scope of the agent, resolved through the reducer
+    /// projection (interactive guard source).
     async fn latest_accepted_guard(&mut self) -> anyhow::Result<LandGuard> {
         let ctx = self.sync_ctx();
         let projection =
@@ -228,28 +272,12 @@ impl ControllerCore {
                     .to_string(),
             });
         }
-        let mut best: Option<(String, &feanorfs_common::WorkProposalStatus)> = None;
-        for task in &projection.tasks {
-            for proposal in &task.proposals {
-                if proposal.agent != self.agent || proposal.state != WorkTaskState::Accepted {
-                    continue;
-                }
-                let is_better = best.as_ref().is_none_or(|(_, current)| {
-                    proposal.sequence > current.sequence
-                        || (proposal.sequence == current.sequence
-                            && proposal.intent_message_id < current.intent_message_id)
-                });
-                if is_better {
-                    best = Some((task.task_id.clone(), proposal));
-                }
-            }
-        }
-        let Some((task_id, proposal)) = best else {
+        let Some((task_id, proposal, scope)) = held_scope(&projection, &self.agent) else {
             return Ok(LandGuard::AllPath);
         };
         Ok(LandGuard::Scoped {
-            scope: proposal.accepted_scope.clone(),
-            task_id,
+            scope,
+            task_id: task_id.to_string(),
             intent_message_id: proposal.intent_message_id.clone(),
             coordinator: proposal.coordinator.clone(),
         })

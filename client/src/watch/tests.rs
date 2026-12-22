@@ -46,13 +46,90 @@ impl WatchRegistrar for FakeRegistrar {
     }
 }
 
-#[test]
-fn watcher_rechecks_pause_after_acquiring_sync_lock() {
+#[tokio::test]
+async fn watcher_waits_for_the_sync_lock_then_rechecks_pause() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("ws");
     std::fs::create_dir_all(&base).unwrap();
+    let held = feanorfs_agent_core::lock::SyncLock::acquire(&base).unwrap();
+    let mut guard = std::pin::pin!(acquire_watcher_sync_guard(&base));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut guard).await;
+    assert!(early.is_err(), "another pass is waited for, not failed");
     crate::tray_state::set_paused(&base, true).unwrap();
-    assert!(acquire_watcher_sync_guard(&base).unwrap().is_none());
+    drop(held);
+    assert!(guard.await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_pass_releases_the_sync_lock_before_publishing_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
+    std::fs::write(base.join("file.txt"), "content").unwrap();
+    // A live agent makes publication take the runner lifecycle lock. Holding
+    // it here keeps publication from finishing.
+    let worktree = feanorfs_agent_core::agent_dir(&base, "worker").unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(worktree.parent().unwrap().join("state")).unwrap();
+    let status = feanorfs_agent_core::build_status(
+        "worker",
+        true,
+        feanorfs_common::ContinuousPhase::Idle,
+        None,
+        None,
+        None,
+        false,
+        0,
+        None,
+        Some(std::process::id()),
+        None,
+    );
+    feanorfs_agent_core::write_continuous_status(&base, "worker", &status).unwrap();
+    let agents = worktree.parent().unwrap().parent().unwrap();
+    let lifecycle = std::fs::File::create(agents.join("runner-configure.lock")).unwrap();
+    lifecycle.lock().unwrap();
+
+    let hub = feanorfs_agent_core::LocalHub::open(hub_dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    let api = feanorfs_agent_core::ApiClient::local(hub.clone(), None);
+    let workspace = base.clone();
+    let pass = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let api = feanorfs_agent_core::ApiClient::local(hub, None);
+            let db = crate::open_client_db(&workspace).await.unwrap();
+            let mut observer = feanorfs_agent_core::HeadObserver::new(&api, "publish-test");
+            let password = "e".repeat(64);
+            super::sync_once(
+                &api,
+                &db,
+                &workspace,
+                "publish-test",
+                Some(&password),
+                "test pass",
+                false,
+                false,
+                None,
+                &mut observer,
+                &mut None,
+            )
+            .await
+        })
+    });
+
+    // Once the pass has published its head, only status publication is left.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while api.get_head("publish-test").await.unwrap().is_none()
+            || feanorfs_agent_core::lock::SyncLock::acquire(&base).is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the sync lock is free while status publication is blocked");
+    assert!(!pass.is_finished(), "publication is still waiting");
+    drop(lifecycle);
+    assert!(pass.join().unwrap().unwrap());
 }
 
 #[test]

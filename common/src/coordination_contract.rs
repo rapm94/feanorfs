@@ -343,6 +343,10 @@ pub enum ClaimOutcome {
     Accepted,
     /// Still waiting for a decision when the wait expired.
     Pending,
+    /// The claimant and other agents wait for each other's scope, and the
+    /// claimant is the one to back off: finish what it holds, then claim
+    /// again. The proposal stays queued and nothing was released.
+    Deadlocked,
     Rejected,
 }
 
@@ -356,7 +360,8 @@ pub struct ClaimResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_message_id: Option<String>,
     pub paths: Vec<String>,
-    /// Why a pending or rejected claim did not succeed, when known.
+    /// Why a pending, deadlocked, or rejected claim did not succeed, when
+    /// known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

@@ -2620,7 +2620,7 @@ async fn scope_guard_defers_out_of_scope_work_and_publishes_one_request() {
 
     let temp = tempfile::tempdir().unwrap();
     let record_path = temp.path().join("invocations.ndjson");
-    let child = spawn_worker(&fixture, "publish_result", &record_path, None);
+    let child = spawn_worker(&fixture, "hang", &record_path, None);
     let records = wait_for_records(&record_path, 1).await;
     assert_eq!(records[0].invocation.message.message_id, intent);
     assert_eq!(
@@ -2680,6 +2680,45 @@ async fn scope_guard_defers_out_of_scope_work_and_publishes_one_request() {
     assert_eq!(
         fixture.store().status().unwrap().scope_mode,
         RunnerScopeMode::Enforced
+    );
+    stop_worker(&fixture, child).await;
+}
+
+/// A held change must not stall the turn: the controller once ignored the
+/// runner's final flush, so the turn hung until it was killed as ambiguous.
+#[tokio::test]
+async fn a_held_change_ends_the_runner_turn_as_blocked() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_scoped(RunnerScopeMode::Enforced).await;
+    let intent = work_propose(&fixture, "held-turn", 1, &["src/**"], Some(AGENT)).await;
+    work_decide_accept(&fixture, &intent).await;
+    work_status(&fixture).await;
+    std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let record_path = temp.path().join("invocations.ndjson");
+    let child = spawn_worker(&fixture, "publish_result", &record_path, None);
+    wait_for_records(&record_path, 1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(runner_state_path(&fixture)).unwrap()).unwrap();
+        let runtime = &state["runtime"];
+        if runtime["last_terminal"]["kind"] == "blocked" {
+            assert!(runtime["active"].is_null(), "{runtime}");
+            assert!(runtime["attention"].is_null(), "{runtime}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn never ended: {runtime}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(workspace_bytes(&fixture, "out.txt"), None);
+    assert_eq!(
+        worktree_bytes(&fixture, "out.txt").as_deref(),
+        Some(&b"out"[..])
     );
     stop_worker(&fixture, child).await;
 }
@@ -3003,6 +3042,45 @@ async fn scoped_land_reapplies_scope_filter_after_cas_conflict_retry() {
     );
 }
 
+/// A scoped land must not swallow a conflict outside its scope: once the path
+/// is claimed it surfaces, and the remote edit is never replaced.
+#[tokio::test]
+async fn a_conflict_outside_the_scope_survives_a_scoped_land() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_scoped(RunnerScopeMode::Enforced).await;
+    let scope = |paths: &[&str]| feanorfs_common::WorkScope {
+        paths: paths.iter().map(ToString::to_string).collect(),
+        concerns: vec!["task behavior".to_string()],
+        dependencies: vec![],
+    };
+    std::fs::write(agent_worktree(&fixture).join("seed.txt"), b"agent").unwrap();
+    std::fs::write(agent_worktree(&fixture).join("in.txt"), b"in").unwrap();
+    write_workspace_file(fixture.root(), "seed.txt", b"remote").await;
+
+    let landed = guarded_scoped_land(&fixture, &scope(&["in.txt"])).await;
+    assert!(landed.conflicts.is_empty(), "nothing in scope conflicts");
+    assert_eq!(
+        workspace_bytes(&fixture, "in.txt").as_deref(),
+        Some(&b"in"[..])
+    );
+
+    let claimed = scope(&["in.txt", "seed.txt"]);
+    let partition = feanorfs_agent_core::partition_agent_scope(&fixture.ctx(), AGENT, &claimed)
+        .await
+        .unwrap();
+    assert_eq!(
+        partition.in_scope_changes, 1,
+        "a claimed conflict is work to land, so that landing surfaces it"
+    );
+    let landed = guarded_scoped_land(&fixture, &claimed).await;
+    assert_eq!(landed.conflicts.len(), 1, "{landed:?}");
+    assert_eq!(
+        workspace_bytes(&fixture, "seed.txt").as_deref(),
+        Some(&b"remote"[..]),
+        "the remote edit stays in the shared folder"
+    );
+}
+
 #[tokio::test]
 async fn scoped_land_keeps_mixed_in_and_out_of_scope_operations_partitioned() {
     let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
@@ -3134,9 +3212,14 @@ async fn scoped_land_keeps_mixed_in_and_out_of_scope_operations_partitioned() {
 /// controller stays live across coordinator transitions.
 #[cfg(unix)]
 fn spawn_interactive_sleep(fixture: &RunnerFixture) -> TestChild {
+    spawn_interactive_shell(fixture, "sleep 30")
+}
+
+#[cfg(unix)]
+fn spawn_interactive_shell(fixture: &RunnerFixture, script: &str) -> TestChild {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_feanorfs"));
     command
-        .args(["agent", "run", AGENT, "--", "sh", "-c", "sleep 30"])
+        .args(["agent", "run", AGENT, "--", "sh", "-c", script])
         .current_dir(fixture.root())
         .kill_on_drop(true)
         .stdout(Stdio::piped())
@@ -3146,6 +3229,144 @@ fn spawn_interactive_sleep(fixture: &RunnerFixture) -> TestChild {
         command.as_std_mut().process_group(0);
     }
     TestChild::new(command.spawn().unwrap())
+}
+
+/// Two separate claims by one agent (one claim per file, as write hooks make)
+/// guard the land together, exactly as `agent claim` grants them.
+#[tokio::test]
+async fn separate_claims_of_one_agent_land_together() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    for (task, path) in [("claim-a", "a.txt"), ("claim-b", "b.txt")] {
+        let intent = work_propose(&fixture, task, 1, &[path], None).await;
+        work_decide_accept(&fixture, &intent).await;
+        std::fs::write(agent_worktree(&fixture).join(path), path).unwrap();
+    }
+    let output = spawn_interactive_run(&fixture)
+        .wait_with_output_bounded(Duration::from_secs(60))
+        .await
+        .expect("agent run exits after landing both claims");
+    assert!(output.status.success());
+    for path in ["a.txt", "b.txt"] {
+        assert_eq!(
+            workspace_bytes(&fixture, path).as_deref(),
+            Some(path.as_bytes()),
+            "agent run stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A change held outside the accepted scope must not keep `agent run` from
+/// seeing SIGTERM (it once answered only to SIGKILL).
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_stops_an_interactive_run_with_a_held_change() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let intent = work_propose(&fixture, "held", 1, &["src/**"], None).await;
+    work_decide_accept(&fixture, &intent).await;
+    std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+
+    let child = spawn_interactive_sleep(&fixture);
+    wait_for_scope_change_count(&fixture, &intent, 1).await;
+    // SAFETY: signals the live child this test owns.
+    unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let output = child
+        .wait_with_output_bounded(Duration::from_secs(15))
+        .await
+        .expect("a held change must not block SIGTERM");
+    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(workspace_bytes(&fixture, "out.txt"), None);
+    assert_eq!(
+        worktree_bytes(&fixture, "out.txt").as_deref(),
+        Some(&b"out"[..]),
+        "the held change stays in the agent worktree"
+    );
+}
+
+/// Heads that keep arriving from another machine keep the controller busy; it
+/// must still answer SIGTERM.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_stops_an_interactive_run_while_new_heads_keep_arriving() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let intent = work_propose(&fixture, "held", 1, &["src/**"], None).await;
+    work_decide_accept(&fixture, &intent).await;
+    std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+    let other = spawn_test_client_with_server(&fixture._server).await;
+    let mut config = load_config(other.workspace.path()).unwrap();
+    config.format_version = 3;
+    save_config(other.workspace.path(), &config).unwrap();
+    let published = std::cell::Cell::new(0_u32);
+    let churn = async {
+        let mut turn = 0_u32;
+        loop {
+            turn += 1;
+            let content = turn.to_string();
+            write_workspace_file(other.workspace.path(), "churn.txt", content.as_bytes()).await;
+            // A pass may lose the head race to the controller; the next one
+            // publishes instead.
+            let pass = feanorfs_client::commands::do_sync(
+                &fixture._server.api,
+                &other.db,
+                other.workspace.path(),
+                WORKSPACE_ID,
+                Some(TEST_PASSWORD),
+                false,
+            )
+            .await;
+            published.set(published.get() + u32::from(pass.is_ok()));
+        }
+    };
+
+    let child = spawn_interactive_sleep(&fixture);
+    let stopped = async {
+        wait_for_scope_change_count(&fixture, &intent, 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // SAFETY: signals the live child this test owns.
+        unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+        child
+            .wait_with_output_bounded(Duration::from_secs(20))
+            .await
+            .expect("new heads must not block SIGTERM")
+    };
+    let output = tokio::select! {
+        () = churn => unreachable!("the churn never ends"),
+        output = stopped => output,
+    };
+    assert!(published.get() > 5, "other heads really kept arriving");
+    assert_eq!(output.status.code(), Some(143));
+}
+
+/// The command writes and exits at once, before the controller has seen the
+/// write; the claim for it is accepted only afterwards.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_change_written_just_before_exit_waits_for_its_claim() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let first = work_propose(&fixture, "first", 1, &["src/**"], None).await;
+    work_decide_accept(&fixture, &first).await;
+    let second = work_propose(&fixture, "second", 1, &["out.txt"], None).await;
+
+    let child = spawn_interactive_shell(&fixture, "sleep 1; printf out > out.txt");
+    // The request proves the change was judged and refused.
+    wait_for_scope_change_count(&fixture, &first, 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    work_decide_accept(&fixture, &second).await;
+    let output = child
+        .wait_with_output_bounded(Duration::from_secs(60))
+        .await
+        .expect("agent run exits after the late acceptance");
+    assert!(output.status.success());
+    assert_eq!(
+        workspace_bytes(&fixture, "out.txt").as_deref(),
+        Some(&b"out"[..]),
+        "agent run stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Interactive controller: the latest accepted intent re-guards every cycle,

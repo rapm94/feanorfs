@@ -82,9 +82,8 @@ async fn drain_reports_events_and_waits_for_the_final_quiet_period() {
     );
 }
 
-#[tokio::test]
-async fn retryable_refresh_failure_retains_pending_remote_work() {
-    let base = tempfile::tempdir().unwrap();
+/// An interactive controller for agent `worker` whose hub is unreachable.
+async fn offline_core(base: &tempfile::TempDir) -> ControllerCore {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let unavailable = listener.local_addr().unwrap();
     drop(listener);
@@ -111,7 +110,7 @@ async fn retryable_refresh_failure_retains_pending_remote_work() {
         &config.server_url,
         None,
     ));
-    let mut core = ControllerCore {
+    ControllerCore {
         base: base.path().to_path_buf(),
         agent: "worker".to_string(),
         owner: Owner::Interactive(owner),
@@ -130,13 +129,22 @@ async fn retryable_refresh_failure_retains_pending_remote_work() {
         deferred_count: 0,
         attention: None,
         offline_failures: 0,
+        lock_failures: 0,
         retry_at: None,
+        held: None,
+        holds: 0,
         owner_pid: std::process::id(),
         owner_start_id: None,
         active: true,
         probe_agent_base: None,
         published_scope_change: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn retryable_refresh_failure_retains_pending_remote_work() {
+    let base = tempfile::tempdir().unwrap();
+    let mut core = offline_core(&base).await;
 
     core.do_refresh().await;
 
@@ -223,6 +231,59 @@ fn ephemeral_gate_requires_a_clean_settled_run() {
     let mut child_failed = settled_outcome();
     child_failed.child_exit = Some(1);
     assert!(ephemeral_cleanup_gate(&child_failed).is_err());
+}
+
+#[tokio::test]
+async fn lock_contention_is_retried_soon_without_going_offline() {
+    let base = tempfile::tempdir().unwrap();
+    let mut core = offline_core(&base).await;
+    // Another pass owns the folder; the refresh never reaches the hub.
+    let _other = feanorfs_agent_core::lock::SyncLock::acquire(base.path()).unwrap();
+
+    for attempt in 1..=12 {
+        core.do_refresh().await;
+        assert!(core.pending_remote, "the refresh stays queued");
+        assert_eq!(core.phase, ContinuousPhase::RefreshingRemote, "{attempt}");
+        let due = core.retry_at.expect("a scheduled retry");
+        assert!(due <= tokio::time::Instant::now() + Duration::from_millis(500));
+    }
+
+    // Contention that outlasts the quick retries starts the ordinary backoff
+    // at its first step, not at the step the quick retries counted up to.
+    core.do_refresh().await;
+    assert_eq!(core.phase, ContinuousPhase::Offline);
+    assert_first_backoff_step(&core);
+}
+
+fn assert_first_backoff_step(core: &ControllerCore) {
+    let wait = core.retry_at.unwrap() - tokio::time::Instant::now();
+    assert!(wait > Duration::from_secs(1), "{wait:?}");
+    assert!(wait <= Duration::from_secs(2), "{wait:?}");
+}
+
+#[tokio::test]
+async fn a_successful_probe_does_not_restart_the_quick_lock_retries() {
+    let base = tempfile::tempdir().unwrap();
+    let mut core = offline_core(&base).await;
+    let _other = feanorfs_agent_core::lock::SyncLock::acquire(base.path()).unwrap();
+    let contention = feanorfs_agent_core::lock::SyncLock::acquire(base.path())
+        .err()
+        .expect("the lock is held");
+
+    // Every land probes the hub first, then loses the lock.
+    for _ in 1..=13 {
+        core.apply_probe(feanorfs_agent_core::ContinuousProbe {
+            current_head: core.observed_head.clone(),
+            head_tree: core.observed_tree.clone(),
+            agent_base: None,
+            local_changes: 1,
+            base_is_current: true,
+            conflicts: 0,
+        });
+        core.classify_operation_error(&contention);
+    }
+    assert_eq!(core.phase, ContinuousPhase::Offline);
+    assert_first_backoff_step(&core);
 }
 
 #[tokio::test]
@@ -424,7 +485,7 @@ mod jail_tests {
 
 #[cfg(test)]
 mod pinned_generation_tests {
-    use super::super::controller::{revalidate_pinned_generation, LandRefusal};
+    use super::super::controller::{held_scope, revalidate_pinned_generation, LandRefusal};
     use feanorfs_agent_core::AcceptedWorkDescriptor;
     use feanorfs_common::{
         WorkProposalStatus, WorkScope, WorkStatusResult, WorkTaskState, WorkTaskStatus,
@@ -565,6 +626,48 @@ mod pinned_generation_tests {
         ));
         // The newest generation itself still passes.
         assert!(revalidate_pinned_generation(&projection, &descriptor(b'b', 2)).is_ok());
+    }
+
+    #[test]
+    fn an_agent_lands_under_every_scope_it_holds() {
+        let scoped = |state, sequence, intent, path: &str| {
+            let mut proposal = proposal(state, sequence, intent);
+            proposal.accepted_scope.paths = vec![path.to_string()];
+            proposal
+        };
+        let mut foreign = scoped(WorkTaskState::Accepted, 9, b'f', "foreign.txt");
+        foreign.agent = "other".to_string();
+        let named = |id: &str, proposals| WorkTaskStatus {
+            task_id: id.to_string(),
+            state: WorkTaskState::Accepted,
+            proposals,
+        };
+        let projection = projection(
+            vec![
+                named(
+                    "first",
+                    vec![
+                        // Superseded inside its own task: must not widen the scope.
+                        scoped(WorkTaskState::Accepted, 1, b'a', "wide/**"),
+                        scoped(WorkTaskState::Accepted, 2, b'b', "a.txt"),
+                    ],
+                ),
+                named(
+                    "second",
+                    vec![scoped(WorkTaskState::Accepted, 3, b'c', "b.txt")],
+                ),
+                named(
+                    "finished",
+                    vec![scoped(WorkTaskState::Completed, 4, b'd', "done.txt")],
+                ),
+                named("foreign", vec![foreign]),
+            ],
+            false,
+        );
+        let (task, newest, scope) = held_scope(&projection, "worker").unwrap();
+        assert_eq!((task, newest.sequence), ("second", 3));
+        assert_eq!(scope.paths, ["a.txt", "b.txt"]);
+        assert!(held_scope(&projection, "nobody").is_none());
     }
 
     #[test]

@@ -444,6 +444,8 @@ fn scope_contained_in_declared(accepted: &WorkScope, intent: &WorkIntentProfile)
 /// scope-change request and how many paths are involved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentScopePartition {
+    /// In-scope paths a land would act on, conflicts included: landing is what
+    /// surfaces them.
     pub in_scope_changes: usize,
     pub out_of_scope: Vec<String>,
     /// Exact diff entries for the out-of-scope paths (same authoritative
@@ -470,29 +472,39 @@ pub async fn partition_agent_scope(
         .map(|change| change.path.clone())
         .collect::<Vec<_>>();
     let partition = feanorfs_common::work_contract::partition_scope_paths(&paths, scope);
+    let in_scope_conflicts = diff
+        .conflicts
+        .iter()
+        .filter(|(edit, _)| feanorfs_common::work_contract::scope_covers_path(scope, &edit.path))
+        .count();
     let out_of_scope_changes = diff
         .our_changes
         .into_iter()
         .filter(|change| !feanorfs_common::work_contract::scope_covers_path(scope, &change.path))
         .collect::<Vec<_>>();
     Ok(AgentScopePartition {
-        in_scope_changes: partition.in_scope.len(),
+        in_scope_changes: partition.in_scope.len() + in_scope_conflicts,
         out_of_scope: partition.out_of_scope,
         out_of_scope_changes,
     })
 }
 
-/// Canonical engine-level scope filter over one computed agent diff. Keeps
+/// Canonical engine-level scope filter over one computed agent diff; every
+/// land diff, including each CAS-retry recompute, passes through it. Keeps
 /// only in-scope changes and in-scope conflicts; everything else stays local
-/// and unlanded. The land algorithm itself is not copied here.
-pub(crate) fn filter_diff_by_scope(
+/// and unlanded. Without a scope the diff is unchanged.
+pub(super) fn filter_diff_by_scope(
     mut diff: super::diff::AgentDiff,
-    scope: &WorkScope,
+    scope: Option<&WorkScope>,
 ) -> super::diff::AgentDiff {
-    diff.our_changes
-        .retain(|change| feanorfs_common::work_contract::scope_covers_path(scope, &change.path));
-    diff.conflicts
-        .retain(|(edit, _)| feanorfs_common::work_contract::scope_covers_path(scope, &edit.path));
+    let Some(scope) = scope else {
+        return diff;
+    };
+    let covers = |path: &str| feanorfs_common::work_contract::scope_covers_path(scope, path);
+    let conflicts = diff.conflicts.len();
+    diff.our_changes.retain(|change| covers(&change.path));
+    diff.conflicts.retain(|(edit, _)| covers(&edit.path));
+    diff.conflict_held = diff.conflicts.len() < conflicts;
     diff
 }
 

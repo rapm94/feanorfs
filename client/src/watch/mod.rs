@@ -48,6 +48,9 @@ const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(500);
 /// a full scan, so this only covers events the operating system dropped.
 const RESCAN_BACKSTOP: Duration = Duration::from_secs(600);
 
+/// How long a pass waits for another one on the same folder.
+const SYNC_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// Watcher sync-retry backoff: base 5 s doubling from the first failure,
 /// 300 s cap. Sequence (failures 0..): 0, 10, 20, 40, 80, 160, 300, 300, ...
 const WATCH_BACKOFF: ExponentialBackoff =
@@ -406,10 +409,13 @@ async fn publish_sync_failure(current_dir: &Path, db: &ClientDb) {
             .await;
 }
 
-fn acquire_watcher_sync_guard(
+async fn acquire_watcher_sync_guard(
     current_dir: &Path,
 ) -> Result<Option<feanorfs_agent_core::lock::SyncLock>> {
-    let guard = feanorfs_agent_core::lock::SyncLock::acquire(current_dir)?;
+    // Agent controllers wake on the same head and hold this lock briefly, so
+    // wait for them: failing at once costs a backoff of 10 s or more.
+    let guard =
+        feanorfs_agent_core::lock::try_acquire_sync_lock(current_dir, SYNC_LOCK_WAIT).await?;
     if is_paused(current_dir) {
         Ok(None)
     } else {
@@ -431,7 +437,7 @@ async fn sync_once(
     head_observer: &mut feanorfs_agent_core::HeadObserver<'_>,
     last_pass: &mut Option<CompletedPass>,
 ) -> Result<bool> {
-    let Some(guard) = acquire_watcher_sync_guard(current_dir)? else {
+    let Some(guard) = acquire_watcher_sync_guard(current_dir).await? else {
         return Ok(false);
     };
     // A pass that fails leaves nothing for an idle window to rely on.
@@ -451,6 +457,10 @@ async fn sync_once(
         &guard,
     )
     .await?;
+    // Publishing needs no sync lock; agent controllers are waiting for it.
+    // The snapshot may briefly show a conflict resolved since; the next pass
+    // corrects it.
+    drop(guard);
     println!(
         "Sync complete. Uploaded {}, Downloaded {} (lazy: {}), Local Deletes {}, Remote Deletes {}.",
         result.uploads,

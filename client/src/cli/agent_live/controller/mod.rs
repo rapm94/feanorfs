@@ -29,7 +29,7 @@ mod state;
 mod watcher;
 
 #[cfg(test)]
-pub(super) use policy::revalidate_pinned_generation;
+pub(super) use policy::{held_scope, revalidate_pinned_generation};
 #[cfg(test)]
 pub(super) use watcher::drain_event_burst;
 
@@ -50,6 +50,15 @@ const LIVE_BACKOFF: ExponentialBackoff =
     ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60))
         .with_growth(BackoffGrowth::DoublesFromFirstFailure)
         .with_reset(BackoffReset::Base);
+/// Lock contention means another pass on this folder is running, usually for
+/// under a second, and a failed acquisition holds nothing: retry after 50 ms
+/// doubling to 500 ms.
+const LOCK_BACKOFF: ExponentialBackoff =
+    ExponentialBackoff::new(Duration::from_millis(25), Duration::from_millis(500))
+        .with_growth(BackoffGrowth::DoublesFromFirstFailure);
+/// Quick retries (about 5 s in all) before contention backs off like any other
+/// transient failure.
+const LOCK_RETRIES: u32 = 12;
 /// Bounded final-reconciliation budget on exit/flush.
 const FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(30);
 
@@ -95,7 +104,17 @@ pub(super) struct ControllerCore {
     pub(super) deferred_count: u32,
     pub(super) attention: Option<ContinuousAttention>,
     pub(super) offline_failures: u32,
+    /// Consecutive sync-lock contentions. Kept apart from `offline_failures`,
+    /// which every successful probe resets: only a finished land or refresh
+    /// proves the lock is free again.
+    pub(super) lock_failures: u32,
     pub(super) retry_at: Option<tokio::time::Instant>,
+    /// The pending local change may not land under the current scope; judge it
+    /// again at this time, or sooner when a file or the hub head changes. The
+    /// timer covers scope a runner binds locally, which changes neither.
+    pub(super) held: Option<tokio::time::Instant>,
+    /// Consecutive holds since a file or the hub head changed; they back off.
+    pub(super) holds: u32,
     pub(super) owner_pid: u32,
     pub(super) owner_start_id: Option<String>,
     pub(super) active: bool,
@@ -304,7 +323,10 @@ pub(super) async fn prepare_controller(
         deferred_count: 0,
         attention: None,
         offline_failures: 0,
+        lock_failures: 0,
         retry_at: None,
+        held: None,
+        holds: 0,
         owner_pid,
         owner_start_id: Some(owner_start_id),
         active: true,
@@ -443,6 +465,11 @@ pub(super) async fn run_controller_loop(
     #[cfg(not(unix))]
     let mut terminate_signal: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(std::future::pending());
+    // One listener for the whole loop: a Ctrl+C during a pass is kept for the
+    // next turn.
+    let mut interrupt_signal = Box::pin(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
 
     loop {
         if let Some(tx) = pending_flush.take() {
@@ -458,48 +485,89 @@ pub(super) async fn run_controller_loop(
         if *shutdown.borrow() {
             break;
         }
-        if core.has_pending_work() && core.attention.is_none() {
-            if let Some(retry_at) = core.retry_at {
-                if tokio::time::Instant::now() < retry_at {
-                    // Offline: retain both local and inbound generations while
-                    // waiting for the retry window, shutdown, new events, or
-                    // an explicit final flush.
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(retry_at) => {}
-                        _ = shutdown.changed() => break,
-                        Some(Control::FlushFinal(tx)) = control_rx.recv() => {
-                            pending_flush = Some(tx);
-                        }
-                        Some(()) = fs_rx.recv() => {
-                            watcher::capture_event_burst(
-                                &mut core,
-                                &mut fs_rx,
-                                &burst_dirty,
-                                true,
-                            ).await;
-                        }
-                    }
-                    continue;
-                }
-                core.retry_at = None;
-            }
-            if core.pending_local {
-                core.do_land().await;
-            } else {
-                core.do_refresh().await;
-            }
-            continue;
-        }
+        let now = tokio::time::Instant::now();
+        let work = core.has_pending_work() && core.attention.is_none();
+        // Offline or waiting for another pass: both generations stay queued,
+        // and the hub is left alone until the retry window ends.
+        let retry_at = core.retry_at.filter(|_| work).unwrap_or(now);
+        let waiting = now < retry_at;
+        let due = work && !waiting && (core.held.is_none() || core.retry_at.is_some());
 
         tokio::select! {
+            // Requests to stop come first: a steady stream of new heads keeps
+            // work due on every turn.
+            biased;
+            _ = shutdown.changed() => break,
+            Some(Control::FlushFinal(tx)) = control_rx.recv() => {
+                pending_flush = Some(tx);
+            }
+            exit = await_child(&mut child), if child.is_some() => {
+                // Child exited: drain the final burst and make one bounded
+                // final reconciliation attempt. A held change first gets a
+                // bounded chance to be accepted; a signal ends that wait.
+                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                core.await_scope(FINAL_FLUSH_BUDGET, async {
+                    tokio::select! {
+                        () = &mut terminate_signal => {}
+                        () = &mut interrupt_signal => {}
+                    }
+                })
+                .await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                outcome.child_exit = Some(match exit {
+                    Some(Ok(status)) => exit_status_code(status),
+                    Some(Err(error)) => {
+                        tracing::warn!(?error, "wait for interactive agent child failed");
+                        1
+                    }
+                    None => 1,
+                });
+                return Ok(outcome);
+            }
+            () = &mut terminate_signal, if child.is_some() => {
+                // SIGTERM must follow the same bounded teardown as Ctrl+C,
+                // including descendants and one final reconciliation pass.
+                if let Some(child) = child.as_deref_mut() {
+                    child.terminate().await;
+                }
+                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                outcome.child_exit = Some(143);
+                return Ok(outcome);
+            }
+            () = &mut interrupt_signal, if child.is_some() => {
+                // The interactive child owns a separate process group/job, so
+                // explicitly terminate the whole tree before final probing.
+                if let Some(child) = child.as_deref_mut() {
+                    child.terminate().await;
+                }
+                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                outcome.child_exit = Some(130);
+                return Ok(outcome);
+            }
+            () = std::future::ready(()), if due => {
+                core.retry_at = None;
+                if core.pending_local {
+                    core.do_land().await;
+                } else {
+                    core.do_refresh().await;
+                }
+            }
+            _ = tokio::time::sleep_until(retry_at), if waiting => {}
+            _ = tokio::time::sleep_until(core.held.unwrap_or(now)), if core.held.is_some() => {
+                core.held = None;
+            }
             Some(()) = fs_rx.recv() => {
                 watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, true).await;
                 core.resume_after_resolution().await;
             }
-            observation = core.observer.observe(HEAD_WAIT_WINDOW) => {
+            observation = core.observer.observe(HEAD_WAIT_WINDOW), if !waiting => {
                 match observation {
                     Ok(observed) => {
                         if observed.changed {
+                            // Any new head may carry an accepted scope.
+                            core.release_hold();
                             generation = generation.saturating_add(1);
                             let _ = generation_tx.send(generation);
                             let Some(head) = observed.head else {
@@ -554,47 +622,6 @@ pub(super) async fn run_controller_loop(
                     Err(error) => core.classify_operation_error(&error),
                 }
                 core.resume_after_resolution().await;
-            }
-            _ = shutdown.changed() => break,
-            Some(Control::FlushFinal(tx)) = control_rx.recv() => {
-                pending_flush = Some(tx);
-            }
-            exit = await_child(&mut child), if child.is_some() => {
-                // Child exited: drain the final burst and make one bounded
-                // final reconciliation attempt.
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
-                outcome.child_exit = Some(match exit {
-                    Some(Ok(status)) => exit_status_code(status),
-                    Some(Err(error)) => {
-                        tracing::warn!(?error, "wait for interactive agent child failed");
-                        1
-                    }
-                    None => 1,
-                });
-                return Ok(outcome);
-            }
-            _ = &mut terminate_signal, if child.is_some() => {
-                // SIGTERM must follow the same bounded teardown as Ctrl+C,
-                // including descendants and one final reconciliation pass.
-                if let Some(child) = child.as_deref_mut() {
-                    child.terminate().await;
-                }
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
-                outcome.child_exit = Some(143);
-                return Ok(outcome);
-            }
-            _ = tokio::signal::ctrl_c(), if child.is_some() => {
-                // The interactive child owns a separate process group/job, so
-                // explicitly terminate the whole tree before final probing.
-                if let Some(child) = child.as_deref_mut() {
-                    child.terminate().await;
-                }
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
-                outcome.child_exit = Some(130);
-                return Ok(outcome);
             }
         }
     }

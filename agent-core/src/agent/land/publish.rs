@@ -1,10 +1,12 @@
 use anyhow::Result;
+use feanorfs_common::WorkScope;
 use std::path::Path;
 #[cfg(debug_assertions)]
 use tokio::fs;
 
 use super::super::diff::{build_land_candidate, compute_agent_diff, AgentDiff};
 use super::super::runtime::open_agent_runtime;
+use super::super::scope::filter_diff_by_scope;
 use crate::crypto::seal;
 use crate::ctx::SyncCtx;
 use crate::snapshot::{SnapshotEngine, SnapshotInput};
@@ -15,33 +17,9 @@ pub(super) struct PublishInput<'a, 'ctx> {
     pub(super) name: &'a str,
     pub(super) agent_base: &'a str,
     pub(super) agent_path: &'a Path,
-    /// Canonical accepted-scope path entries (sorted, unique; empty when the
-    /// land is unscoped). Every CAS-retry recompute re-applies this filter so
-    /// no retry path can publish or materialize an unfiltered diff.
-    pub(super) scope_paths: Vec<String>,
-}
-
-/// Re-applies the accepted-scope filter to a freshly recomputed diff. Uses
-/// the same coverage semantics as `scope::filter_diff_by_scope`
-/// (`scope_covers_path` consults only the scope's path entries), so the
-/// canonical sorted path list is a faithful filter input: only in-scope
-/// changes and in-scope conflicts are kept; everything else stays local and
-/// unlanded.
-fn filter_diff_to_scope(mut diff: AgentDiff, scope_paths: &[String]) -> AgentDiff {
-    if scope_paths.is_empty() {
-        return diff;
-    }
-    diff.our_changes.retain(|change| {
-        scope_paths.iter().any(|entry| {
-            feanorfs_common::work_contract::scope_entry_covers_path(entry, &change.path)
-        })
-    });
-    diff.conflicts.retain(|(edit, _)| {
-        scope_paths
-            .iter()
-            .any(|entry| feanorfs_common::work_contract::scope_entry_covers_path(entry, &edit.path))
-    });
-    diff
+    /// Accepted scope, if the land has one. Every CAS-retry recompute re-applies
+    /// it so no retry path can publish or materialize an unfiltered diff.
+    pub(super) scope: Option<&'a WorkScope>,
 }
 
 pub(super) async fn inject_land_failure(base: &Path, name: &str, point: &str) -> Result<()> {
@@ -184,9 +162,9 @@ pub(super) async fn publish_land(
                 committed_snapshot = Some(diff.current_head.clone());
                 break;
             }
-            diff = filter_diff_to_scope(
+            diff = filter_diff_by_scope(
                 compute_agent_diff(input.ctx, input.name).await?,
-                &input.scope_paths,
+                input.scope,
             );
             continue;
         }
@@ -220,9 +198,9 @@ pub(super) async fn publish_land(
                 break;
             }
             SwapHeadResult::Conflict(Some(_)) => {
-                diff = filter_diff_to_scope(
+                diff = filter_diff_by_scope(
                     compute_agent_diff(input.ctx, input.name).await?,
-                    &input.scope_paths,
+                    input.scope,
                 );
             }
             SwapHeadResult::Conflict(None) => {

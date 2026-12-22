@@ -597,6 +597,55 @@ async fn claim_coordinate_and_done_replace_the_manual_protocol() {
 }
 
 #[tokio::test]
+async fn claims_in_opposite_order_tell_one_agent_to_finish_first() {
+    let fx = fixture("coordination-deadlock").await;
+    let claim = |agent: &str, path: &str, timeout: &str| {
+        let output = fx.cli(&[
+            "--json",
+            "agent",
+            "claim",
+            path,
+            "--for",
+            agent,
+            "--timeout",
+            timeout,
+        ]);
+        let result: feanorfs_common::ClaimResult = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), result)
+    };
+    let coordinate =
+        || -> feanorfs_common::CoordinatePass { fx.json(&["--json", "agent", "coordinate"]) };
+    assert_eq!(claim("linux", "a.txt", "0").0, Some(3));
+    assert_eq!(claim("mac", "b.txt", "0").0, Some(3));
+    assert_eq!(coordinate().accepted.len(), 2);
+
+    // Waiting for a holder that waits for nobody is ordinary.
+    assert_eq!(claim("linux", "b.txt", "0").0, Some(3));
+
+    // This claim closes the cycle: told at once, long before its timeout.
+    let started = std::time::Instant::now();
+    let (code, told) = claim("mac", "a.txt", "300");
+    assert!(started.elapsed() < std::time::Duration::from_secs(120));
+    assert_eq!(code, Some(4));
+    assert_eq!(told.outcome, feanorfs_common::ClaimOutcome::Deadlocked);
+    let reason = told.reason.unwrap();
+    assert!(reason.contains("linux"), "{reason}");
+    assert!(reason.contains("agent done --for mac"), "{reason}");
+
+    // Nothing was released for it, and the other side keeps waiting.
+    let held = claim("mac", "b.txt", "0").1.outcome;
+    assert_eq!(held, feanorfs_common::ClaimOutcome::Covered);
+    assert_eq!(claim("linux", "b.txt", "0").0, Some(3));
+
+    // Doing what the message says unblocks both, in turn.
+    for (done, next, path) in [("mac", "linux", "b.txt"), ("linux", "mac", "a.txt")] {
+        let _: feanorfs_common::DoneResult = fx.json(&["--json", "agent", "done", "--for", done]);
+        assert_eq!(coordinate().accepted.len(), 1);
+        assert_eq!(claim(next, path, "0").0, Some(0), "{next} got {path}");
+    }
+}
+
+#[tokio::test]
 async fn agent_run_finishes_claimed_work_when_its_command_exits_cleanly() {
     let fx = fixture("coordination-run-finish").await;
     let spawned = fx.cli(&["agent", "spawn", "runner"]);
