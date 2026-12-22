@@ -2,7 +2,7 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{check_agent, spawn_agent};
+use feanorfs_client::{check_agent, do_sync, spawn_agent};
 
 use support::{
     agent_path, fail_materialization_at, read_workspace_file, resume_sync, spawn,
@@ -418,6 +418,123 @@ async fn cancelled_activation_recovers_from_its_journal_on_next_sync() {
             .file_name()
             .to_string_lossy()
             .starts_with(".feanorfs-tmp-materialize-")));
+}
+
+/// Stops a sync after its journal says "activating" but before the original is
+/// moved, when that original already equals the download.
+#[cfg(unix)]
+async fn recover_unmoved_original(lazy: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = spawn_test_server().await;
+    let first = spawn_test_client_with_server(&server).await;
+    let second = spawn_test_client_with_server(&server).await;
+    write_workspace_file(first.workspace.path(), "same.sh", b"old").await;
+    for (client, lazy) in [(&first, false), (&second, lazy)] {
+        do_sync(
+            &server.api,
+            &client.db,
+            client.workspace.path(),
+            WORKSPACE_ID,
+            Some(TEST_PASSWORD),
+            lazy,
+        )
+        .await
+        .unwrap();
+    }
+    if lazy {
+        // Every placeholder is empty, so the old one equals the new one.
+        write_workspace_file(first.workspace.path(), "same.sh", b"remote-new").await;
+    } else {
+        tokio::fs::set_permissions(
+            first.workspace.path().join("same.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .await
+        .unwrap();
+    }
+    do_sync(
+        &server.api,
+        &first.db,
+        first.workspace.path(),
+        WORKSPACE_ID,
+        Some(TEST_PASSWORD),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let second_path = second.workspace.path().to_path_buf();
+    let second_state = state_path(&second_path);
+    tokio::fs::write(second_state.join("test-sync-pause"), b"before-backup-1")
+        .await
+        .unwrap();
+    let url = server.url.clone();
+    let task_path = second_path.clone();
+    let task_state = second_state.clone();
+    let sync = tokio::spawn(async move {
+        let api = feanorfs_client::ApiClient::new(&url, None);
+        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
+        do_sync(
+            &api,
+            &db,
+            &task_path,
+            WORKSPACE_ID,
+            Some(TEST_PASSWORD),
+            lazy,
+        )
+        .await
+    });
+    let reached = second_state.join("test-sync-pause-reached");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !reached.exists() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    sync.abort();
+    assert!(sync.await.unwrap_err().is_cancelled());
+    tokio::fs::remove_file(second_state.join("test-sync-pause"))
+        .await
+        .unwrap();
+
+    do_sync(
+        &server.api,
+        &second.db,
+        &second_path,
+        WORKSPACE_ID,
+        Some(TEST_PASSWORD),
+        lazy,
+    )
+    .await
+    .expect("an original that was never moved must not block recovery");
+    let expected: &[u8] = if lazy { b"" } else { b"old" };
+    assert_eq!(read_workspace_file(&second_path, "same.sh").await, expected);
+    if !lazy {
+        let mode = std::fs::metadata(second_path.join("same.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "the interrupted mode change must land");
+    }
+    assert!(std::fs::read_dir(&second_path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .all(|entry| !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".feanorfs-tmp-materialize-")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_mode_change_recovers_before_its_original_moves() {
+    recover_unmoved_original(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_placeholder_update_recovers_before_its_original_moves() {
+    recover_unmoved_original(true).await;
 }
 
 #[tokio::test]

@@ -252,6 +252,18 @@ async fn recover_activating_materialization(
                 continue;
             }
             if !remove_recovered_publication_no_follow(&anchors, &item.file.path).await? {
+                // Nothing is published until every original is in `backup/`. An
+                // original without a backup was therefore never moved, or is
+                // already restored, and only happens to equal the download.
+                match inspect_backup_recovery(&anchors, &item.file.path).await? {
+                    BackupRecoveryState::AlreadyRestored => continue,
+                    BackupRecoveryState::Missing
+                        if journal.original_readonly.contains_key(&item.file.path) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
                 return Err(crate::agent::continuous::retryable_volatility_failure(
                     format!(
                         "local path {} no longer matches its retained publication; refusing automatic recovery",
