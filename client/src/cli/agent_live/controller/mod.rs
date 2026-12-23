@@ -61,6 +61,11 @@ const LOCK_BACKOFF: ExponentialBackoff =
 const LOCK_RETRIES: u32 = 12;
 /// Bounded final-reconciliation budget on exit/flush.
 const FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(30);
+/// Passes a final flush may take to settle while newer heads keep arriving.
+const SETTLE_PASSES: u32 = 4;
+/// Passes after SIGTERM or Ctrl+C: land the last edits once. Every further pass
+/// would only chase newer heads and delay the exit the user asked for.
+const STOP_PASSES: u32 = 1;
 
 /// Honest terminal outcome of one controller lifecycle (CAD-10): settled,
 /// retryably offline, or needs attention.
@@ -476,7 +481,9 @@ pub(super) async fn run_controller_loop(
             // Runner flush: include every queued filesystem generation before
             // the authoritative probe and bounded reconcile.
             watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-            let outcome = core.flush_local(FINAL_FLUSH_BUDGET, false).await;
+            let outcome = core
+                .flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, false)
+                .await;
             let _ = tx.send(outcome);
         }
         if burst_dirty.swap(false, Ordering::AcqRel) && core.attention.is_none() {
@@ -513,7 +520,7 @@ pub(super) async fn run_controller_loop(
                     }
                 })
                 .await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, true).await;
                 outcome.child_exit = Some(match exit {
                     Some(Ok(status)) => exit_status_code(status),
                     Some(Err(error)) => {
@@ -531,7 +538,7 @@ pub(super) async fn run_controller_loop(
                     child.terminate().await;
                 }
                 watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, STOP_PASSES, true).await;
                 outcome.child_exit = Some(143);
                 return Ok(outcome);
             }
@@ -542,7 +549,7 @@ pub(super) async fn run_controller_loop(
                     child.terminate().await;
                 }
                 watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
-                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, true).await;
+                let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, STOP_PASSES, true).await;
                 outcome.child_exit = Some(130);
                 return Ok(outcome);
             }
@@ -629,13 +636,17 @@ pub(super) async fn run_controller_loop(
     // Shutdown: drain and make one bounded final reconcile attempt.
     watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
     if let Some(tx) = pending_flush.take() {
-        let outcome = core.flush_local(FINAL_FLUSH_BUDGET, false).await;
+        let outcome = core
+            .flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, false)
+            .await;
         let _ = tx.send(outcome.clone());
         core.active = false;
         core.publish_status();
         return Ok(outcome);
     }
-    Ok(core.flush_local(FINAL_FLUSH_BUDGET, true).await)
+    Ok(core
+        .flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, true)
+        .await)
 }
 
 impl ControllerCore {

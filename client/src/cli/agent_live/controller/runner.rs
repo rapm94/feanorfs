@@ -369,13 +369,15 @@ impl ControllerCore {
         }
     }
 
-    /// One bounded attempt to reconcile remaining local work.
+    /// One bounded attempt to reconcile remaining local work, in at most
+    /// `max_passes` land or refresh passes.
     ///
     /// `deactivate` marks the controller stopped (final outcome); runner
     /// flushes keep the controller live for the worker lifetime.
     pub(super) async fn flush_local(
         &mut self,
         budget: Duration,
+        max_passes: u32,
         deactivate: bool,
     ) -> LiveFinalOutcome {
         if deactivate {
@@ -411,7 +413,7 @@ impl ControllerCore {
         // Another pass holding the sync lock is waited for, up to the budget.
         self.held = None;
         let mut passes = 0;
-        while passes < 4 {
+        while passes < max_passes {
             if self.attention.is_some() || !self.has_pending_work() || self.held.is_some() {
                 break;
             }
