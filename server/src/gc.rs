@@ -350,6 +350,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gc_drops_only_lists_that_a_newer_list_of_the_workspace_contains() {
+        let data = TempDir::new().unwrap();
+        let db_path = data.path().join("db.sqlite");
+        let db = Db::new(&db_path).await.unwrap();
+        let blobs = data.path().join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.unwrap();
+        // Ids ascend with age because equal timestamps rank by snapshot id.
+        let [first, second, lost_race, third, unrelated] =
+            ["1", "2", "3", "4", "5"].map(|digit| digit.repeat(64));
+        for (workspace, list) in [
+            ("ws", vec![&first]),
+            ("ws", vec![&first, &second]),
+            ("ws", vec![&first, &lost_race]),
+            ("ws", vec![&first, &second, &third]),
+            // Another workspace's newer list may expire first, so it never
+            // stands in for this one.
+            ("other", vec![&first]),
+            ("other", vec![&unrelated]),
+        ] {
+            let list = list.into_iter().cloned().collect::<Vec<_>>();
+            let snapshot = list.last().unwrap();
+            db.store_canonical_manifest(workspace, snapshot, &list)
+                .await
+                .unwrap();
+            tokio::fs::write(blobs.join(snapshot), b"live")
+                .await
+                .unwrap();
+        }
+        db.swap_head("ws", None, &first).await.unwrap();
+
+        let publication_lock = RwLock::new(());
+        let collect = |keep_last| {
+            run_gc(
+                &db,
+                data.path(),
+                Duration::ZERO,
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                keep_last,
+                &publication_lock,
+            )
+        };
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+        )
+        .await
+        .unwrap();
+        let remaining = || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT workspace_id, snapshot_id FROM snapshot_manifests
+                 ORDER BY workspace_id, snapshot_id",
+            )
+            .fetch_all(&pool)
+        };
+
+        collect(4).await.unwrap();
+        assert_eq!(remaining().await.unwrap().len(), 6, "the newest stay");
+
+        let stats = collect(1).await.unwrap();
+        assert_eq!(stats.blobs_deleted, 0);
+        assert_eq!(
+            remaining().await.unwrap(),
+            [
+                ("other", &first),
+                ("other", &unrelated),
+                ("ws", &first), // the current head
+                ("ws", &lost_race),
+                ("ws", &third),
+            ]
+            .map(|(workspace, snapshot)| (workspace.to_string(), snapshot.clone()))
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn gc_keyset_pages_retain_an_old_head_and_prune_every_expired_row() {
         let data = TempDir::new().unwrap();
         let db_path = data.path().join("db.sqlite");

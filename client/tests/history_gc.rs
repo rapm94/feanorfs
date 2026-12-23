@@ -350,3 +350,113 @@ async fn pruning_hard_excluded_metadata_preserves_local_bytes_and_clears_conflic
         .download_required
         .is_empty());
 }
+
+/// Fills the test workspace to its cap of 10,000 stored lists with day-old ones
+/// that the newest of them contains, as a chain of real snapshots does.
+async fn fill_manifest_storage(server: &support::TestServer, head: &str) {
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(server.data_dir().join("db.sqlite"))
+            .busy_timeout(std::time::Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshot_manifests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let day_old = feanorfs_common::now_unix_ms() - 24 * 60 * 60 * 1000;
+    let ids = (0..10_000 - stored)
+        .map(|index| format!("{index:064x}"))
+        .collect::<Vec<_>>();
+    let mut transaction = pool.begin().await.unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        let list = if index + 1 == ids.len() {
+            let mut all = ids.clone();
+            all.push(head.to_string());
+            all.sort_unstable();
+            all.join("\n") + "\n"
+        } else {
+            format!("{id}\n")
+        };
+        sqlx::query(
+            "INSERT INTO snapshot_manifests (workspace_id, snapshot_id, manifest, created_at_ms)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(WORKSPACE_ID)
+        .bind(id)
+        .bind(list.into_bytes())
+        .bind(day_old + i64::try_from(index).unwrap())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn hub_cleanup_unblocks_a_workspace_at_the_manifest_storage_cap() {
+    let server = spawn_test_server().await;
+    let client = spawn_test_client_with_server(&server).await;
+    let base = client.workspace.path();
+    let mut config = feanorfs_client::load_config(base).unwrap();
+    config.format_version = 3;
+    feanorfs_client::save_config(base, &config).unwrap();
+    let sync = || {
+        do_sync(
+            &server.api,
+            &client.db,
+            base,
+            WORKSPACE_ID,
+            Some(TEST_PASSWORD),
+            false,
+        )
+    };
+    write_workspace_file(base, "notes.txt", b"before").await;
+    sync().await.unwrap();
+    let head = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
+    fill_manifest_storage(&server, &head).await;
+
+    write_workspace_file(base, "notes.txt", b"after").await;
+    for _ in 0..2 {
+        let error = sync().await.expect_err("the hub has no room for the list");
+        assert!(
+            format!("{error:#}").contains("snapshot list storage is full"),
+            "{error:#}"
+        );
+    }
+    let status = feanorfs_client::do_status(
+        &server.api,
+        &client.db,
+        base,
+        WORKSPACE_ID,
+        Some(TEST_PASSWORD),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.upload_required, ["notes.txt"]);
+    assert_eq!(
+        server.api.get_head(WORKSPACE_ID).await.unwrap(),
+        Some(head),
+        "a refused snapshot must not move the head"
+    );
+    assert_eq!(read_workspace_file(base, "notes.txt").await, b"after");
+
+    // No grace: this also collects the objects the refused passes uploaded.
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    feanorfs_server::gc::run_gc(
+        &server.db,
+        server.data_dir(),
+        std::time::Duration::ZERO,
+        30 * day,
+        30 * day,
+        50,
+        &tokio::sync::RwLock::new(()),
+    )
+    .await
+    .unwrap();
+    sync()
+        .await
+        .expect("cleanup must make room within the retention window");
+}
