@@ -3475,10 +3475,7 @@ async fn interactive_pending_scope_change_record_blocks_republish_across_restart
     // the run is terminated rather than awaited.
     let child = spawn_interactive_sleep(&fixture);
     wait_for_scope_change_count(&fixture, &intent, 1).await;
-    let record_path = feanorfs_agent_core::agents_dir(fixture.root())
-        .unwrap()
-        .join(AGENT)
-        .join("state/scope-change-request.json");
+    let record_path = interactive_scope_change_record(&fixture);
     let mut record = wait_for_interactive_scope_change_confirmed(&record_path).await;
     drop(child);
     assert!(!record["message_id"].is_null());
@@ -3500,6 +3497,120 @@ async fn interactive_pending_scope_change_record_blocks_republish_across_restart
         "a restart after persist-before-publish must never emit a second request"
     );
     assert_eq!(workspace_bytes(&fixture, "out.txt"), None);
+}
+
+fn interactive_scope_change_record(fixture: &RunnerFixture) -> PathBuf {
+    feanorfs_agent_core::agents_dir(fixture.root())
+        .unwrap()
+        .join(AGENT)
+        .join("state/scope-change-request.json")
+}
+
+/// A request that lost every head race was never sent. The same run asks
+/// again, and a run that ends before it wins leaves no record that would stop
+/// the next one.
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_scope_change_request_refused_by_every_swap_is_sent_later() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let intent = work_propose(&fixture, "refused", 1, &["src/**"], None).await;
+    work_decide_accept(&fixture, &intent).await;
+    std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+    let refuse = &fixture._server.swap_faults.refuse;
+    refuse.store(usize::MAX, SeqCst);
+
+    let child = spawn_interactive_sleep(&fixture);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // One send gives up after 8 refusals, so a ninth is a second send.
+    while usize::MAX - refuse.load(SeqCst) < 9 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refused request was never sent again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // SAFETY: signals the live child this test owns.
+    unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let output = child
+        .wait_with_output_bounded(Duration::from_secs(20))
+        .await
+        .expect("the run stops while every swap is refused");
+    assert_eq!(output.status.code(), Some(143));
+    assert!(scope_change_messages(&fixture, &intent).await.is_empty());
+    assert!(!interactive_scope_change_record(&fixture).exists());
+
+    // Its first send loses too, so its own second one has to win.
+    refuse.store(9, SeqCst);
+    let child = spawn_interactive_sleep(&fixture);
+    wait_for_scope_change_count(&fixture, &intent, 1).await;
+    wait_for_interactive_scope_change_confirmed(&interactive_scope_change_record(&fixture)).await;
+    assert_eq!(refuse.load(SeqCst), 0);
+    assert_eq!(scope_change_messages(&fixture, &intent).await.len(), 1);
+    drop(child);
+}
+
+/// The hub applied the swap but the answer was lost: the request may have been
+/// sent, so it is never sent again and the record stays unconfirmed.
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_scope_change_request_with_an_unknown_outcome_is_not_repeated() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let intent = work_propose(&fixture, "unknown", 1, &["src/**"], None).await;
+    work_decide_accept(&fixture, &intent).await;
+    std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+    let hide = &fixture._server.swap_faults.hide;
+    hide.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let child = spawn_interactive_sleep(&fixture);
+    wait_for_scope_change_count(&fixture, &intent, 1).await;
+    // Longer than the first two rechecks of a held change (1 s and 2 s).
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(hide.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(scope_change_messages(&fixture, &intent).await.len(), 1);
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(interactive_scope_change_record(&fixture)).unwrap())
+            .unwrap();
+    assert!(record["message_id"].is_null(), "{record}");
+    drop(child);
+}
+
+/// Same two outcomes for a configured runner: refused by every swap is sent
+/// later, unknown is never repeated and pauses the runner.
+#[tokio::test]
+async fn runner_scope_change_request_is_repeated_only_when_it_was_not_sent() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    for unknown in [false, true] {
+        let fixture = setup_runner_scoped(RunnerScopeMode::Enforced).await;
+        let intent = work_propose(&fixture, "runner-send", 1, &["src/**"], Some(AGENT)).await;
+        work_decide_accept(&fixture, &intent).await;
+        work_status(&fixture).await;
+        let temp = tempfile::tempdir().unwrap();
+        let record_path = temp.path().join("invocations.ndjson");
+        let child = spawn_worker(&fixture, "hang", &record_path, None);
+        wait_for_records(&record_path, 1).await;
+        let faults = &fixture._server.swap_faults;
+        if unknown {
+            faults.hide.store(1, SeqCst);
+        } else {
+            // More than one send's 8 tries.
+            faults.refuse.store(9, SeqCst);
+        }
+        std::fs::write(agent_worktree(&fixture).join("out.txt"), b"out").unwrap();
+
+        wait_for_scope_change_count(&fixture, &intent, 1).await;
+        if unknown {
+            wait_for_continuous_attention(&fixture, "scope_change_awaiting_confirmation").await;
+        } else {
+            wait_for_runner_scope_change_confirmed(&fixture).await;
+        }
+        assert_eq!(faults.hide.load(SeqCst) + faults.refuse.load(SeqCst), 0);
+        assert_eq!(scope_change_messages(&fixture, &intent).await.len(), 1);
+        stop_worker(&fixture, child).await;
+    }
 }
 
 #[tokio::test]

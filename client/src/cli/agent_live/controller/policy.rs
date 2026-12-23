@@ -385,6 +385,7 @@ impl ControllerCore {
                 return;
             }
         };
+        let previous = self.published_scope_change.clone();
         // Persist-before-publish: land the dedup record durably first so a
         // restart between this point and the send never republishes.
         match &self.owner {
@@ -436,8 +437,17 @@ impl ControllerCore {
             Ok(sent) => sent,
             Err(error) => {
                 tracing::warn!(?error, "publish scope change request");
-                if let Owner::Runner(ownership) = &self.owner {
-                    let _ = ownership.abandon_scope_change_request(&self.base, &self.agent);
+                // An unknown outcome keeps the unconfirmed record, so the
+                // request can never go out twice.
+                if !feanorfs_agent_core::signal_may_have_been_sent(&error) {
+                    match &self.owner {
+                        Owner::Runner(ownership) => {
+                            let _ = ownership.abandon_scope_change_request(&self.base, &self.agent);
+                        }
+                        Owner::Interactive(_) => {
+                            self.restore_scope_change_record(previous).await;
+                        }
+                    }
                 }
                 return;
             }
@@ -570,6 +580,21 @@ impl ControllerCore {
             return None;
         }
         Some(record)
+    }
+
+    /// Takes back the record of a request that was not sent, so a later pass
+    /// asks again. If the file cannot be put back, the next `agent run` finds
+    /// the unconfirmed record and fails closed.
+    async fn restore_scope_change_record(&mut self, previous: Option<PublishedScopeChange>) {
+        let restored = match (&previous, self.scope_change_record_path()) {
+            (Some(record), _) => self.persist_scope_change_record(record).await,
+            (None, Ok(path)) => tokio::fs::remove_file(path).await.map_err(Into::into),
+            (None, Err(error)) => Err(error),
+        };
+        if let Err(error) = restored {
+            tracing::warn!(?error, "take back scope change request");
+        }
+        self.published_scope_change = previous;
     }
 
     /// Persists the durable interactive dedup record with the work-store

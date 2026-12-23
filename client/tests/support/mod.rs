@@ -45,8 +45,53 @@ pub struct TestServer {
     pub api: ApiClient,
     pub url: String,
     pub db: std::sync::Arc<feanorfs_server::db::Db>,
+    pub swap_faults: std::sync::Arc<SwapFaults>,
     _data_dir: TempDir,
     _handle: tokio::task::JoinHandle<()>,
+}
+
+/// How many of the next head swaps misbehave. Refusals are used up first.
+#[derive(Default)]
+pub struct SwapFaults {
+    /// Not applied, and answered as a lost head race.
+    pub refuse: std::sync::atomic::AtomicUsize,
+    /// Applied, but answered with 503, so the client cannot know.
+    pub hide: std::sync::atomic::AtomicUsize,
+}
+
+async fn inject_swap_faults(
+    axum::extract::State((faults, db)): axum::extract::State<(
+        std::sync::Arc<SwapFaults>,
+        std::sync::Arc<feanorfs_server::db::Db>,
+    )>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse as _;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let take = |count: &AtomicUsize| {
+        count
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+    };
+    if request.method() != Method::PUT || request.uri().path() != "/api/head" {
+        return next.run(request).await;
+    }
+    if take(&faults.refuse) {
+        // A lost race is a 409 that names the current head.
+        let snapshot_id = db.get_head(WORKSPACE_ID).await.unwrap();
+        let head = axum::Json(feanorfs_common::HeadResponse {
+            snapshot_id,
+            wait_supported: false,
+        });
+        return (StatusCode::CONFLICT, head).into_response();
+    }
+    let response = next.run(request).await;
+    if take(&faults.hide) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
 }
 
 impl TestServer {
@@ -69,7 +114,14 @@ pub async fn spawn_test_server_with_gate(
         .await
         .unwrap();
     let db = std::sync::Arc::clone(&state.db);
-    let mut app = build_router(state);
+    let swap_faults = std::sync::Arc::new(SwapFaults::default());
+    let mut app = build_router(state).layer(axum::middleware::from_fn_with_state(
+        (
+            std::sync::Arc::clone(&swap_faults),
+            std::sync::Arc::clone(&db),
+        ),
+        inject_swap_faults,
+    ));
     if let Some(online) = online {
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -95,6 +147,7 @@ pub async fn spawn_test_server_with_gate(
         api: ApiClient::new(&url, None),
         url,
         db,
+        swap_faults,
         _data_dir: data_dir,
         _handle: handle,
     }
