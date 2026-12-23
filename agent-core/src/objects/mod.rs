@@ -17,7 +17,7 @@ mod tests;
 mod virtual_fs;
 
 pub use diff_grep::{VirtualGrepBudget, VirtualGrepMatch};
-pub(crate) use store::cached_object;
+pub(crate) use store::{cached_object, is_pruned};
 pub use virtual_fs::is_peer_secret_path;
 
 /// Encrypted immutable tree/snapshot store backed by FeanorFS CAS.
