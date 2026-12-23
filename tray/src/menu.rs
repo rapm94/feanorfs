@@ -36,6 +36,10 @@ fn choice_label(choice: &str) -> String {
     }
 }
 
+fn item(id: impl AsRef<str>, label: impl AsRef<str>, enabled: bool) -> MenuItem {
+    MenuItem::with_id(id.as_ref(), label, enabled, None)
+}
+
 fn append_mirrored_folders(menu: &Menu, state: &AppState, actions_enabled: bool) {
     let entries = mirrored_folder_menu_items(state);
     if entries.is_empty() {
@@ -61,11 +65,10 @@ fn append_mirrored_folders(menu: &Menu, state: &AppState, actions_enabled: bool)
         .is_some_and(|recent| unavailable_workspace_count(recent) > 0)
     {
         let _ = folders.append(&PredefinedMenuItem::separator());
-        let _ = folders.append(&MenuItem::with_id(
-            muda::MenuId::new("forget-unavailable"),
+        let _ = folders.append(&item(
+            "forget-unavailable",
             "Remove Unavailable Folders…",
             actions_enabled,
-            None,
         ));
     }
     let _ = menu.append(&folders);
@@ -77,21 +80,19 @@ fn append_other_computers(menu: &Menu, state: &AppState, actions_enabled: bool) 
         "Other Computers",
         true,
     );
-    let _ = computers.append(&MenuItem::with_id(
-        muda::MenuId::new("pair"),
+    let _ = computers.append(&item(
+        "pair",
         if state.pair_inflight {
             "Preparing Secure Share…"
         } else {
             "Share Selected Folder…"
         },
         actions_enabled && state.workspace.is_some(),
-        None,
     ));
-    let _ = computers.append(&MenuItem::with_id(
-        muda::MenuId::new("join-computer"),
+    let _ = computers.append(&item(
+        "join-computer",
         "Join a Shared Folder…",
         actions_enabled,
-        None,
     ));
     let _ = menu.append(&computers);
 }
@@ -106,17 +107,15 @@ fn append_recovery_menu(menu: &Menu, state: &AppState, actions_enabled: bool) {
         },
         true,
     );
-    let _ = recovery.append(&MenuItem::with_id(
-        muda::MenuId::new("recovery-export"),
+    let _ = recovery.append(&item(
+        "recovery-export",
         "Export Encrypted Recovery Kit…",
         actions_enabled && state.workspace.is_some(),
-        None,
     ));
-    let _ = recovery.append(&MenuItem::with_id(
-        muda::MenuId::new("recovery-import"),
+    let _ = recovery.append(&item(
+        "recovery-import",
         "Restore From Recovery Kit…",
         actions_enabled,
-        None,
     ));
     let _ = menu.append(&recovery);
 }
@@ -127,96 +126,62 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
     let actions_enabled = menu_actions_enabled(state);
 
     if state.health_inflight || state.update_inflight {
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("header"),
+        let _ = menu.append(&item(
+            "header",
             if state.health_inflight {
                 "FeanorFS — checking system health…"
             } else {
                 "FeanorFS — checking for updates…"
             },
             false,
-            None,
         ));
         let _ = menu.append(&PredefinedMenuItem::separator());
         append_mirrored_folders(&menu, state, false);
         if state.workspace.is_some() {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("open"),
-                "Open Selected Folder",
-                true,
-                None,
-            ));
+            let _ = menu.append(&item("open", "Open Selected Folder", true));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("quit"),
-            "Quit FeanorFS Tray",
-            true,
-            None,
-        ));
+        let _ = menu.append(&item("quit", "Quit FeanorFS Tray", true));
         return menu;
     }
 
     if let Some(s) = status {
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("header"),
+        let _ = menu.append(&item(
+            "header",
             activity_header(state)
                 .map(str::to_string)
                 .unwrap_or_else(|| header_label(s)),
             false,
-            None,
         ));
         if unmanaged_terminal_watcher_active(state, s) {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("external-watch"),
+            let _ = menu.append(&item(
+                "external-watch",
                 "Syncing in another terminal",
                 false,
-                None,
             ));
         }
         for (index, line) in s.activity_lines().into_iter().enumerate() {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new(format!("activity-{index}")),
-                line,
-                false,
-                None,
-            ));
+            let _ = menu.append(&item(format!("activity-{index}"), line, false));
         }
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("review-resolutions"),
+        let _ = menu.append(&item(
+            "review-resolutions",
             "Review Resolutions…",
             actions_enabled,
-            None,
         ));
         if let Some(msg) = &state.error_message {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("error"),
-                msg,
-                false,
-                None,
-            ));
+            let _ = menu.append(&item("error", msg, false));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         append_mirrored_folders(&menu, state, actions_enabled);
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("open"),
-            "Open Selected Folder",
-            true,
-            None,
-        ));
+        let _ = menu.append(&item("open", "Open Selected Folder", true));
 
         let add_label = if state.setup_inflight {
             "Adding Folder…"
         } else {
             "Add Folder…"
         };
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("add-folder"),
-            add_label,
-            actions_enabled,
-            None,
-        ));
+        let _ = menu.append(&item("add-folder", add_label, actions_enabled));
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         let pause_label = if s.paused {
@@ -224,50 +189,36 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
         } else {
             "Pause Syncing"
         };
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("pause"),
-            pause_label,
-            actions_enabled,
-            None,
-        ));
+        let _ = menu.append(&item("pause", pause_label, actions_enabled));
 
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("sync-now"),
-            "Sync Now",
-            actions_enabled,
-            None,
-        ));
+        let _ = menu.append(&item("sync-now", "Sync Now", actions_enabled));
 
         if !s.pending_conflicts.is_empty() {
             let _ = menu.append(&PredefinedMenuItem::separator());
             let title = format!("Needs attention ({})", s.pending_conflicts.len());
             let conflict_menu = Submenu::with_id(muda::MenuId::new("conflicts"), title, true);
-            let _ = conflict_menu.append(&MenuItem::with_id(
-                muda::MenuId::new("keep-all-local"),
+            let _ = conflict_menu.append(&item(
+                "keep-all-local",
                 format!("Keep all {} local versions…", s.pending_conflicts.len()),
                 actions_enabled,
-                None,
             ));
-            let _ = conflict_menu.append(&MenuItem::with_id(
-                muda::MenuId::new("keep-all-cloud"),
+            let _ = conflict_menu.append(&item(
+                "keep-all-cloud",
                 format!("Keep all {} mirror versions…", s.pending_conflicts.len()),
                 actions_enabled,
-                None,
             ));
             let _ = conflict_menu.append(&PredefinedMenuItem::separator());
             for c in &s.pending_conflicts {
-                let _ = conflict_menu.append(&MenuItem::with_id(
-                    muda::MenuId::new(format!("conflict-hdr:{}", c.path)),
+                let _ = conflict_menu.append(&item(
+                    format!("conflict-hdr:{}", c.path),
                     format!("{} — {}", c.path, c.label),
                     false,
-                    None,
                 ));
                 for choice in &c.choices {
-                    let _ = conflict_menu.append(&MenuItem::with_id(
-                        muda::MenuId::new(format!("keep-{choice}:{}", c.path)),
+                    let _ = conflict_menu.append(&item(
+                        format!("keep-{choice}:{}", c.path),
                         format!("  {}", choice_label(choice)),
                         actions_enabled,
-                        None,
                     ));
                 }
                 let _ = conflict_menu.append(&PredefinedMenuItem::separator());
@@ -296,19 +247,14 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
                     _ => format!("{} — clean", a.name),
                 };
                 if a.state == "changes" || a.state == "conflicts" {
-                    let _ = agent_menu.append(&MenuItem::with_id(
-                        muda::MenuId::new(format!("land:{}", a.name)),
+                    let _ = agent_menu.append(&item(
+                        format!("land:{}", a.name),
                         format!("  Land {label}"),
                         actions_enabled,
-                        None,
                     ));
                 } else {
-                    let _ = agent_menu.append(&MenuItem::with_id(
-                        muda::MenuId::new(format!("agent-hdr:{}", a.name)),
-                        &label,
-                        false,
-                        None,
-                    ));
+                    let _ =
+                        agent_menu.append(&item(format!("agent-hdr:{}", a.name), &label, false));
                 }
             }
             let _ = menu.append(&agent_menu);
@@ -317,15 +263,14 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
         let _ = menu.append(&PredefinedMenuItem::separator());
         append_other_computers(&menu, state, actions_enabled);
         append_recovery_menu(&menu, state, actions_enabled);
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("stop-mirroring"),
+        let _ = menu.append(&item(
+            "stop-mirroring",
             if state.stop_inflight {
                 "Stopping Mirroring…"
             } else {
                 "Stop Mirroring This Folder…"
             },
             actions_enabled,
-            None,
         ));
     } else {
         let header = activity_header(state).unwrap_or(if state.workspace.is_some() {
@@ -333,41 +278,21 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
         } else {
             "FeanorFS — no folders yet"
         });
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("header"),
-            header,
-            false,
-            None,
-        ));
+        let _ = menu.append(&item("header", header, false));
         if let Some(msg) = &state.error_message {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("error"),
-                msg,
-                false,
-                None,
-            ));
+            let _ = menu.append(&item("error", msg, false));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
         append_mirrored_folders(&menu, state, actions_enabled);
         if state.workspace.is_some() {
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("open"),
-                "Open Selected Folder",
-                true,
-                None,
-            ));
+            let _ = menu.append(&item("open", "Open Selected Folder", true));
         }
         let add_label = if state.setup_inflight {
             "Adding Folder…"
         } else {
             "Add Folder…"
         };
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("add-folder"),
-            add_label,
-            actions_enabled,
-            None,
-        ));
+        let _ = menu.append(&item("add-folder", add_label, actions_enabled));
         let _ = menu.append(&PredefinedMenuItem::separator());
         append_other_computers(&menu, state, actions_enabled);
         append_recovery_menu(&menu, state, actions_enabled);
@@ -377,12 +302,7 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
             } else {
                 "Stop Mirroring This Folder…"
             };
-            let _ = menu.append(&MenuItem::with_id(
-                muda::MenuId::new("stop-mirroring"),
-                stop_label,
-                actions_enabled,
-                None,
-            ));
+            let _ = menu.append(&item("stop-mirroring", stop_label, actions_enabled));
         }
     }
 
@@ -393,11 +313,10 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
         } else {
             "Check System Health…"
         };
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("health"),
+        let _ = menu.append(&item(
+            "health",
             label,
             actions_enabled && !state.health_inflight,
-            None,
         ));
     }
 
@@ -406,11 +325,10 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
     } else {
         "Check for Updates…"
     };
-    let _ = menu.append(&MenuItem::with_id(
-        muda::MenuId::new("update"),
+    let _ = menu.append(&item(
+        "update",
         update_label,
         actions_enabled && !state.update_inflight,
-        None,
     ));
 
     // Gated install item: only after a check reported an available update.
@@ -421,23 +339,21 @@ pub(crate) fn build_menu(state: &AppState) -> Menu {
         .map(|check| check.latest_version.clone());
     if let Some(latest) = advertised {
         let install_label = format!("Install v{latest}…");
-        let _ = menu.append(&MenuItem::with_id(
-            muda::MenuId::new("install-update"),
+        let _ = menu.append(&item(
+            "install-update",
             install_label,
             actions_enabled && !state.update_inflight,
-            None,
         ));
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id(
-        muda::MenuId::new("quit"),
+    let _ = menu.append(&item(
+        "quit",
         "Quit FeanorFS Tray",
         !state.setup_inflight
             && !state.stop_inflight
             && !state.switch_inflight
             && !state.recovery_inflight,
-        None,
     ));
     menu
 }
@@ -466,50 +382,26 @@ pub(crate) enum MenuAction {
 }
 
 pub(crate) fn parse_menu_action(id: &str) -> Option<MenuAction> {
-    if id == "review-resolutions" {
-        return Some(MenuAction::ReviewResolutions);
-    }
-    if id == "add-folder" {
-        return Some(MenuAction::AddFolder);
-    }
-    if id == "join-computer" {
-        return Some(MenuAction::JoinComputer);
-    }
-    if id == "stop-mirroring" {
-        return Some(MenuAction::StopMirroring);
-    }
-    if id == "open" {
-        return Some(MenuAction::OpenFolder);
-    }
-    if id == "pair" {
-        return Some(MenuAction::Pair);
-    }
-    if id == "recovery-export" {
-        return Some(MenuAction::ExportRecovery);
-    }
-    if id == "recovery-import" {
-        return Some(MenuAction::ImportRecovery);
-    }
-    if id == "pause" {
-        return Some(MenuAction::TogglePause);
-    }
-    if id == "sync-now" {
-        return Some(MenuAction::SyncNow);
-    }
-    if id == "forget-unavailable" {
-        return Some(MenuAction::ForgetUnavailable);
-    }
-    if id == "health" {
-        return Some(MenuAction::CheckHealth);
-    }
-    if id == "update" {
-        return Some(MenuAction::CheckUpdates);
-    }
-    if id == "install-update" {
-        return Some(MenuAction::InstallUpdate);
-    }
-    if id == "quit" {
-        return Some(MenuAction::Quit);
+    let fixed = match id {
+        "review-resolutions" => Some(MenuAction::ReviewResolutions),
+        "add-folder" => Some(MenuAction::AddFolder),
+        "join-computer" => Some(MenuAction::JoinComputer),
+        "stop-mirroring" => Some(MenuAction::StopMirroring),
+        "open" => Some(MenuAction::OpenFolder),
+        "pair" => Some(MenuAction::Pair),
+        "recovery-export" => Some(MenuAction::ExportRecovery),
+        "recovery-import" => Some(MenuAction::ImportRecovery),
+        "pause" => Some(MenuAction::TogglePause),
+        "sync-now" => Some(MenuAction::SyncNow),
+        "forget-unavailable" => Some(MenuAction::ForgetUnavailable),
+        "health" => Some(MenuAction::CheckHealth),
+        "update" => Some(MenuAction::CheckUpdates),
+        "install-update" => Some(MenuAction::InstallUpdate),
+        "quit" => Some(MenuAction::Quit),
+        _ => None,
+    };
+    if fixed.is_some() {
+        return fixed;
     }
     if let Some(choice) = id.strip_prefix("keep-all-") {
         if matches!(choice, "local" | "cloud") {

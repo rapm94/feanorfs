@@ -392,30 +392,6 @@ pub mod fixtures {
         }
     }
 
-    pub fn tray_status_json() -> String {
-        serde_json::to_string(&tray_status_result()).unwrap()
-    }
-
-    pub fn recent_workspaces_json() -> String {
-        serde_json::to_string(&recent_workspaces_result()).unwrap()
-    }
-
-    pub fn tray_overview_json() -> String {
-        serde_json::to_string(&tray_overview_result()).unwrap()
-    }
-
-    pub fn tray_pause_json() -> String {
-        serde_json::to_string(&tray_pause_result()).unwrap()
-    }
-
-    pub fn conflict_keep_json() -> String {
-        serde_json::to_string(&conflict_keep_result()).unwrap()
-    }
-
-    pub fn conflict_show_json() -> String {
-        serde_json::to_string(&conflict_show_result()).unwrap()
-    }
-
     pub fn worker_status() -> WorkerStatusSnapshot {
         WorkerStatusSnapshot {
             mirror_state: "idle".into(),
@@ -432,9 +408,5 @@ pub mod fixtures {
             resolution: None,
             mesh_reachability: Some("lan".into()),
         }
-    }
-
-    pub fn worker_status_json() -> String {
-        serde_json::to_string(&worker_status()).unwrap()
     }
 }

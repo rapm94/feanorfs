@@ -14,7 +14,9 @@
 //!
 //! The two replacement policies are a single typed value, [`AtomicWritePolicy`],
 //! consumed by [`atomic_overwrite_with_policy`] and the async engine writes in
-//! [`crate::fs_util`]. The private variants are implemented by the private-file
+//! [`crate::fs_util`]. Engine and client private replacements open their temp
+//! file through [`crate::fs_util::open_private`]; each site keeps its own
+//! post-commit sync policy. The private variants are implemented by the private-file
 //! helpers in each owning layer (`agent-core/src/local/private_file.rs`,
 //! `agent-core/src/workspace_layout.rs::write_private`, `client/src/recovery.rs`,
 //! `server/src/private_file.rs`); the server must not depend on the engine, so

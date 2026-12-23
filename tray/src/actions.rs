@@ -85,13 +85,36 @@ fn run_exclusive_service_action(
     action_error.or(restart_error)
 }
 
+/// Runs one engine action off the UI thread with syncing held back, then
+/// reports back so the watcher can resume.
+fn spawn_exclusive(
+    state: &mut AppState,
+    proxy: &EventLoopProxy<Action>,
+    workspace: PathBuf,
+    action: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+) {
+    let external_watcher = state.external_watcher_active();
+    state.stop_watch();
+    let generation = state.task_generation;
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let error =
+            run_exclusive_service_action(&workspace, external_watcher, || action(&workspace));
+        let _ = proxy.send_event(Action::TaskDone {
+            error,
+            restart_watch: !external_watcher,
+            set_paused: None,
+            generation,
+        });
+    });
+}
+
 pub(crate) fn begin_workspace_repair(
     state: &mut AppState,
     workspace: PathBuf,
     proxy: &EventLoopProxy<Action>,
 ) {
-    state.task_generation = state.task_generation.saturating_add(1);
-    let generation = state.task_generation;
+    let generation = state.next_generation();
     state.setup_inflight = true;
     state.setup_kind = Some(SetupKind::Repair);
     state.error_message = Some("Repairing encrypted mirroring…".into());
@@ -181,8 +204,7 @@ pub(crate) fn handle_menu_action(
             let Some(path) = dialog.pick_folder() else {
                 return;
             };
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.setup_inflight = true;
             state.setup_kind = Some(SetupKind::AddFolder);
             state.error_message = Some("Setting up encrypted mirroring…".into());
@@ -220,8 +242,7 @@ pub(crate) fn handle_menu_action(
             let Some(path) = dialog.pick_folder() else {
                 return;
             };
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.setup_inflight = true;
             state.setup_kind = Some(SetupKind::JoinFolder);
             state.error_message = Some("Connecting shared folder securely…".into());
@@ -263,8 +284,7 @@ pub(crate) fn handle_menu_action(
                 return;
             }
             state.stop_watch();
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.stop_inflight = true;
             state.error_message = Some("Stopping automatic mirroring…".into());
             let proxy = proxy.clone();
@@ -339,8 +359,7 @@ pub(crate) fn handle_menu_action(
             let Some(passphrase) = prompt_new_recovery_passphrase() else {
                 return;
             };
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.recovery_inflight = true;
             state.error_message = Some("Encrypting recovery kit…".into());
             let proxy = proxy.clone();
@@ -372,8 +391,7 @@ pub(crate) fn handle_menu_action(
             let Some(passphrase) = prompt_recovery_passphrase() else {
                 return;
             };
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.recovery_inflight = true;
             state.error_message = Some("Authenticating recovery kit…".into());
             let proxy = proxy.clone();
@@ -482,20 +500,8 @@ pub(crate) fn handle_menu_action(
             let Some(workspace) = state.workspace.clone() else {
                 return;
             };
-            let external_watcher = state.external_watcher_active();
-            state.stop_watch();
-            let generation = state.task_generation;
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let error = run_exclusive_service_action(&workspace, external_watcher, || {
-                    sync_once(&workspace)
-                });
-                let _ = proxy.send_event(Action::TaskDone {
-                    error,
-                    restart_watch: !external_watcher,
-                    set_paused: None,
-                    generation,
-                });
+            spawn_exclusive(state, proxy, workspace, move |workspace| {
+                sync_once(workspace)
             });
         }
         MenuAction::ForgetUnavailable => {
@@ -527,8 +533,7 @@ pub(crate) fn handle_menu_action(
             if !matches!(confirmed, rfd::MessageDialogResult::Ok) {
                 return;
             }
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.switch_inflight = true;
             let proxy = proxy.clone();
             std::thread::spawn(move || {
@@ -544,20 +549,8 @@ pub(crate) fn handle_menu_action(
             let Some(workspace) = state.workspace.clone() else {
                 return;
             };
-            let external_watcher = state.external_watcher_active();
-            state.stop_watch();
-            let generation = state.task_generation;
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let error = run_exclusive_service_action(&workspace, external_watcher, || {
-                    conflicts_keep(&workspace, &path, &choice).and_then(|()| sync_once(&workspace))
-                });
-                let _ = proxy.send_event(Action::TaskDone {
-                    error,
-                    restart_watch: !external_watcher,
-                    set_paused: None,
-                    generation,
-                });
+            spawn_exclusive(state, proxy, workspace, move |workspace| {
+                conflicts_keep(workspace, &path, &choice).and_then(|()| sync_once(workspace))
             });
         }
         MenuAction::KeepAll { choice } => {
@@ -593,40 +586,16 @@ pub(crate) fn handle_menu_action(
             if !matches!(confirmed, rfd::MessageDialogResult::Ok) {
                 return;
             }
-            let external_watcher = state.external_watcher_active();
-            state.stop_watch();
-            let generation = state.task_generation;
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let error = run_exclusive_service_action(&workspace, external_watcher, || {
-                    conflicts_keep_all(&workspace, &choice).and_then(|()| sync_once(&workspace))
-                });
-                let _ = proxy.send_event(Action::TaskDone {
-                    error,
-                    restart_watch: !external_watcher,
-                    set_paused: None,
-                    generation,
-                });
+            spawn_exclusive(state, proxy, workspace, move |workspace| {
+                conflicts_keep_all(workspace, &choice).and_then(|()| sync_once(workspace))
             });
         }
         MenuAction::Land { agent } => {
             let Some(workspace) = state.workspace.clone() else {
                 return;
             };
-            let external_watcher = state.external_watcher_active();
-            state.stop_watch();
-            let generation = state.task_generation;
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let error = run_exclusive_service_action(&workspace, external_watcher, || {
-                    agent_land(&workspace, &agent).and_then(|()| sync_once(&workspace))
-                });
-                let _ = proxy.send_event(Action::TaskDone {
-                    error,
-                    restart_watch: !external_watcher,
-                    set_paused: None,
-                    generation,
-                });
+            spawn_exclusive(state, proxy, workspace, move |workspace| {
+                agent_land(workspace, &agent).and_then(|()| sync_once(workspace))
             });
         }
         MenuAction::SwitchWorkspace(path) => {
@@ -644,8 +613,7 @@ pub(crate) fn handle_menu_action(
                 ));
                 return;
             }
-            state.task_generation = state.task_generation.saturating_add(1);
-            let generation = state.task_generation;
+            let generation = state.next_generation();
             state.switch_inflight = true;
             let proxy = proxy.clone();
             std::thread::spawn(move || {

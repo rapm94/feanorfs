@@ -1464,17 +1464,6 @@ pub async fn defer_resolution(ctx: &SyncCtx<'_>, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pure helper: validates a candidate descriptor against concrete content
-/// bytes (used by tests and adapters; the engine re-validates from the
-/// immutable file).
-#[must_use]
-pub fn candidate_matches_bytes(candidate: &CandidateDescriptor, bytes: &[u8]) -> bool {
-    if candidate.deleted {
-        return bytes.is_empty();
-    }
-    candidate.size == bytes.len() as u64 && feanorfs_common::hash_bytes(bytes) == candidate.hash
-}
-
 /// Bounded metadata-only status projection of one resolution job
 /// (ids/state/counts only; never paths, identities, or bodies).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

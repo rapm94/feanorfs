@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::workspace_layout::{
     canonical_workspace, private_dir, read_workspace_identity, unique_child, workspace_state_id,
-    write_private, MAX_WORKSPACE_STATE_SLOTS,
+    write_private,
 };
 
 use super::index::{identity_index_fresh, index_lookup_location, remove_index_slot};
@@ -17,9 +17,11 @@ use super::leases::{
     ExclusiveStateLease,
 };
 use super::records::{
-    folder_matches_recorded_identity, read_location, read_slot_tombstone, state_directory_exists,
-    state_location_matches, write_slot_tombstone,
+    folder_matches_recorded_identity, read_location, read_slot_tombstone, state_location_matches,
+    write_slot_tombstone,
 };
+use crate::workspace_layout::{bounded_slots, state_directory_exists};
+
 use super::{quarantine_retention, unix_nanos_now, RETIREMENT_SWEEP_INTERVAL};
 
 /// Reconstruct the canonical path a folder had while it existed, for a folder
@@ -84,21 +86,8 @@ fn resolve_retirement_state(
         Err(error) => return Err(error).context("search workspace state for retirement"),
     };
     let mut matched = None;
-    let mut scanned = 0usize;
-    for entry in entries {
-        let entry = entry.context("read workspace-state registry entry")?;
-        if !entry
-            .file_type()
-            .context("inspect workspace-state registry entry")?
-            .is_dir()
-        {
-            continue;
-        }
-        scanned = scanned.saturating_add(1);
-        if scanned > MAX_WORKSPACE_STATE_SLOTS {
-            bail!("global workspace registry exceeds bounded slot count");
-        }
-        let candidate = entry.path();
+    for slot in bounded_slots(entries, "global workspace registry") {
+        let candidate = slot?;
         if !state_location_matches(&candidate, canonical_path)? {
             continue;
         }
@@ -293,21 +282,8 @@ pub(super) fn sweep_tombstoned_slots(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).context("scan global workspace registry for retirement"),
     };
-    let mut scanned = 0usize;
-    for entry in entries {
-        let entry = entry.context("read global workspace registry entry")?;
-        if !entry
-            .file_type()
-            .context("inspect global workspace registry entry")?
-            .is_dir()
-        {
-            continue;
-        }
-        scanned = scanned.saturating_add(1);
-        if scanned > MAX_WORKSPACE_STATE_SLOTS {
-            bail!("global workspace registry exceeds bounded slot count");
-        }
-        let state = entry.path();
+    for slot in bounded_slots(entries, "global workspace registry") {
+        let state = slot?;
         let Some(tombstone) = read_slot_tombstone(&state)? else {
             continue;
         };
@@ -392,21 +368,8 @@ pub(super) fn sweep_quarantine(root: &Path, now: u64, sweep: &mut RetirementSwee
         Err(error) => return Err(error).context("scan workspace-state quarantine"),
     };
     let retention = quarantine_retention();
-    let mut scanned = 0usize;
-    for entry in entries {
-        let entry = entry.context("read workspace-state quarantine entry")?;
-        if !entry
-            .file_type()
-            .context("inspect workspace-state quarantine entry")?
-            .is_dir()
-        {
-            continue;
-        }
-        scanned = scanned.saturating_add(1);
-        if scanned > MAX_WORKSPACE_STATE_SLOTS {
-            bail!("workspace-state quarantine exceeds bounded slot count");
-        }
-        let directory = entry.path();
+    for slot in bounded_slots(entries, "workspace-state quarantine") {
+        let directory = slot?;
         // Only explicit tombstones ever authorize deletion. Preservation
         // quarantine from legacy-migration conflicts has no tombstone and is
         // never touched here.

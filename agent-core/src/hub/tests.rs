@@ -21,7 +21,6 @@ async fn migration_waits_for_inflight_publication() {
                 "workspace_id=workspace",
                 Vec::new(),
                 (None, Some(&token)),
-                None,
             )
             .await
             .expect("migration request")
@@ -55,7 +54,6 @@ async fn head_wait_rejects_missing_workspace_and_malformed_window() {
             &format!("after={after}&wait_ms=1"),
             Vec::new(),
             (None, None),
-            None,
         )
         .await
         .expect("missing-workspace request");
@@ -68,7 +66,6 @@ async fn head_wait_rejects_missing_workspace_and_malformed_window() {
             &format!("workspace_id=workspace&after={after}&wait_ms=invalid"),
             Vec::new(),
             (None, None),
-            None,
         )
         .await
         .expect("malformed-window request");

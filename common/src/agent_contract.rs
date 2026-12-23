@@ -491,42 +491,6 @@ pub mod fixtures {
         }
     }
 
-    pub fn spawn_json() -> String {
-        serde_json::to_string(&spawn_result()).unwrap()
-    }
-
-    pub fn agent_list_json() -> String {
-        serde_json::to_string(&agent_list_result()).unwrap()
-    }
-
-    pub fn agent_list_offline_json() -> String {
-        serde_json::to_string(&agent_list_offline_result()).unwrap()
-    }
-
-    pub fn agent_check_json() -> String {
-        serde_json::to_string(&agent_check_result()).unwrap()
-    }
-
-    pub fn agent_land_json() -> String {
-        serde_json::to_string(&agent_land_result()).unwrap()
-    }
-
-    pub fn agent_refresh_json() -> String {
-        serde_json::to_string(&agent_refresh_result()).unwrap()
-    }
-
-    pub fn agent_clean_json() -> String {
-        serde_json::to_string(&agent_clean_result()).unwrap()
-    }
-
-    pub fn log_json() -> String {
-        serde_json::to_string(&log_result()).unwrap()
-    }
-
-    pub fn undo_json() -> String {
-        serde_json::to_string(&undo_result()).unwrap()
-    }
-
     pub fn agent_send_result() -> AgentSendResult {
         AgentSendResult {
             message_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -561,18 +525,6 @@ pub mod fixtures {
         }
     }
 
-    pub fn agent_send_json() -> String {
-        serde_json::to_string(&agent_send_result()).unwrap()
-    }
-
-    pub fn agent_message_json() -> String {
-        serde_json::to_string(&agent_message()).unwrap()
-    }
-
-    pub fn agent_inbox_json() -> String {
-        serde_json::to_string(&agent_inbox_result()).unwrap()
-    }
-
     /// Canonical live-status projection for a settled, active controller.
     pub fn continuous_agent_status() -> ContinuousAgentStatus {
         ContinuousAgentStatus {
@@ -596,10 +548,6 @@ pub mod fixtures {
             owner_start_id: None,
             updated_at_ms: 1_719_500_000_000,
         }
-    }
-
-    pub fn continuous_agent_status_json() -> String {
-        serde_json::to_string(&continuous_agent_status()).unwrap()
     }
 }
 
@@ -681,18 +629,6 @@ pub mod integrator_fixtures {
             digest: None,
             inbox_cursor: Some(hex64(b'e')),
         }
-    }
-
-    pub fn integrator_assign_json() -> String {
-        serde_json::to_string(&integrator_assign_result()).unwrap()
-    }
-
-    pub fn integrator_digest_json() -> String {
-        serde_json::to_string(&integrator_digest()).unwrap()
-    }
-
-    pub fn integrator_status_json() -> String {
-        serde_json::to_string(&integrator_status_result()).unwrap()
     }
 }
 

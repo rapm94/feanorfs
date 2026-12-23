@@ -8,8 +8,9 @@ use feanorfs_agent_core::{
 };
 use feanorfs_common::{generate_password, AgentInboxResult, AgentMessageKind, AgentSendResult};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
 
 fn run_cli(workspace: &Path, state_root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_feanorfs"))
@@ -21,20 +22,24 @@ fn run_cli(workspace: &Path, state_root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-#[tokio::test]
-async fn nested_agent_signal_commands_use_the_shared_workspace_root() {
+/// Creates a seeded embedded-hub workspace with one agent named `worker`.
+async fn setup_worker_workspace(
+    workspace_id: &str,
+    files: &[(&str, &[u8])],
+) -> (TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
-    let state_root = std::path::PathBuf::from(
-        std::env::var_os("FEANORFS_HOME").expect("isolated FEANORFS_HOME"),
-    );
+    let state_root =
+        PathBuf::from(std::env::var_os("FEANORFS_HOME").expect("isolated FEANORFS_HOME"));
     let workspace = root.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("seed.txt"), b"seed").unwrap();
-
+    for (name, bytes) in files {
+        std::fs::write(workspace.join(name), bytes).unwrap();
+    }
+    let password = generate_password().unwrap();
     let config = Config {
         server_url: LOCAL_HUB_URL.into(),
-        workspace_id: "agent-run-context".into(),
-        encryption_password: Some(generate_password().unwrap()),
+        workspace_id: workspace_id.into(),
+        encryption_password: Some(password.clone()),
         server_password: None,
         tls_ca_pem: None,
         format_version: 3,
@@ -43,22 +48,29 @@ async fn nested_agent_signal_commands_use_the_shared_workspace_root() {
         mesh: None,
     };
     save_config(&workspace, &config).unwrap();
-    let db = ClientDb::new(ensure_workspace_state(&workspace).unwrap())
-        .await
-        .unwrap();
+    let state = ensure_workspace_state(&workspace).unwrap();
+    let db = ClientDb::new(state).await.unwrap();
     let api = ApiClient::from_config(&workspace, &config).await.unwrap();
+    let password = Some(password.as_str());
     spawn_agent(
         &workspace,
         &db,
         &api,
-        &config.workspace_id,
+        workspace_id,
         "worker",
-        config.encryption_password.as_deref(),
+        password,
         false,
         false,
     )
     .await
     .unwrap();
+    (root, state_root, workspace)
+}
+
+#[tokio::test]
+async fn nested_agent_signal_commands_use_the_shared_workspace_root() {
+    let (_root, state_root, workspace) =
+        setup_worker_workspace("agent-run-context", &[("seed.txt", b"seed")]).await;
 
     let nested_send = run_cli(
         &workspace,
@@ -154,47 +166,10 @@ async fn nested_agent_signal_commands_use_the_shared_workspace_root() {
     }));
 }
 
-async fn setup_worker_workspace(workspace: &Path, workspace_id: &str) {
-    let config = Config {
-        server_url: LOCAL_HUB_URL.into(),
-        workspace_id: workspace_id.into(),
-        encryption_password: Some(generate_password().unwrap()),
-        server_password: None,
-        tls_ca_pem: None,
-        format_version: 3,
-        hub_local: true,
-        relay: None,
-        mesh: None,
-    };
-    save_config(workspace, &config).unwrap();
-    let db = ClientDb::new(ensure_workspace_state(workspace).unwrap())
-        .await
-        .unwrap();
-    let api = ApiClient::from_config(workspace, &config).await.unwrap();
-    spawn_agent(
-        workspace,
-        &db,
-        &api,
-        &config.workspace_id,
-        "worker",
-        config.encryption_password.as_deref(),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-}
-
 #[tokio::test]
 async fn nested_mcp_agent_send_uses_the_shared_workspace_root() {
-    let root = tempfile::tempdir().unwrap();
-    let state_root = std::path::PathBuf::from(
-        std::env::var_os("FEANORFS_HOME").expect("isolated FEANORFS_HOME"),
-    );
-    let workspace = root.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("seed.txt"), b"seed").unwrap();
-    setup_worker_workspace(&workspace, "agent-run-context-mcp").await;
+    let (_root, state_root, workspace) =
+        setup_worker_workspace("agent-run-context-mcp", &[("seed.txt", b"seed")]).await;
 
     let request = serde_json::json!({
         "jsonrpc": "2.0",
@@ -260,15 +235,12 @@ async fn nested_mcp_agent_send_uses_the_shared_workspace_root() {
 
 #[tokio::test]
 async fn nested_mcp_conflicts_keep_resolves_relative_and_absolute_sources() {
-    let root = tempfile::tempdir().unwrap();
-    let state_root = std::path::PathBuf::from(
-        std::env::var_os("FEANORFS_HOME").expect("isolated FEANORFS_HOME"),
-    );
-    let workspace = root.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("conflict.txt"), b"base").unwrap();
-    std::fs::write(workspace.join("absolute-conflict.txt"), b"base").unwrap();
-    setup_worker_workspace(&workspace, "agent-run-context-conflict").await;
+    let files: [(&str, &[u8]); 2] = [
+        ("conflict.txt", b"base"),
+        ("absolute-conflict.txt", b"base"),
+    ];
+    let (root, state_root, workspace) =
+        setup_worker_workspace("agent-run-context-conflict", &files).await;
 
     let worker = agent_dir(&workspace, "worker").unwrap();
     std::fs::write(worker.join("conflict.txt"), b"agent").unwrap();
@@ -280,18 +252,9 @@ async fn nested_mcp_conflicts_keep_resolves_relative_and_absolute_sources() {
         .await
         .unwrap();
     let api = ApiClient::from_config(&workspace, &config).await.unwrap();
-    let land = land_agent(
-        &workspace,
-        &db,
-        &api,
-        &config.workspace_id,
-        "worker",
-        config.encryption_password.as_deref(),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let land = land_agent(&workspace, &db, &api, "worker", false, false)
+        .await
+        .unwrap();
     assert!(land
         .conflicts
         .iter()

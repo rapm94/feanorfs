@@ -216,34 +216,7 @@ pub async fn write_new_durable(dest: &Path, content: &[u8]) -> Result<()> {
     if let Err(error) = result {
         return Err(error.into());
     }
-    sync_parent_directory(&dest).await?;
-    Ok(())
-}
-
-/// Fsync the parent directory of `path` so a completed create-new write
-/// survives power loss. Unix-only: on Windows, directory handles cannot be
-/// opened with `std`, so this is a documented no-op (mirrors
-/// [`crate::fs_util`] policy; see `crate::durable` module docs).
-async fn sync_parent_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let display = parent.to_path_buf();
-        let sync_path = display.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            std::fs::File::open(&sync_path)?.sync_all()
-        })
-        .await
-        .map_err(|join| anyhow::anyhow!("parent directory sync task failed: {join}"))?
-        .map_err(|error| crate::durable::durability_uncertain(&display, error))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    crate::fs_util::sync_parent_directory(&dest).await?;
     Ok(())
 }
 
@@ -398,15 +371,6 @@ pub enum ArtifactRole {
     Original,
     Local,
     Cloud,
-}
-
-pub async fn write_version_file(
-    dest: &Path,
-    state: Option<&FileState>,
-    ctx: &SyncCtx<'_>,
-    path: &str,
-) -> Result<()> {
-    write_version_file_with_policy(dest, state, ctx, path, MaterializationPolicy::BestEffort).await
 }
 
 /// Writes one leg artifact, honoring the materialization policy. The leg is

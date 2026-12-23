@@ -23,14 +23,11 @@ use crate::snapshot::SnapshotEngine;
 use materialize::{materialize_land, MaterializeInput};
 use publish::{inject_land_failure, publish_land, PublishInput};
 
-#[allow(clippy::too_many_arguments)]
 pub async fn land_agent(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     clean_after: bool,
     propose: bool,
 ) -> Result<AgentLandResult> {

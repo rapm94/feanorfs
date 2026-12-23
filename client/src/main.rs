@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-use feanorfs_client::{open_api_client, open_client_db};
+use feanorfs_client::{open_api_client, open_client_db, open_workspace};
 
 #[cfg(test)]
 mod cli_tests {

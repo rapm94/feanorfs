@@ -6,36 +6,12 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{
-    check_agent, do_push_only, do_status, land_agent, load_config, refresh_agent, save_config,
-    spawn_agent, SyncCtx,
-};
-use feanorfs_common::{
-    AgentInboxQuery, AgentMessageInput, AgentMessageKind, AGENT_MESSAGE_MAX_BODY_BYTES,
-};
+use feanorfs_client::{check_agent, land_agent, refresh_agent, SyncCtx};
+use feanorfs_common::{AgentMessageInput, AgentMessageKind, AGENT_MESSAGE_MAX_BODY_BYTES};
 use support::{
-    read_workspace_file, spawn_test_client_with_server, spawn_test_server, write_workspace_file,
-    TEST_PASSWORD, WORKSPACE_ID,
+    collect_files, contains_bytes, make_v3, message, push, read_inbox, read_workspace_file, send,
+    spawn, spawn_test_client_with_server, spawn_test_server, status, write_workspace_file,
 };
-
-fn send_input(to: &str, kind: AgentMessageKind, body: &str, from: &str) -> AgentMessageInput {
-    AgentMessageInput {
-        to: to.to_string(),
-        kind,
-        body: body.to_string(),
-        about_snapshot: None,
-        reply_to: None,
-        from: Some(from.to_string()),
-        about_workspace: None,
-    }
-}
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
-}
 
 #[tokio::test]
 async fn signal_roundtrip_and_cursor_delta_over_http_hub() {
@@ -43,50 +19,25 @@ async fn signal_roundtrip_and_cursor_delta_over_http_hub() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    let pushed = do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let pushed = push(&server.api, &client.db, client.workspace.path()).await;
     assert_eq!(pushed.uploads, 1);
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
     let before = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
 
-    let first = feanorfs_agent_core::send_message(
+    let first = send(
         &ctx,
-        send_input(
-            "mac-test",
-            AgentMessageKind::Request,
-            "Run iOS simulator tests",
-            "linux-dev",
-        ),
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "Run iOS simulator tests",
     )
-    .await
-    .unwrap();
+    .await;
     let after_first = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
-    feanorfs_agent_core::send_message(
-        &ctx,
-        send_input("*", AgentMessageKind::Status, "heads up", "linux-dev"),
-    )
-    .await
-    .unwrap();
+    send(&ctx, "linux-dev", "*", AgentMessageKind::Status, "heads up").await;
     let after_broadcast = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
 
-    let between = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(after_first),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let between = read_inbox(&ctx, "mac-test", Some(after_first), 50).await;
     assert_eq!(
         between.messages.len(),
         1,
@@ -94,16 +45,7 @@ async fn signal_roundtrip_and_cursor_delta_over_http_hub() {
     );
     assert_eq!(between.messages[0].to, "*");
 
-    let full = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let full = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(
         full.messages.len(),
         2,
@@ -111,55 +53,28 @@ async fn signal_roundtrip_and_cursor_delta_over_http_hub() {
     );
     assert!(full.messages.iter().all(|m| m.from == "linux-dev"));
 
-    let delta = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(before.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let delta = read_inbox(&ctx, "mac-test", Some(before.clone()), 50).await;
     assert_eq!(delta.messages.len(), 2);
     assert!(!delta.cursor_reset);
     assert_eq!(delta.cursor, after_broadcast);
 
-    let empty_delta = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(delta.cursor.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let empty_delta = read_inbox(&ctx, "mac-test", Some(delta.cursor.clone()), 50).await;
     assert!(empty_delta.messages.is_empty());
 
-    let unrelated = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "ci1".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let unrelated = read_inbox(&ctx, "ci1", None, 50).await;
     assert_eq!(unrelated.messages.len(), 1);
     assert_eq!(unrelated.messages[0].to, "*");
 
     let reply = feanorfs_agent_core::send_message(
         &ctx,
         AgentMessageInput {
-            to: "linux-dev".into(),
-            kind: AgentMessageKind::Result,
-            body: "Passed 42 tests".into(),
-            about_snapshot: None,
             reply_to: Some(first.message_id.clone()),
-            from: Some("mac-test".into()),
-            about_workspace: None,
+            ..message(
+                "mac-test",
+                "linux-dev",
+                AgentMessageKind::Result,
+                "Passed 42 tests",
+            )
         },
     )
     .await
@@ -181,15 +96,7 @@ async fn signal_snapshots_never_materialize_project_paths() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
 
@@ -197,27 +104,15 @@ async fn signal_snapshots_never_materialize_project_paths() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    feanorfs_agent_core::send_message(
+    send(
         &ctx,
-        send_input(
-            "mac-test",
-            AgentMessageKind::Request,
-            "no files please",
-            "linux-dev",
-        ),
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "no files please",
     )
-    .await
-    .unwrap();
-    feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    .await;
+    read_inbox(&ctx, "mac-test", None, 50).await;
 
     let after: Vec<_> = std::fs::read_dir(client.workspace.path())
         .unwrap()
@@ -240,28 +135,9 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
     let config = make_v3(&client);
     let root = client.workspace.path();
     write_workspace_file(root, "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, root).await;
     for name in ["linux-dev", "mac-test"] {
-        spawn_agent(
-            root,
-            &client.db,
-            &server.api,
-            WORKSPACE_ID,
-            name,
-            Some(TEST_PASSWORD),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        spawn(&server.api, &client.db, root, name).await;
     }
 
     let landed_path = write_workspace_file(
@@ -278,57 +154,34 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
         permissions.set_mode(0o700);
         std::fs::set_permissions(&landed_path, permissions).unwrap();
     }
-    let landed = land_agent(
-        root,
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        "linux-dev",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let landed = land_agent(root, &client.db, &server.api, "linux-dev", false, false)
+        .await
+        .unwrap();
     let landed_id = landed.snapshot_id.unwrap();
     let ctx = SyncCtx::from_config(&server.api, &client.db, root, &config).unwrap();
     let request = feanorfs_agent_core::send_message(
         &ctx,
         AgentMessageInput {
-            to: "mac-test".into(),
-            kind: AgentMessageKind::Request,
-            body: "test the landed snapshot".into(),
             about_snapshot: Some(landed_id.clone()),
-            reply_to: None,
-            from: Some("linux-dev".into()),
-            about_workspace: None,
+            ..message(
+                "linux-dev",
+                "mac-test",
+                AgentMessageKind::Request,
+                "test the landed snapshot",
+            )
         },
     )
     .await
     .unwrap();
 
-    let refreshed = refresh_agent(
-        root,
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        "mac-test",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let refreshed = refresh_agent(root, &client.db, &server.api, "mac-test")
+        .await
+        .unwrap();
     assert_eq!(refreshed.refreshed, vec!["landed.txt"]);
     assert!(refreshed.deferred.is_empty());
-    let mac_status = check_agent(
-        root,
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        "mac-test",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let mac_status = check_agent(root, &client.db, &server.api, "mac-test")
+        .await
+        .unwrap();
     assert!(mac_status.our_changes.is_empty());
     assert!(mac_status.their_changes.is_empty());
     assert!(mac_status.conflicts.is_empty());
@@ -336,13 +189,14 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
     feanorfs_agent_core::send_message(
         &ctx,
         AgentMessageInput {
-            to: "linux-dev".into(),
-            kind: AgentMessageKind::Result,
-            body: "landed snapshot passed".into(),
             about_snapshot: Some(landed_id),
             reply_to: Some(request.message_id),
-            from: Some("mac-test".into()),
-            about_workspace: None,
+            ..message(
+                "mac-test",
+                "linux-dev",
+                AgentMessageKind::Result,
+                "landed snapshot passed",
+            )
         },
     )
     .await
@@ -363,15 +217,7 @@ async fn land_refresh_and_signals_leave_the_shared_worktree_in_sync() {
             "agent land must preserve executable mode"
         );
     }
-    let shared_status = do_status(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let shared_status = status(&server.api, &client.db, root).await;
     assert!(shared_status.upload_required.is_empty());
     assert!(shared_status.download_required.is_empty());
     assert!(shared_status.delete_local.is_empty());
@@ -383,27 +229,14 @@ async fn hub_storage_contains_no_signal_plaintext() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
 
     let body = "unique-plaintext-body-7f3a91c2";
     let sender = "unique-sender-9d2b44e1";
     let recipient = "unique-recipient-5c8e77a3";
-    feanorfs_agent_core::send_message(
-        &ctx,
-        send_input(recipient, AgentMessageKind::Request, body, sender),
-    )
-    .await
-    .unwrap();
+    send(&ctx, sender, recipient, AgentMessageKind::Request, body).await;
 
     let mut files = Vec::new();
     collect_files(server.data_dir(), &mut files);
@@ -426,30 +259,19 @@ async fn inbox_traverses_multi_parent_undo_history() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
     let before = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
 
-    feanorfs_agent_core::send_message(
+    send(
         &ctx,
-        send_input(
-            "mac-test",
-            AgentMessageKind::Request,
-            "first signal",
-            "linux-dev",
-        ),
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "first signal",
     )
-    .await
-    .unwrap();
+    .await;
     let mid = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
 
     // A two-parent undo snapshot sits between the two signals.
@@ -458,28 +280,16 @@ async fn inbox_traverses_multi_parent_undo_history() {
         .unwrap();
     assert_eq!(undo.restored_snapshot_id, before);
 
-    feanorfs_agent_core::send_message(
+    send(
         &ctx,
-        send_input(
-            "mac-test",
-            AgentMessageKind::Request,
-            "second signal",
-            "linux-dev",
-        ),
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "second signal",
     )
-    .await
-    .unwrap();
+    .await;
 
-    let delta = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(before.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let delta = read_inbox(&ctx, "mac-test", Some(before.clone()), 50).await;
     assert!(!delta.cursor_reset, "cursor {before} must remain reachable");
     let bodies: Vec<&str> = delta.messages.iter().map(|m| m.body.as_str()).collect();
     assert!(
@@ -487,16 +297,7 @@ async fn inbox_traverses_multi_parent_undo_history() {
         "graph delta must find signals across the undo merge: {bodies:?}"
     );
 
-    let before_second = feanorfs_agent_core::inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(mid.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let before_second = read_inbox(&ctx, "mac-test", Some(mid.clone()), 50).await;
     assert!(
         before_second
             .messages
@@ -512,25 +313,17 @@ async fn send_validation_failures_leak_no_body_plaintext() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
     let head_before = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
 
     let secret_body = "never-in-errors-4e51d9a7";
-    let oversized = send_input(
+    let oversized = message(
+        "linux-dev",
         "mac-test",
         AgentMessageKind::Request,
         &"x".repeat(AGENT_MESSAGE_MAX_BODY_BYTES + 1),
-        "linux-dev",
     );
     let error = feanorfs_agent_core::send_message(&ctx, oversized)
         .await
@@ -539,15 +332,15 @@ async fn send_validation_failures_leak_no_body_plaintext() {
     assert!(error.to_string().contains("8 KiB"));
 
     let bad_about = AgentMessageInput {
-        to: "mac-test".into(),
-        kind: AgentMessageKind::Request,
-        body: secret_body.to_string(),
         about_snapshot: Some(
             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
         ),
-        reply_to: None,
-        from: Some("linux-dev".into()),
-        about_workspace: None,
+        ..message(
+            "linux-dev",
+            "mac-test",
+            AgentMessageKind::Request,
+            secret_body,
+        )
     };
     let error = feanorfs_agent_core::send_message(&ctx, bad_about)
         .await
@@ -560,24 +353,4 @@ async fn send_validation_failures_leak_no_body_plaintext() {
         head_before,
         "failed sends must not advance the head"
     );
-}
-
-fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }

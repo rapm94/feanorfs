@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::mesh_contract::MeshConfig;
 
@@ -123,24 +123,37 @@ impl std::fmt::Debug for HubInvite {
     }
 }
 
-pub fn encode_invite(invite: &WorkspaceInvite) -> Result<String> {
-    let json = serde_json::to_vec(invite).context("serialize invite")?;
+fn encode(value: &impl Serialize, prefix: &str, max_bytes: usize, label: &str) -> Result<String> {
+    let json = serde_json::to_vec(value).with_context(|| format!("serialize {label}"))?;
     ensure!(
-        INVITE_PREFIX.len() + json.len().saturating_mul(2) <= MAX_WORKSPACE_INVITE_BYTES,
-        "invite payload exceeds encodable size"
+        prefix.len() + json.len().saturating_mul(2) <= max_bytes,
+        "{label} payload exceeds encodable size"
     );
-    Ok(format!("{INVITE_PREFIX}{}", hex_encode(&json)))
+    Ok(format!("{prefix}{}", hex_encode(&json)))
+}
+
+fn decode<T: DeserializeOwned>(
+    token: &str,
+    prefix: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T> {
+    if token.len() > max_bytes {
+        bail!("{label} too long ({})", token.len());
+    }
+    let hex_part = token
+        .strip_prefix(prefix)
+        .with_context(|| format!("{label} must start with {prefix}"))?;
+    let bytes = hex_decode(hex_part).with_context(|| format!("invalid {label} encoding"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("invalid {label} payload"))
+}
+
+pub fn encode_invite(invite: &WorkspaceInvite) -> Result<String> {
+    encode(invite, INVITE_PREFIX, MAX_WORKSPACE_INVITE_BYTES, "invite")
 }
 
 pub fn decode_invite(token: &str) -> Result<WorkspaceInvite> {
-    if token.len() > MAX_WORKSPACE_INVITE_BYTES {
-        bail!("invite too long ({})", token.len());
-    }
-    let hex_part = token
-        .strip_prefix(INVITE_PREFIX)
-        .with_context(|| format!("invite must start with {INVITE_PREFIX}"))?;
-    let bytes = hex_decode(hex_part).context("invalid invite encoding")?;
-    serde_json::from_slice(&bytes).context("invalid invite payload")
+    decode(token, INVITE_PREFIX, MAX_WORKSPACE_INVITE_BYTES, "invite")
 }
 
 pub fn looks_like_invite(s: &str) -> bool {
@@ -148,23 +161,16 @@ pub fn looks_like_invite(s: &str) -> bool {
 }
 
 pub fn encode_hub_invite(invite: &HubInvite) -> Result<String> {
-    let json = serde_json::to_vec(invite).context("serialize hub invite")?;
-    ensure!(
-        HUB_INVITE_PREFIX.len() + json.len().saturating_mul(2) <= MAX_HUB_INVITE_BYTES,
-        "hub invite payload exceeds encodable size"
-    );
-    Ok(format!("{HUB_INVITE_PREFIX}{}", hex_encode(&json)))
+    encode(
+        invite,
+        HUB_INVITE_PREFIX,
+        MAX_HUB_INVITE_BYTES,
+        "hub invite",
+    )
 }
 
 pub fn decode_hub_invite(token: &str) -> Result<HubInvite> {
-    if token.len() > MAX_HUB_INVITE_BYTES {
-        bail!("hub invite too long ({})", token.len());
-    }
-    let hex_part = token
-        .strip_prefix(HUB_INVITE_PREFIX)
-        .with_context(|| format!("hub invite must start with {HUB_INVITE_PREFIX}"))?;
-    let bytes = hex_decode(hex_part).context("invalid hub invite encoding")?;
-    serde_json::from_slice(&bytes).context("invalid hub invite payload")
+    decode(token, HUB_INVITE_PREFIX, MAX_HUB_INVITE_BYTES, "hub invite")
 }
 
 pub fn looks_like_hub_invite(s: &str) -> bool {
@@ -176,15 +182,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    fn nibble(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
+    let nibble = |byte: u8| crate::mesh_contract::hex_nibble(byte.to_ascii_lowercase());
     let bytes = s.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         bail!("hex length must be even");

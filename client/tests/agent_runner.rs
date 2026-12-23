@@ -8,8 +8,8 @@ use feanorfs_agent_core::{
     RunnerAdmissionReject, RunnerAttention, RunnerExecutionMode, RunnerInvocation, RunnerPhase,
     RunnerScopeMode, RunnerStore, RunnerWorkWaitKind,
 };
-use feanorfs_client::{do_push_only, load_config, save_config, spawn_agent, SyncCtx};
-use feanorfs_common::{AgentInboxQuery, AgentMessageInput, AgentMessageKind, AgentSendResult};
+use feanorfs_client::{load_config, save_config, SyncCtx};
+use feanorfs_common::{AgentMessageInput, AgentMessageKind, AgentSendResult};
 use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 use serde_json::json;
@@ -24,9 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+#[cfg(unix)]
+use support::try_sync;
 use support::{
-    spawn_test_client_with_server, spawn_test_server, write_workspace_file, TestClient, TestServer,
-    TEST_PASSWORD, WORKSPACE_ID,
+    message, push, read_inbox, send, spawn, spawn_test_client_with_server, spawn_test_server,
+    write_workspace_file, TestClient, TestServer, WORKSPACE_ID,
 };
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt as _;
@@ -84,27 +86,8 @@ async fn setup_runner_fixture(configure_runner: bool) -> RunnerFixture {
     config.format_version = 3;
     save_config(client.workspace.path(), &config).unwrap();
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        client.workspace.path(),
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        AGENT,
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
+    spawn(&server.api, &client.db, client.workspace.path(), AGENT).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
     let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
@@ -147,20 +130,14 @@ async fn setup_runner_workspace() -> RunnerFixture {
 }
 
 async fn send_request(fixture: &RunnerFixture, to: &str, body: &str) -> AgentSendResult {
-    feanorfs_agent_core::send_message(
+    send(
         &fixture.ctx(),
-        AgentMessageInput {
-            to: to.to_string(),
-            kind: AgentMessageKind::Request,
-            body: body.to_string(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("requester".to_string()),
-            about_workspace: None,
-        },
+        "requester",
+        to,
+        AgentMessageKind::Request,
+        body,
     )
     .await
-    .unwrap()
 }
 
 fn spawn_worker(
@@ -327,17 +304,9 @@ async fn terminals_after(
     fixture: &RunnerFixture,
     cursor: &str,
 ) -> Vec<feanorfs_common::AgentMessage> {
-    feanorfs_agent_core::inbox(
-        &fixture.ctx(),
-        AgentInboxQuery {
-            recipient: "requester".to_string(),
-            after: Some(cursor.to_string()),
-            limit: 1000,
-        },
-    )
-    .await
-    .unwrap()
-    .messages
+    read_inbox(&fixture.ctx(), "requester", Some(cursor.to_string()), 1000)
+        .await
+        .messages
 }
 
 async fn run_cli(workspace: &Path, args: &[&str]) -> std::process::Output {
@@ -357,27 +326,8 @@ async fn setup_runner_scoped(scope_mode: feanorfs_agent_core::RunnerScopeMode) -
     config.format_version = 3;
     save_config(client.workspace.path(), &config).unwrap();
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        client.workspace.path(),
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        AGENT,
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
+    spawn(&server.api, &client.db, client.workspace.path(), AGENT).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
     let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
@@ -1227,27 +1177,8 @@ async fn visible_runner_cli_reconfigures_redacts_resets_and_preserves_agent_on_r
     config.format_version = 3;
     save_config(client.workspace.path(), &config).unwrap();
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        client.workspace.path(),
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        AGENT,
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
+    spawn(&server.api, &client.db, client.workspace.path(), AGENT).await;
     let supervisor_record = tempfile::tempdir().unwrap();
     let mut supervisor = ManualSupervisor::spawn_for_workspace(
         client.workspace.path(),
@@ -1899,16 +1830,13 @@ async fn startup_ambiguous_checkpoint_never_relaunches() {
     let session = store
         .execution_session(fixture.root(), RunnerExecutionMode::Supervised)
         .unwrap();
-    let inbox = feanorfs_agent_core::inbox(
+    let inbox = read_inbox(
         &fixture.ctx(),
-        AgentInboxQuery {
-            recipient: AGENT.to_string(),
-            after: Some(store.committed_cursor().unwrap()),
-            limit: 1000,
-        },
+        AGENT,
+        Some(store.committed_cursor().unwrap()),
+        1000,
     )
-    .await
-    .unwrap();
+    .await;
     session.admit_inbox(&inbox).unwrap();
     let launch = session.begin_next(&inbox.cursor).unwrap();
     assert_eq!(launch.message_id, request.message_id);
@@ -1943,16 +1871,13 @@ async fn startup_running_checkpoint_never_relaunches() {
     let session = store
         .execution_session(fixture.root(), RunnerExecutionMode::Supervised)
         .unwrap();
-    let inbox = feanorfs_agent_core::inbox(
+    let inbox = read_inbox(
         &fixture.ctx(),
-        AgentInboxQuery {
-            recipient: AGENT.to_string(),
-            after: Some(store.committed_cursor().unwrap()),
-            limit: 1000,
-        },
+        AGENT,
+        Some(store.committed_cursor().unwrap()),
+        1000,
     )
-    .await
-    .unwrap();
+    .await;
     session.admit_inbox(&inbox).unwrap();
     let launch = session.begin_next(&inbox.cursor).unwrap();
     session
@@ -2132,15 +2057,12 @@ async fn send_filler_signals(fixture: &RunnerFixture, to: &str, count: usize) {
     for index in 0..count {
         feanorfs_agent_core::send_message(
             &fixture.ctx(),
-            feanorfs_common::AgentMessageInput {
-                to: to.to_string(),
-                kind: feanorfs_common::AgentMessageKind::Status,
-                body: format!("filler-{index}"),
-                about_snapshot: None,
-                reply_to: None,
-                from: Some("human".to_string()),
-                about_workspace: None,
-            },
+            message(
+                "human",
+                to,
+                feanorfs_common::AgentMessageKind::Status,
+                &format!("filler-{index}"),
+            ),
         )
         .await
         .unwrap();
@@ -2155,9 +2077,7 @@ async fn materialize_agent(fixture: &RunnerFixture) {
         fixture.root(),
         &fixture.client.db,
         &fixture._server.api,
-        WORKSPACE_ID,
         AGENT,
-        Some(TEST_PASSWORD),
     )
     .await
     .unwrap();
@@ -2895,13 +2815,11 @@ async fn guarded_scoped_land(
     let session = store
         .execution_session(fixture.root(), RunnerExecutionMode::Supervised)
         .unwrap();
-    let landed = feanorfs_agent_core::land_agent_guarded_scoped(
+    let landed = feanorfs_agent_core::land_agent_guarded(
         fixture.root(),
         &fixture.client.db,
         &fixture._server.api,
-        WORKSPACE_ID,
         AGENT,
-        Some(TEST_PASSWORD),
         &session,
         Some(scope),
     )
@@ -3097,15 +3015,7 @@ async fn scoped_land_keeps_mixed_in_and_out_of_scope_operations_partitioned() {
     ] {
         write_workspace_file(fixture.root(), rel, bytes).await;
     }
-    do_push_only(
-        &fixture._server.api,
-        &fixture.client.db,
-        fixture.root(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&fixture._server.api, &fixture.client.db, fixture.root()).await;
     materialize_agent(&fixture).await;
 
     let task = "mixed-ops";
@@ -3308,15 +3218,7 @@ async fn sigterm_stops_an_interactive_run_while_new_heads_keep_arriving() {
             write_workspace_file(other.workspace.path(), "churn.txt", content.as_bytes()).await;
             // A pass may lose the head race to the controller; the next one
             // publishes instead.
-            let pass = feanorfs_client::commands::do_sync(
-                &fixture._server.api,
-                &other.db,
-                other.workspace.path(),
-                WORKSPACE_ID,
-                Some(TEST_PASSWORD),
-                false,
-            )
-            .await;
+            let pass = try_sync(&fixture._server.api, &other.db, other.workspace.path()).await;
             published.set(published.get() + u32::from(pass.is_ok()));
         }
     };
@@ -3450,15 +3352,7 @@ async fn same_path_set_with_different_operations_is_not_deduped() {
     // Seed out.txt into the base so the same path can be a Modify first and
     // a Delete second (same task, same intent, different operations).
     write_workspace_file(fixture.root(), "out.txt", b"base-out").await;
-    do_push_only(
-        &fixture._server.api,
-        &fixture.client.db,
-        fixture.root(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&fixture._server.api, &fixture.client.db, fixture.root()).await;
     materialize_agent(&fixture).await;
     let task = "dup-ops";
     let intent = work_propose(&fixture, task, 1, &["src/**"], Some(AGENT)).await;

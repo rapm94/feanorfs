@@ -24,12 +24,12 @@ use crate::local::ClientDb;
 use crate::paths::{agent_base_ref, agent_dir, agent_root, agents_dir, validate_name};
 pub use check::check_agent;
 pub use continuous::{
-    build_status, classify_continuous_error, land_agent_continuous, land_agent_continuous_scoped,
-    land_agent_guarded, land_agent_guarded_scoped, land_agent_runner_owned,
-    land_agent_runner_owned_scoped, live_continuous_status, live_reconciliation_health,
-    probe_agent_state, read_continuous_status, refresh_agent_continuous,
-    refresh_agent_runner_owned, verify_agent_worktree, write_continuous_status,
-    ContinuousErrorClass, ContinuousOwnerLock, ContinuousProbe, LiveReconciliationHealth,
+    bounded_detail, build_status, classify_continuous_error, land_agent_continuous,
+    land_agent_guarded, land_agent_runner_owned, live_continuous_status,
+    live_reconciliation_health, probe_agent_state, read_continuous_status,
+    refresh_agent_continuous, refresh_agent_runner_owned, verify_agent_worktree,
+    write_continuous_status, ContinuousErrorClass, ContinuousOwnerLock, ContinuousProbe,
+    LiveReconciliationHealth,
 };
 pub use land::land_agent;
 pub use refresh::{refresh_agent, refresh_agent_guarded, refresh_agent_with_options};
@@ -55,16 +55,13 @@ pub struct RefreshOptions {
     pub replace: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn commit_agent(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    workspace_id: &str,
     name: &str,
-    password: Option<&str>,
 ) -> Result<feanorfs_common::AgentCommitResult> {
-    let land = land_agent(base, db, api, workspace_id, name, password, false, false).await?;
+    let land = land_agent(base, db, api, name, false, false).await?;
     Ok(feanorfs_common::AgentCommitResult {
         agent_name: land.agent_name,
         our_changes: land.our_changes,
@@ -73,7 +70,7 @@ pub async fn commit_agent(
     })
 }
 
-pub async fn list_agents(base: &Path, _db: &ClientDb) -> Result<Vec<String>> {
+pub async fn list_agents(base: &Path) -> Result<Vec<String>> {
     let mut visible = Vec::new();
     let mut entries = match fs::read_dir(agents_dir(base)?).await {
         Ok(entries) => entries,
@@ -166,10 +163,9 @@ pub async fn hibernate_agent(base: &Path, name: &str) -> Result<HibernateResult>
 /// Per-agent failures stay warnings so one unreadable worktree does not block
 /// the rest of the sweep.
 pub async fn prune_idle_agents(base: &Path, max_idle: Duration) -> Result<Vec<HibernateResult>> {
-    let state = crate::workspace_layout::ensure_workspace_state(base)?;
-    let db = ClientDb::new(&state).await?;
+    ClientDb::new(crate::workspace_layout::ensure_workspace_state(base)?).await?;
     let mut pruned = Vec::new();
-    for name in list_agents(base, &db).await? {
+    for name in list_agents(base).await? {
         let idle = match agent_last_activity(base, &name) {
             Ok(last) => SystemTime::now().duration_since(last).unwrap_or_default(),
             Err(error) => {

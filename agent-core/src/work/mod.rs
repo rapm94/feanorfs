@@ -29,6 +29,7 @@ pub use actions::{
     work_amend, work_block, work_complete, work_decide, work_propose, work_settle, work_status,
     work_yield,
 };
+pub(crate) use reducer::overlap_claim_matches;
 pub use reducer::{
     WorkAmendmentRecord, WorkAuthorRestore, WorkDecisionRecord, WorkDecisionRestore,
     WorkEvidenceRecord, WorkPendingRecord, WorkProposalRecord, WorkStateFile, WorkStore,

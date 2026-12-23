@@ -150,9 +150,7 @@ fn parse_target(raw: &str) -> anyhow::Result<ParsedTarget> {
 /// (unreachable hub, oversized state) never exits the worker into a supervisor
 /// restart loop that rescans the whole folder on each respawn.
 pub(crate) async fn run_supervised_watch(work_dir: &Path) -> anyhow::Result<()> {
-    let config = load_config(work_dir)?;
-    let db = crate::open_client_db(work_dir).await?;
-    let api = crate::open_api_client(work_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(work_dir).await?;
     watch::run_watch(
         watch::WatchTarget {
             api: &api,

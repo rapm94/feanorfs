@@ -377,7 +377,7 @@ fn enqueue_killed_child(reaper: &'static ChildReaper) -> (u32, ReapTicket) {
     (pid, ready.enqueue(child))
 }
 
-async fn wait_for_reaper_idle(reaper: &'static ChildReaper) {
+pub(in crate::cli) async fn wait_for_reaper_idle(reaper: &'static ChildReaper) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !reaper.is_idle() {
             tokio::time::sleep(Duration::from_millis(10)).await;

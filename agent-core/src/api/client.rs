@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::hub::LocalHub;
-use crate::local::{load_config, Config};
+use crate::local::Config;
 
-use super::transport::{request_error_status, request_status_error};
+use super::transport::{ensure_authorized, request_error_status, request_status_error};
 use super::{
     ApiClient, Backend, ExpectedStatus, ResponseReadError, BUSY_RETRY_BASE, BUSY_RETRY_CAP_FACTOR,
     HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, MAX_API_RESPONSE_BYTES, MAX_IN_FLIGHT_UPLOAD_REQUESTS,
@@ -21,17 +21,7 @@ impl ApiClient {
     pub fn new(server_url: &str, server_password: Option<&str>) -> Self {
         let client = Self::build_http_client(None, None)
             .expect("build FeanorFS HTTP client with default transport timeouts");
-        Self {
-            backend: Backend::Http {
-                client,
-                server_url: server_url.trim_end_matches('/').to_string(),
-                _tunnel: None,
-            },
-            server_password: server_password.map(str::to_string),
-            migration_token: None,
-            upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
-            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        }
+        Self::over_http(client, server_url, server_password)
     }
 
     pub fn new_with_tls(
@@ -68,17 +58,7 @@ impl ApiClient {
     ) -> Result<Self> {
         let client = Self::build_http_client(tls_ca_pem, resolution)
             .context("build FeanorFS HTTP client")?;
-        Ok(Self {
-            backend: Backend::Http {
-                client,
-                server_url: server_url.trim_end_matches('/').to_string(),
-                _tunnel: None,
-            },
-            server_password: server_password.map(str::to_string),
-            migration_token: None,
-            upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
-            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        })
+        Ok(Self::over_http(client, server_url, server_password))
     }
 
     /// Builds the shared hub HTTP client with bounded connect/read timeouts
@@ -117,22 +97,25 @@ impl ApiClient {
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout);
         let client = builder.build().context("build test FeanorFS HTTP client")?;
-        Ok(Self {
-            backend: Backend::Http {
-                client,
-                server_url: server_url.trim_end_matches('/').to_string(),
-                _tunnel: None,
-            },
-            server_password: server_password.map(str::to_string),
-            migration_token: None,
-            upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
-            confirmed_format_v3: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        })
+        Ok(Self::over_http(client, server_url, server_password))
+    }
+
+    fn over_http(client: Client, server_url: &str, server_password: Option<&str>) -> Self {
+        let backend = Backend::Http {
+            client,
+            server_url: server_url.trim_end_matches('/').to_string(),
+            _tunnel: None,
+        };
+        Self::with_backend(backend, server_password.map(str::to_string))
     }
 
     pub fn local(hub: Arc<LocalHub>, server_password: Option<String>) -> Self {
+        Self::with_backend(Backend::Local(hub), server_password)
+    }
+
+    fn with_backend(backend: Backend, server_password: Option<String>) -> Self {
         Self {
-            backend: Backend::Local(hub),
+            backend,
             server_password,
             migration_token: None,
             upload_requests: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_UPLOAD_REQUESTS)),
@@ -140,20 +123,11 @@ impl ApiClient {
         }
     }
 
-    pub async fn open_for_workspace(workspace: &Path) -> Result<Self> {
-        let config = load_config(workspace)?;
-        Self::from_config(workspace, &config).await
-    }
-
     pub async fn from_config(workspace: &Path, config: &Config) -> Result<Self> {
-        if config.is_local_hub() {
-            let hub_dir = config.hub_data_dir(workspace)?;
-            let hub = LocalHub::open(hub_dir, config.server_password.clone()).await?;
-            Ok(Self::local(hub, config.server_password.clone()))
-        } else if let Some(relay) = config
+        if let Some(relay) = config
             .relay
             .as_ref()
-            .filter(|_| !url_is_loopback(&config.server_url))
+            .filter(|_| !config.is_local_hub() && !url_is_loopback(&config.server_url))
         {
             Self::new_with_relay(
                 &config.server_url,
@@ -233,11 +207,7 @@ impl ApiClient {
         let (status, body) = self
             .raw_request(http::Method::GET, path, query, Bytes::new(), None)
             .await?;
-        if status == http::StatusCode::UNAUTHORIZED {
-            bail!(
-                "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-            );
-        }
+        ensure_authorized(status)?;
         if !status.is_success() {
             return Err(request_status_error("GET", path, status, &body));
         }
@@ -269,11 +239,7 @@ impl ApiClient {
                 Some("application/json"),
             )
             .await?;
-        if status == http::StatusCode::UNAUTHORIZED {
-            bail!(
-                "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-            );
-        }
+        ensure_authorized(status)?;
         if !status.is_success() {
             return Err(request_status_error("POST", path, status, &bytes));
         }
@@ -327,11 +293,7 @@ impl ApiClient {
             tracing::debug!(path, attempt, ?delay, "hub is busy; retrying");
             tokio::time::sleep(delay).await;
         };
-        if status == http::StatusCode::UNAUTHORIZED {
-            bail!(
-                "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-            );
-        }
+        ensure_authorized(status)?;
         if !status.is_success() {
             return Err(request_status_error("POST", path, status, &bytes));
         }
@@ -388,7 +350,6 @@ impl ApiClient {
                             self.server_password.as_deref(),
                             self.migration_token.as_deref(),
                         ),
-                        content_type,
                     )
                     .await?;
                 self.read_response_local(resp, ExpectedStatus::Any, MAX_API_RESPONSE_BYTES)

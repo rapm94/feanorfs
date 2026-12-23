@@ -6,11 +6,11 @@ use feanorfs_agent_core::objects::{
     is_peer_secret_path, ObjectStore, VirtualGrepBudget, VirtualGrepMatch,
 };
 use feanorfs_agent_core::{wait_for_head_change, ApiClient, ClientDb, HeadWaitOutcome};
+use feanorfs_client::watch::{changed_peer_paths, summarize_peer_paths};
 use feanorfs_client::{open_api_client, open_client_db, SyncCtx};
 use feanorfs_common::git_baseline::GitBaseline;
-use feanorfs_common::{PeerEvent, PeerEventKind, TreeChangeKind, TreeEntry, MAX_TREE_OUTPUT_PATHS};
+use feanorfs_common::{PeerEvent, PeerEventKind, TreeChangeKind, TreeEntry};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,8 +27,6 @@ const MAX_CAT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
 /// First-parent snapshots scanned when locating the Git baseline for `--wip`.
 const BASELINE_SCAN_DEPTH: usize = 32;
-/// Bounded peer-event detail text.
-pub(super) const MAX_EVENT_DETAIL_BYTES: usize = 500;
 
 #[derive(Serialize)]
 pub(crate) struct PeerDirEntry {
@@ -123,14 +121,6 @@ async fn snapshot_root(
     Ok((snapshot_id, root))
 }
 
-fn join_path(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}/{name}")
-    }
-}
-
 fn entry_kind(entry: &TreeEntry) -> &'static str {
     match &entry.kind {
         feanorfs_common::TreeEntryKind::Dir => "dir",
@@ -152,7 +142,7 @@ pub(crate) async fn dir_view(
     let prefix = prefix.unwrap_or("").trim_end_matches('/');
     let mut entries = Vec::new();
     for entry in store.list_dir(&root, prefix).await? {
-        let path = join_path(prefix, &entry.name);
+        let path = feanorfs_common::join_path(prefix, &entry.name);
         if is_peer_secret_path(&path) {
             continue;
         }
@@ -438,50 +428,6 @@ pub(super) async fn run_diff(
     Ok(())
 }
 
-/// Paths matched by the peer's watch (or expose) globs in both snapshots, so
-/// deletions are still reported. `None` means every changed path is watched.
-async fn watched_paths(
-    store: &ObjectStore<'_, '_>,
-    before_root: &str,
-    after_root: &str,
-    globs: &[String],
-) -> Result<Option<HashSet<String>>> {
-    if globs.is_empty() {
-        return Ok(None);
-    }
-    let mut paths = HashSet::new();
-    for glob in globs {
-        for root in [before_root, after_root] {
-            for path in store
-                .find_paths(root, glob, true, MAX_TREE_OUTPUT_PATHS)
-                .await?
-            {
-                paths.insert(path);
-            }
-        }
-    }
-    Ok(Some(paths))
-}
-
-pub(super) fn summarize_paths(paths: &[String]) -> String {
-    let mut detail = String::new();
-    for path in paths {
-        if !detail.is_empty() {
-            if detail.len() + path.len() + 2 > MAX_EVENT_DETAIL_BYTES {
-                detail.push_str(", ...");
-                break;
-            }
-            detail.push_str(", ");
-        }
-        detail.push_str(path);
-    }
-    if detail.is_empty() {
-        "watched paths changed".to_string()
-    } else {
-        detail
-    }
-}
-
 pub(crate) async fn watch_view(
     current_dir: &Path,
     alias: &str,
@@ -529,23 +475,13 @@ pub(crate) async fn watch_view(
         });
     };
     let next_root = store.get_snapshot(&next).await?.root;
-    let changes = store.diff_tree_roots(&head_root, &next_root, true).await?;
-    let watched = watched_paths(&store, &head_root, &next_root, globs).await?;
-    let paths = changes
-        .into_iter()
-        .filter(|change| {
-            watched
-                .as_ref()
-                .is_none_or(|set| set.contains(&change.path))
-        })
-        .map(|change| change.path)
-        .collect::<Vec<_>>();
+    let paths = changed_peer_paths(&store, &head_root, &next_root, globs).await?;
 
     let event = if paths.is_empty() {
         None
     } else {
         let state = fleet_state()?;
-        let detail = summarize_paths(&paths);
+        let detail = summarize_peer_paths(&paths);
         let events = record_peer_event(
             &state,
             PeerEventKind::Connected,

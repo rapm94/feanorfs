@@ -2,11 +2,14 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_cat, do_hydrate, do_pull_only, do_sync};
+#[cfg(unix)]
+use feanorfs_client::{do_cat, do_hydrate};
 
+#[cfg(unix)]
+use support::{pull_lazy, WORKSPACE_ID};
 use support::{
-    read_workspace_file, spawn_test_client_with_server, spawn_test_server, state_path,
-    write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
+    read_workspace_file, resume_sync, spawn_sync_paused_at, spawn_test_client_with_server,
+    spawn_test_server, state_path, sync, try_sync, write_workspace_file, TEST_PASSWORD,
 };
 
 #[cfg(unix)]
@@ -18,26 +21,8 @@ async fn structural_transition_preserves_untracked_symlink_children() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "node/child.txt", b"child").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     symlink(
         "child.txt",
         second.workspace.path().join("node/untracked-link"),
@@ -48,27 +33,11 @@ async fn structural_transition_preserves_untracked_symlink_children() {
         .await
         .unwrap();
     write_workspace_file(first.workspace.path(), "node", b"replacement").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
-    let error = do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("untracked symlink must block directory replacement");
+    let error = try_sync(&server.api, &second.db, second.workspace.path())
+        .await
+        .expect_err("untracked symlink must block directory replacement");
     assert!(error.to_string().contains("untracked entry"));
     assert_eq!(
         read_workspace_file(second.workspace.path(), "node/child.txt").await,
@@ -88,47 +57,11 @@ async fn windows_user_parent_created_after_validation_survives_rollback() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "new/nested/file.txt", b"remote").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let second_path = second.workspace.path().to_path_buf();
     let second_state = state_path(&second_path);
-    tokio::fs::write(
-        second_state.join("test-sync-pause"),
-        b"after-final-validation-1",
-    )
-    .await
-    .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "after-final-validation-1").await;
 
     // The parent was absent when validation paused, but belongs to the user
     // when the publication helper observes it. Rollback must not infer that
@@ -136,16 +69,10 @@ async fn windows_user_parent_created_after_validation_survives_rollback() {
     tokio::fs::create_dir_all(second_path.join("new/nested"))
         .await
         .unwrap();
-    tokio::fs::write(
-        second_state.join("test-materialize-failpoint"),
-        b"after-publish-mutation-1",
-    )
-    .await
-    .unwrap();
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
+    support::fail_materialization_at(&second_state, "after-publish-mutation-1").await;
+    resume_sync(&second_state).await;
+    sync_task
         .await
-        .unwrap();
-    sync.await
         .unwrap()
         .expect_err("injected publication failure must abort the sync");
 
@@ -170,26 +97,8 @@ async fn windows_directory_to_file_rollback_restores_removed_parent() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "d/f", b"old").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     tokio::fs::remove_file(first.workspace.path().join("d/f"))
         .await
         .unwrap();
@@ -197,16 +106,7 @@ async fn windows_directory_to_file_rollback_restores_removed_parent() {
         .await
         .unwrap();
     write_workspace_file(first.workspace.path(), "d", b"remote-new").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let original_file = second.workspace.path().join("d/f");
     let mut readonly_permissions = std::fs::metadata(&original_file).unwrap().permissions();
@@ -221,16 +121,9 @@ async fn windows_directory_to_file_rollback_restores_removed_parent() {
     )
     .await
     .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("directory-to-file publication failure must roll back");
+    try_sync(&server.api, &second.db, second.workspace.path())
+        .await
+        .expect_err("directory-to-file publication failure must roll back");
 
     assert_eq!(
         read_workspace_file(second.workspace.path(), "d/f").await,
@@ -265,26 +158,8 @@ async fn windows_directory_to_file_recovery_restores_removed_parent_before_retry
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "d/f", b"old").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     tokio::fs::remove_file(first.workspace.path().join("d/f"))
         .await
         .unwrap();
@@ -292,50 +167,15 @@ async fn windows_directory_to_file_recovery_restores_removed_parent_before_retry
         .await
         .unwrap();
     write_workspace_file(first.workspace.path(), "d", b"remote-new").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let before_cache = second.db.get_cache_entries().await.unwrap();
     let second_path = second.workspace.path().to_path_buf();
     let second_state = state_path(&second_path);
-    tokio::fs::write(second_state.join("test-sync-pause"), b"after-publish-1")
-        .await
-        .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    sync.abort();
-    assert!(sync.await.unwrap_err().is_cancelled());
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "after-publish-1").await;
+    sync_task.abort();
+    assert!(sync_task.await.unwrap_err().is_cancelled());
+    resume_sync(&second_state).await;
     assert!(std::fs::read_dir(&second_path)
         .unwrap()
         .filter_map(Result::ok)
@@ -348,16 +188,9 @@ async fn windows_directory_to_file_recovery_restores_removed_parent_before_retry
     // restored pre-transaction bytes observable while proving the journal is
     // no longer a wedge if the next hub attempt is unavailable.
     let unavailable = feanorfs_client::ApiClient::new("http://127.0.0.1:1", None);
-    do_sync(
-        &unavailable,
-        &second.db,
-        &second_path,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("recovery should finish before the unavailable retry fails");
+    try_sync(&unavailable, &second.db, &second_path)
+        .await
+        .expect_err("recovery should finish before the unavailable retry fails");
     assert_eq!(read_workspace_file(&second_path, "d/f").await, b"old");
     assert!(second_path.join("d").is_dir());
     let cache_after = second.db.get_cache_entries().await.unwrap();
@@ -382,26 +215,8 @@ async fn windows_directory_to_file_recovery_before_first_publication_restores_pa
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "d/f", b"old").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     tokio::fs::remove_file(first.workspace.path().join("d/f"))
         .await
         .unwrap();
@@ -409,48 +224,12 @@ async fn windows_directory_to_file_recovery_before_first_publication_restores_pa
         .await
         .unwrap();
     write_workspace_file(first.workspace.path(), "d", b"remote-new").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let before_cache = second.db.get_cache_entries().await.unwrap();
     let second_path = second.workspace.path().to_path_buf();
     let second_state = state_path(&second_path);
-    tokio::fs::write(
-        second_state.join("test-sync-pause"),
-        b"after-final-validation-1",
-    )
-    .await
-    .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "after-final-validation-1").await;
     let stage = std::fs::read_dir(&second_path)
         .unwrap()
         .filter_map(Result::ok)
@@ -469,24 +248,15 @@ async fn windows_directory_to_file_recovery_before_first_publication_restores_pa
     assert!(journal["published_paths"].is_null());
     assert!(journal["publishing_path"].is_null());
 
-    sync.abort();
-    assert!(sync.await.unwrap_err().is_cancelled());
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    sync_task.abort();
+    assert!(sync_task.await.unwrap_err().is_cancelled());
+    resume_sync(&second_state).await;
     assert!(stage.exists());
 
     let unavailable = feanorfs_client::ApiClient::new("http://127.0.0.1:1", None);
-    do_sync(
-        &unavailable,
-        &second.db,
-        &second_path,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("recovery should finish before the unavailable retry fails");
+    try_sync(&unavailable, &second.db, &second_path)
+        .await
+        .expect_err("recovery should finish before the unavailable retry fails");
     assert_eq!(read_workspace_file(&second_path, "d/f").await, b"old");
     assert!(second_path.join("d").is_dir());
     assert!(!second_path.join("d").is_file());
@@ -551,26 +321,8 @@ async fn upload_source_replaced_by_symlink_after_scan_never_reaches_head() {
     let server = spawn_test_server().await;
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     let original_head = server.api.get_head(WORKSPACE_ID).await.unwrap();
 
     write_workspace_file(first.workspace.path(), "leak.txt", b"innocent").await;
@@ -581,31 +333,7 @@ async fn upload_source_replaced_by_symlink_after_scan_never_reaches_head() {
     let first_path = first.workspace.path().to_path_buf();
     let held = first.workspace.path().join("held-innocent.txt");
     let first_state = state_path(&first_path);
-    tokio::fs::write(first_state.join("test-sync-pause"), b"after-negotiate")
-        .await
-        .unwrap();
-    let url = server.url.clone();
-    let task_path = first_path.clone();
-    let task_state = first_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = first_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let sync_task = spawn_sync_paused_at(&server, &first_path, "after-negotiate").await;
     tokio::fs::rename(first_path.join("leak.txt"), &held)
         .await
         .unwrap();
@@ -614,11 +342,10 @@ async fn upload_source_replaced_by_symlink_after_scan_never_reaches_head() {
         first_path.join("leak.txt"),
     )
     .unwrap();
-    tokio::fs::remove_file(first_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    resume_sync(&first_state).await;
 
-    sync.await
+    sync_task
+        .await
         .unwrap()
         .expect_err("a symlink substituted after scanning must abort upload");
     assert_eq!(
@@ -631,16 +358,7 @@ async fn upload_source_replaced_by_symlink_after_scan_never_reaches_head() {
             .unwrap(),
         b"outside-secret"
     );
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
     assert!(!second.workspace.path().join("leak.txt").exists());
 }
 
@@ -653,37 +371,10 @@ async fn symlink_ancestor_inserted_before_backup_cannot_move_outside_file() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "dir/file.txt", b"old").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     write_workspace_file(first.workspace.path(), "dir/file.txt", b"remote-new").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let outside = tempfile::tempdir().unwrap();
     tokio::fs::write(outside.path().join("file.txt"), b"outside-must-survive")
@@ -692,40 +383,14 @@ async fn symlink_ancestor_inserted_before_backup_cannot_move_outside_file() {
     let second_path = second.workspace.path().to_path_buf();
     let held = second.workspace.path().join("held-dir");
     let second_state = state_path(&second_path);
-    tokio::fs::write(second_state.join("test-sync-pause"), b"before-backup-1")
-        .await
-        .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "before-backup-1").await;
     tokio::fs::rename(second_path.join("dir"), &held)
         .await
         .unwrap();
     symlink(outside.path(), second_path.join("dir")).unwrap();
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    resume_sync(&second_state).await;
 
-    let error = sync
+    let error = sync_task
         .await
         .unwrap()
         .expect_err("a symlink ancestor must abort backup");
@@ -767,74 +432,18 @@ async fn symlink_ancestor_inserted_before_publication_cannot_escape_workspace() 
     let server = spawn_test_server().await;
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     write_workspace_file(first.workspace.path(), "dir/file.txt", b"remote").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let outside = tempfile::tempdir().unwrap();
     let second_path = second.workspace.path().to_path_buf();
     let second_state = state_path(&second_path);
-    tokio::fs::write(
-        second_state.join("test-sync-pause"),
-        b"after-final-validation-1",
-    )
-    .await
-    .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "after-final-validation-1").await;
     symlink(outside.path(), second_path.join("dir")).unwrap();
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
-        .await
-        .unwrap();
-    let error = sync
+    resume_sync(&second_state).await;
+    let error = sync_task
         .await
         .unwrap()
         .expect_err("a symlink ancestor must abort publication");
@@ -863,84 +472,24 @@ async fn windows_cancelled_activation_refuses_in_place_edit_during_recovery() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "a.txt", b"old").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
     write_workspace_file(first.workspace.path(), "a.txt", b"remote-new").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
 
     let second_path = second.workspace.path().to_path_buf();
     let second_state = state_path(&second_path);
-    tokio::fs::write(second_state.join("test-sync-pause"), b"after-publish-1")
-        .await
-        .unwrap();
-    let url = server.url.clone();
-    let task_path = second_path.clone();
-    let task_state = second_state.clone();
-    let sync = tokio::spawn(async move {
-        let api = feanorfs_client::ApiClient::new(&url, None);
-        let db = feanorfs_client::ClientDb::new(task_state).await.unwrap();
-        do_sync(
-            &api,
-            &db,
-            &task_path,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-    });
-    let reached = second_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    sync.abort();
-    assert!(sync.await.unwrap_err().is_cancelled());
-    tokio::fs::remove_file(second_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    let sync_task = spawn_sync_paused_at(&server, &second_path, "after-publish-1").await;
+    sync_task.abort();
+    assert!(sync_task.await.unwrap_err().is_cancelled());
+    resume_sync(&second_state).await;
 
     // The destination and stage/new/a.txt are hard links. An in-place edit of
     // either path changes both, so identity alone must not authorize recovery.
     write_workspace_file(&second_path, "a.txt", b"user-edit-before-recovery").await;
-    let error = do_sync(
-        &server.api,
-        &second.db,
-        &second_path,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("recovery must refuse an in-place edit of the published hard link");
+    let error = try_sync(&server.api, &second.db, &second_path)
+        .await
+        .expect_err("recovery must refuse an in-place edit of the published hard link");
     assert!(format!("{error:#}").contains("changed"));
     assert_eq!(
         read_workspace_file(&second_path, "a.txt").await,
@@ -972,16 +521,7 @@ async fn old_journal_nested_ancestor_survives_recovery() {
     let server = spawn_test_server().await;
     let client = spawn_test_client_with_server(&server).await;
     write_workspace_file(client.workspace.path(), "nested/recover.txt", b"old").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
 
     let stage = client
         .workspace
@@ -1046,16 +586,7 @@ async fn old_journal_nested_ancestor_survives_recovery() {
     .await
     .unwrap();
 
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
     assert_eq!(
         read_workspace_file(client.workspace.path(), "nested/recover.txt").await,
         b"old"
@@ -1072,16 +603,7 @@ async fn interrupted_recovery_rejects_symlink_ancestor_and_retains_every_copy() 
     let server = spawn_test_server().await;
     let client = spawn_test_client_with_server(&server).await;
     write_workspace_file(client.workspace.path(), "dir/recover.txt", b"old").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
 
     let stage = client
         .workspace
@@ -1138,16 +660,9 @@ async fn interrupted_recovery_rejects_symlink_ancestor_and_retains_every_copy() 
         .unwrap();
     symlink(outside.path(), client.workspace.path().join("dir")).unwrap();
 
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("recovery must fail closed when an ancestor becomes a symlink");
+    try_sync(&server.api, &client.db, client.workspace.path())
+        .await
+        .expect_err("recovery must fail closed when an ancestor becomes a symlink");
     assert_eq!(
         tokio::fs::read(outside.path().join("recover.txt"))
             .await
@@ -1175,27 +690,9 @@ async fn hydrate_rejects_symlinked_ancestor_without_touching_outside_file() {
     let server = spawn_test_server().await;
     let uploader = spawn_test_client_with_server(&server).await;
     write_workspace_file(uploader.workspace.path(), "dir/lazy.txt", b"remote-content").await;
-    do_sync(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &uploader.db, uploader.workspace.path()).await;
     let lazy = spawn_test_client_with_server(&server).await;
-    do_pull_only(
-        &server.api,
-        &lazy.db,
-        lazy.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        true,
-    )
-    .await
-    .unwrap();
+    pull_lazy(&server.api, &lazy.db, lazy.workspace.path()).await;
 
     let held = lazy.workspace.path().join("held-dir");
     tokio::fs::rename(lazy.workspace.path().join("dir"), &held)

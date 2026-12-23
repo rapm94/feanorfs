@@ -123,12 +123,11 @@ pub use resolution_contract::{
     OwnerDesignationMethod, PreventionReason, ResolutionJob, ResolutionOutcome, ResolutionProfile,
     ResolutionResult, ResolutionRevokeReason, ResolutionStaleKind, VerificationPolicyRef,
     RESOLUTION_DEFAULT_VERIFICATION_TIMEOUT_MS, RESOLUTION_DIAGNOSTIC_BYTES,
-    RESOLUTION_FINGERPRINT_DOMAIN, RESOLUTION_JOB_DISCRIMINATOR, RESOLUTION_MAX_ADDITIONAL_PATHS,
-    RESOLUTION_MAX_ARTIFACTS, RESOLUTION_MAX_ATTEMPT, RESOLUTION_MAX_CANDIDATE_BYTES,
-    RESOLUTION_MAX_CAUSAL_REFS, RESOLUTION_MAX_DIAGNOSTICS, RESOLUTION_MAX_HASH_BYTES,
-    RESOLUTION_MAX_ID_BYTES, RESOLUTION_MAX_INTENT_IDS, RESOLUTION_MAX_LEG_BYTES,
-    RESOLUTION_MAX_OUTPUT_PATHS, RESOLUTION_MAX_PROFILE_BYTES, RESOLUTION_MAX_QUESTION_BYTES,
-    RESOLUTION_MAX_REASON_BYTES, RESOLUTION_MAX_TIMEOUT_MS,
+    RESOLUTION_FINGERPRINT_DOMAIN, RESOLUTION_JOB_DISCRIMINATOR, RESOLUTION_MAX_ARTIFACTS,
+    RESOLUTION_MAX_ATTEMPT, RESOLUTION_MAX_CANDIDATE_BYTES, RESOLUTION_MAX_CAUSAL_REFS,
+    RESOLUTION_MAX_DIAGNOSTICS, RESOLUTION_MAX_ID_BYTES, RESOLUTION_MAX_INTENT_IDS,
+    RESOLUTION_MAX_LEG_BYTES, RESOLUTION_MAX_OUTPUT_PATHS, RESOLUTION_MAX_PROFILE_BYTES,
+    RESOLUTION_MAX_QUESTION_BYTES, RESOLUTION_MAX_REASON_BYTES, RESOLUTION_MAX_TIMEOUT_MS,
     RESOLUTION_MAX_VERIFICATION_SUMMARY_BYTES, RESOLUTION_SCHEMA_VERSION,
     RESOLUTION_VERIFICATION_CONFIG_REF, RESOLUTION_VERIFICATION_POLICY_ID,
 };
@@ -162,10 +161,9 @@ pub use work_contract::{
     WORK_MAX_ACTIVE_TASKS, WORK_MAX_AMENDMENTS, WORK_MAX_CAPABILITIES, WORK_MAX_CAPABILITY_BYTES,
     WORK_MAX_CONCERNS, WORK_MAX_CONCERN_BYTES, WORK_MAX_DEPENDENCIES, WORK_MAX_EVIDENCE,
     WORK_MAX_OUTCOME_BYTES, WORK_MAX_OVERLAP_ENTRIES, WORK_MAX_PATHS, WORK_MAX_PATHS_TOTAL_BYTES,
-    WORK_MAX_PATH_BYTES, WORK_MAX_PENDING, WORK_MAX_PROFILE_BYTES, WORK_MAX_PROJECTION_ENTRIES,
-    WORK_MAX_PROPOSALS_PER_TASK, WORK_MAX_REASON_BYTES, WORK_MAX_SEEN, WORK_MAX_SOURCE_REFS,
-    WORK_MAX_TASK_ID_BYTES, WORK_MAX_TERMINAL_TASKS, WORK_MAX_VERIFICATION_SUMMARY_BYTES,
-    WORK_PROFILE_DISCRIMINATOR, WORK_SCHEMA_VERSION,
+    WORK_MAX_PATH_BYTES, WORK_MAX_PENDING, WORK_MAX_PROFILE_BYTES, WORK_MAX_PROPOSALS_PER_TASK,
+    WORK_MAX_REASON_BYTES, WORK_MAX_SEEN, WORK_MAX_TASK_ID_BYTES, WORK_MAX_TERMINAL_TASKS,
+    WORK_MAX_VERIFICATION_SUMMARY_BYTES, WORK_PROFILE_DISCRIMINATOR, WORK_SCHEMA_VERSION,
 };
 
 use anyhow::{ensure, Result};
@@ -188,6 +186,16 @@ pub fn is_valid_capability(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Appends `name` to a canonical forward-slash path; an empty prefix is the root.
+#[must_use]
+pub fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
 }
 
 /// Whether `entry` is the supported directory-containment glob `<path>/**`.
@@ -368,18 +376,6 @@ pub struct SwapHeadRequest {
     pub workspace_id: String,
     pub expected: Option<String>,
     pub new: String,
-}
-
-/// Snapshot row recorded when an agent workspace is spawned.
-/// Represents the server's view of a file at spawn time, which becomes the
-/// "base" version used by agent land/check to detect concurrent edits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentSnapshotEntry {
-    pub agent_name: String,
-    pub path: String,
-    pub base_hash: String,
-    pub base_size: u64,
-    pub base_mtime: i64,
 }
 
 /// Triple emitted when both the agent and the server modified the same path

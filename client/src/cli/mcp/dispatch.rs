@@ -1,7 +1,7 @@
 use anyhow::Context;
 use feanorfs_client::{
-    check_agent, land_agent, load_config, refresh_agent, spawn_agent, AgentInboxQuery,
-    AgentMessageInput, AgentMessageKind, ResolveKeep, StatusResult, SyncCtx,
+    agent_identity, check_agent, land_agent, load_config, refresh_agent, spawn_agent,
+    AgentInboxQuery, AgentMessageInput, AgentMessageKind, ResolveKeep, StatusResult, SyncCtx,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -83,13 +83,6 @@ fn nest_decision_kind(args: &mut serde_json::Map<String, Value>) {
     }
     args.insert("kind".into(), Value::Object(nested));
 }
-pub(super) fn agent_identity(explicit: Option<&str>) -> String {
-    explicit
-        .map(str::to_string)
-        .or_else(|| std::env::var("FEANORFS_AGENT").ok())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "human".to_string())
-}
 pub(super) fn mcp_tool_result(result: Value) -> anyhow::Result<Value> {
     let text = serde_json::to_string(&result)?;
     Ok(json!({
@@ -110,6 +103,14 @@ pub(super) async fn call_tool(
     let api = crate::open_api_client(&control_root, &config).await?;
     let ctx = SyncCtx::from_config(&api, &db, &control_root, &config)?;
     let pw = config.encryption_password.as_deref();
+
+    macro_rules! signal {
+        ($operation:path) => {
+            Ok(serde_json::to_value(
+                $operation(&ctx, parse_params(tool, params)?).await?,
+            )?)
+        };
+    }
 
     match tool {
         "status" => {
@@ -203,28 +204,12 @@ pub(super) async fn call_tool(
         }
         "agent_check" => {
             let params: NameParams = parse_params(tool, params)?;
-            let r = check_agent(
-                &control_root,
-                &db,
-                &api,
-                &config.workspace_id,
-                &params.name,
-                pw,
-            )
-            .await?;
+            let r = check_agent(&control_root, &db, &api, &params.name).await?;
             Ok(serde_json::to_value(r)?)
         }
         "agent_refresh" => {
             let params: NameParams = parse_params(tool, params)?;
-            let r = refresh_agent(
-                &control_root,
-                &db,
-                &api,
-                &config.workspace_id,
-                &params.name,
-                pw,
-            )
-            .await?;
+            let r = refresh_agent(&control_root, &db, &api, &params.name).await?;
             Ok(serde_json::to_value(r)?)
         }
         "agent_land" => {
@@ -233,9 +218,7 @@ pub(super) async fn call_tool(
                 &control_root,
                 &db,
                 &api,
-                &config.workspace_id,
                 &params.name,
-                pw,
                 params.clean,
                 params.propose,
             )
@@ -382,41 +365,13 @@ pub(super) async fn call_tool(
                 feanorfs_client::materialize_conflicts(&ctx, &about, &params.paths).await?;
             Ok(serde_json::to_value(result)?)
         }
-        "work_propose" => {
-            let input: feanorfs_common::WorkProposeInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_propose(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_decide" => {
-            let input: feanorfs_common::WorkDecideInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_decide(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_amend" => {
-            let input: feanorfs_common::WorkAmendInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_amend(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_yield" => {
-            let input: feanorfs_common::WorkYieldInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_yield(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_settle" => {
-            let input: feanorfs_common::WorkSettleInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_settle(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_complete" => {
-            let input: feanorfs_common::WorkCompleteInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_complete(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
-        "work_block" => {
-            let input: feanorfs_common::WorkBlockInput = parse_params(tool, params)?;
-            let result = feanorfs_agent_core::work::work_block(&ctx, input).await?;
-            Ok(serde_json::to_value(result)?)
-        }
+        "work_propose" => signal!(feanorfs_agent_core::work::work_propose),
+        "work_decide" => signal!(feanorfs_agent_core::work::work_decide),
+        "work_amend" => signal!(feanorfs_agent_core::work::work_amend),
+        "work_yield" => signal!(feanorfs_agent_core::work::work_yield),
+        "work_settle" => signal!(feanorfs_agent_core::work::work_settle),
+        "work_complete" => signal!(feanorfs_agent_core::work::work_complete),
+        "work_block" => signal!(feanorfs_agent_core::work::work_block),
         "work_status" => {
             let _params: WorkStatusParams = parse_params(tool, params)?;
             let result = feanorfs_agent_core::work::work_status(

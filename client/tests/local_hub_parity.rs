@@ -83,7 +83,6 @@ impl Harness {
                 q,
                 body,
                 (self.http_token.as_deref(), migration_token),
-                None,
             )
             .await
             .unwrap();
@@ -150,8 +149,12 @@ impl Harness {
             .map(|response| response.status().as_u16())
     }
 
-    /// Assert exact parity: same status and same canonicalized body.
-    async fn cmp(&self, m: Method, path: &str, q: &str, body: Vec<u8>, mtok: Option<&str>) {
+    /// Assert that a `METHOD /path?query` request has exact parity: same status
+    /// and same canonicalized body.
+    async fn cmp(&self, target: &str, body: Vec<u8>, mtok: Option<&str>) {
+        let (method, uri) = target.split_once(' ').unwrap();
+        let (path, q) = uri.split_once('?').unwrap_or((uri, ""));
+        let m = Method::from_bytes(method.as_bytes()).unwrap();
         let (ls, lb) = self.local_req(&m, path, q, body.clone(), mtok).await;
         let (hs, hb) = self.http_req(m.clone(), path, q, body, mtok).await;
         let nl = canonicalize(&lb);
@@ -169,10 +172,8 @@ impl Harness {
     async fn upload_object(&self, ws: &str, data: &[u8]) -> String {
         let h = mk_hash(data);
         self.cmp(
-            Method::POST,
-            "/api/upload",
             &format!(
-                "workspace_id={ws}&path=obj&hash={h}&size={}&mtime=0&object=true",
+                "POST /api/upload?workspace_id={ws}&path=obj&hash={h}&size={}&mtime=0&object=true",
                 data.len()
             ),
             data.to_vec(),
@@ -185,14 +186,21 @@ impl Harness {
     async fn upload_manifest(&self, ws: &str, snap: &str, hashes: &[String]) {
         let body = hashes.join("\n");
         self.cmp(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id={ws}&snapshot_id={snap}"),
+            &format!("POST /api/manifest?workspace_id={ws}&snapshot_id={snap}"),
             body.into_bytes(),
             None,
         )
         .await;
     }
+}
+
+fn swap_body(expected: Option<&str>, new: &str) -> Vec<u8> {
+    serde_json::to_vec(&SwapHeadRequest {
+        workspace_id: "ws".into(),
+        expected: expected.map(Into::into),
+        new: new.into(),
+    })
+    .unwrap()
 }
 
 #[tokio::test]
@@ -201,24 +209,16 @@ async fn parity_upload_object_and_download() {
     let data = b"object-payload";
     let hash = mk_hash(data);
     h.cmp(
-        Method::POST,
-        "/api/upload",
         &format!(
-            "workspace_id=ws&path=obj&hash={hash}&size={}&mtime=0&object=true",
+            "POST /api/upload?workspace_id=ws&path=obj&hash={hash}&size={}&mtime=0&object=true",
             data.len()
         ),
         data.to_vec(),
         None,
     )
     .await;
-    h.cmp(
-        Method::GET,
-        &format!("/api/download/{hash}"),
-        "",
-        vec![],
-        None,
-    )
-    .await;
+    h.cmp(&format!("GET /api/download/{hash}"), vec![], None)
+        .await;
 }
 
 #[tokio::test]
@@ -227,17 +227,19 @@ async fn parity_legacy_flat_and_tombstone() {
     let body = b"flat-data";
     let hash = mk_hash(body);
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=flat.txt&hash={hash}&size=9&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=flat.txt\
+             &hash={hash}&size=9&mtime=1&mode=0"
+        ),
         body.to_vec(),
         None,
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=flat.txt&hash={hash}&size=0&mtime=20&deleted=true"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=flat.txt\
+             &hash={hash}&size=0&mtime=20&deleted=true"
+        ),
         vec![],
         None,
     )
@@ -249,9 +251,10 @@ async fn parity_sync_peek_and_diff() {
     let h = Harness::new(None).await;
     let hash = mk_hash(b"sync");
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=src/main.rs&hash={hash}&size=4&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=src/main.rs\
+             &hash={hash}&size=4&mtime=1&mode=0"
+        ),
         b"sync".to_vec(),
         None,
     )
@@ -261,9 +264,8 @@ async fn parity_sync_peek_and_diff() {
         files: vec![],
     })
     .unwrap();
-    h.cmp(Method::POST, "/api/sync/peek", "", body.clone(), None)
-        .await;
-    h.cmp(Method::POST, "/api/sync/diff", "", body, None).await;
+    h.cmp("POST /api/sync/peek", body.clone(), None).await;
+    h.cmp("POST /api/sync/diff", body, None).await;
 }
 
 #[tokio::test]
@@ -273,34 +275,24 @@ async fn parity_head_cas_success_and_conflict() {
     let snap = mk_hash(b"snap1");
     h.upload_manifest("ws", &snap, std::slice::from_ref(&blob))
         .await;
-    h.cmp(Method::GET, "/api/head", "workspace_id=ws", vec![], None)
-        .await;
+    h.cmp("GET /api/head?workspace_id=ws", vec![], None).await;
     let req = SwapHeadRequest {
         workspace_id: "ws".into(),
         expected: None,
         new: snap.clone(),
     };
     let body = serde_json::to_vec(&req).unwrap();
-    h.cmp(Method::PUT, "/api/head", "", body.clone(), None)
-        .await;
-    h.cmp(Method::PUT, "/api/head", "", body, None).await;
+    h.cmp("PUT /api/head", body.clone(), None).await;
+    h.cmp("PUT /api/head", body, None).await;
 }
 
 #[tokio::test]
 async fn parity_workspace_format_and_stamp() {
     let h = Harness::new(None).await;
+    h.cmp("GET /api/workspace/format?workspace_id=ws", vec![], None)
+        .await;
     h.cmp(
-        Method::GET,
-        "/api/workspace/format",
-        "workspace_id=ws",
-        vec![],
-        None,
-    )
-    .await;
-    h.cmp(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
         None,
     )
@@ -309,17 +301,10 @@ async fn parity_workspace_format_and_stamp() {
     let snap = mk_hash(b"snap");
     h.upload_manifest("ws", &snap, std::slice::from_ref(&blob))
         .await;
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: None,
-        new: snap,
-    })
-    .unwrap();
-    h.cmp(Method::PUT, "/api/head", "", body, None).await;
+    let body = swap_body(None, &snap);
+    h.cmp("PUT /api/head", body, None).await;
     h.cmp(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
         None,
     )
@@ -331,85 +316,72 @@ async fn parity_migration_fence_acquire_deny_release() {
     let h = Harness::new(None).await;
     let token = mk_hash(b"fence-tok");
     h.cmp(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+        "POST /api/workspace/migration?workspace_id=ws",
         vec![],
         Some(&token),
     )
     .await;
     let hash = mk_hash(b"blocked");
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=ok.txt&hash={hash}&size=7&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={hash}&size=7&mtime=1&mode=0"
+        ),
         b"blocked".to_vec(),
         None,
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=ok.txt&hash={hash}&size=7&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={hash}&size=7&mtime=1&mode=0"
+        ),
         b"blocked".to_vec(),
         Some(&mk_hash(b"wrong")),
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=ok.txt&hash={hash}&size=7&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={hash}&size=7&mtime=1&mode=0"
+        ),
         b"blocked".to_vec(),
         Some(&token),
     )
     .await;
     let blob_hash = mk_hash(b"cutover");
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=obj&hash={blob_hash}&size=7&mtime=0&object=true"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=obj\
+             &hash={blob_hash}&size=7&mtime=0&object=true"
+        ),
         b"cutover".to_vec(),
         Some(&token),
     )
     .await;
     let snap = mk_hash(b"snap");
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        &format!("workspace_id=ws&snapshot_id={snap}"),
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={snap}"),
         format!("{blob_hash}\n").into_bytes(),
         Some(&token),
     )
     .await;
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: None,
-        new: snap.clone(),
-    })
-    .unwrap();
-    h.cmp(Method::PUT, "/api/head", "", body, Some(&token))
-        .await;
+    let body = swap_body(None, &snap);
+    h.cmp("PUT /api/head", body, Some(&token)).await;
     h.cmp(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
         Some(&token),
     )
     .await;
-    h.cmp(
-        Method::GET,
-        "/api/workspace/format",
-        "workspace_id=ws",
-        vec![],
-        None,
-    )
-    .await;
+    h.cmp("GET /api/workspace/format?workspace_id=ws", vec![], None)
+        .await;
     let hash2 = mk_hash(b"after-cut");
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=obj&hash={hash2}&size=9&mtime=0&object=true"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=obj\
+             &hash={hash2}&size=9&mtime=0&object=true"
+        ),
         b"after-cut".to_vec(),
         None,
     )
@@ -422,25 +394,19 @@ async fn parity_manifest_valid_and_errors() {
     let blob = h.upload_object("ws", b"blob").await;
     let snap = mk_hash(b"snap");
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        &format!("workspace_id=ws&snapshot_id={snap}"),
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={snap}"),
         format!("{blob}\n").into_bytes(),
         None,
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        "workspace_id=ws&snapshot_id=bad",
+        "POST /api/manifest?workspace_id=ws&snapshot_id=bad",
         b"hash\n".to_vec(),
         None,
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        &format!("workspace_id=ws&snapshot_id={snap}"),
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={snap}"),
         format!("{}\n", mk_hash(b"missing")).into_bytes(),
         None,
     )
@@ -448,18 +414,14 @@ async fn parity_manifest_valid_and_errors() {
     // Immutable manifest: the same snapshot id with a different canonical
     // hash list is a typed Conflict on both adapters (400).
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        &format!("workspace_id=ws&snapshot_id={snap}"),
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={snap}"),
         format!("{}\n", mk_hash(b"other")).into_bytes(),
         None,
     )
     .await;
     // Unchanged manifest re-stamp stays 200 on both adapters.
     h.cmp(
-        Method::POST,
-        "/api/manifest",
-        &format!("workspace_id=ws&snapshot_id={snap}"),
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={snap}"),
         format!("{blob}\n").into_bytes(),
         None,
     )
@@ -484,12 +446,7 @@ async fn v3_rekey_fence_denies_competing_tokens_and_releases() {
         let upload_query =
             format!("workspace_id=ws&path=obj&hash={root}&size=7&mtime=0&object=true");
         let manifest_query = format!("workspace_id=ws&snapshot_id={root}");
-        let head = serde_json::to_vec(&SwapHeadRequest {
-            workspace_id: "ws".into(),
-            expected: None,
-            new: root.clone(),
-        })
-        .unwrap();
+        let head = swap_body(None, &root);
         assert_eq!(
             request(
                 Method::POST,
@@ -548,12 +505,7 @@ async fn v3_rekey_fence_denies_competing_tokens_and_releases() {
             .await,
             423
         );
-        let fenced_head = serde_json::to_vec(&SwapHeadRequest {
-            workspace_id: "ws".into(),
-            expected: Some(root.clone()),
-            new: root.clone(),
-        })
-        .unwrap();
+        let fenced_head = swap_body(Some(&root), &root);
         for token in [None, Some(other.as_str())] {
             assert_eq!(
                 request(Method::PUT, "/api/head", "", fenced_head.clone(), token).await,
@@ -634,9 +586,7 @@ async fn parity_migration_different_token_is_locked() {
     let h = Harness::new(None).await;
     let token = mk_hash(b"fence-tok");
     h.cmp(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+        "POST /api/workspace/migration?workspace_id=ws",
         vec![],
         Some(&token),
     )
@@ -644,17 +594,13 @@ async fn parity_migration_different_token_is_locked() {
     // A second migration attempt with a different token is LockedByOther on
     // both adapters (423); the same token remains idempotent (200).
     h.cmp(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+        "POST /api/workspace/migration?workspace_id=ws",
         vec![],
         Some(&mk_hash(b"other-tok")),
     )
     .await;
     h.cmp(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+        "POST /api/workspace/migration?workspace_id=ws",
         vec![],
         Some(&token),
     )
@@ -668,26 +614,16 @@ async fn parity_set_format_without_manifested_head_is_500() {
     // adapters, and the workspace format stays unchanged.
     let h = Harness::new(None).await;
     h.cmp(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
         None,
     )
     .await;
-    h.cmp(
-        Method::GET,
-        "/api/workspace/format",
-        "workspace_id=ws",
-        vec![],
-        None,
-    )
-    .await;
+    h.cmp("GET /api/workspace/format?workspace_id=ws", vec![], None)
+        .await;
     // Unsupported format values are rejected identically.
     h.cmp(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=4",
+        "POST /api/workspace/format?workspace_id=ws&format_version=4",
         vec![],
         None,
     )
@@ -697,14 +633,10 @@ async fn parity_set_format_without_manifested_head_is_500() {
 #[tokio::test]
 async fn parity_download_errors() {
     let h = Harness::new(None).await;
-    h.cmp(Method::GET, "/api/download/../etc", "", vec![], None)
-        .await;
-    h.cmp(Method::GET, "/api/download/not-hex", "", vec![], None)
-        .await;
+    h.cmp("GET /api/download/../etc", vec![], None).await;
+    h.cmp("GET /api/download/not-hex", vec![], None).await;
     h.cmp(
-        Method::GET,
-        &format!("/api/download/{}", mk_hash(b"x")),
-        "",
+        &format!("GET /api/download/{}", mk_hash(b"x")),
         vec![],
         None,
     )
@@ -714,19 +646,18 @@ async fn parity_download_errors() {
 #[tokio::test]
 async fn parity_workspace_list_before_and_after() {
     let h = Harness::new(None).await;
-    h.cmp(Method::GET, "/api/workspaces", "", vec![], None)
-        .await;
+    h.cmp("GET /api/workspaces", vec![], None).await;
     let hash = mk_hash(b"d");
     h.cmp(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=f.txt&hash={hash}&size=1&mtime=1&mode=0"),
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=f.txt\
+             &hash={hash}&size=1&mtime=1&mode=0"
+        ),
         b"d".to_vec(),
         None,
     )
     .await;
-    h.cmp(Method::GET, "/api/workspaces", "", vec![], None)
-        .await;
+    h.cmp("GET /api/workspaces", vec![], None).await;
 }
 
 #[tokio::test]
@@ -822,7 +753,7 @@ async fn parity_auth_missing_wrong_correct() {
         tok: Option<&str>,
     ) {
         let lr = local
-            .request(m.clone(), "/api/upload", q, body.clone(), (tok, None), None)
+            .request(m.clone(), "/api/upload", q, body.clone(), (tok, None))
             .await
             .unwrap();
         let ls = lr.status().as_u16();

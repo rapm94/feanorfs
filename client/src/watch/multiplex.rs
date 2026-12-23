@@ -20,8 +20,9 @@ pub const MULTIPLEX_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Secret-free per-workspace heartbeat written by the shared
 /// `service watch-all` process to `watch-all-status.json`.
 pub const WATCH_ALL_STATUS_FILE: &str = "watch-all-status.json";
-/// Bounded peer-event detail, matching the peer view's limit.
-const MAX_PEER_EVENT_DETAIL_BYTES: usize = 500;
+/// Bounded peer-event detail text.
+#[doc(hidden)]
+pub const MAX_PEER_EVENT_DETAIL_BYTES: usize = 500;
 /// Fallback poll for hubs that do not support bounded head waits.
 const PEER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -404,15 +405,7 @@ fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = crate::fs_util::open_private(path)?;
     file.write_all(content)?;
     file.commit()?;
     Ok(())
@@ -553,9 +546,7 @@ async fn run_peer_watch(alias: &str, state_dir: &Path, fallback_base: &Path) -> 
             continue;
         };
         let next_root = store.get_snapshot(&next).await?.root;
-        let changes = store.diff_tree_roots(&head_root, &next_root, true).await?;
-        let watched = peer_watched_paths(&store, &head_root, &next_root, globs).await?;
-        let paths = filter_peer_changes(&changes, watched.as_ref());
+        let paths = changed_peer_paths(&store, &head_root, &next_root, globs).await?;
         if !paths.is_empty() {
             let detail = summarize_peer_paths(&paths);
             feanorfs_agent_core::fleet::record_peer_event(
@@ -569,6 +560,19 @@ async fn run_peer_watch(alias: &str, state_dir: &Path, fallback_base: &Path) -> 
         head = next;
         head_root = next_root;
     }
+}
+
+/// Watched paths that differ between two peer snapshots.
+#[doc(hidden)]
+pub async fn changed_peer_paths(
+    store: &ObjectStore<'_, '_>,
+    before_root: &str,
+    after_root: &str,
+    globs: &[String],
+) -> Result<Vec<String>> {
+    let changes = store.diff_tree_roots(before_root, after_root, true).await?;
+    let watched = peer_watched_paths(store, before_root, after_root, globs).await?;
+    Ok(filter_peer_changes(&changes, watched.as_ref()))
 }
 
 /// Paths matched by the peer's watch (or expose) globs in both snapshots, so
@@ -604,7 +608,8 @@ fn filter_peer_changes(changes: &[TreeChange], watched: Option<&HashSet<String>>
         .collect()
 }
 
-fn summarize_peer_paths(paths: &[String]) -> String {
+#[doc(hidden)]
+pub fn summarize_peer_paths(paths: &[String]) -> String {
     let mut detail = String::new();
     for path in paths {
         if !detail.is_empty() {

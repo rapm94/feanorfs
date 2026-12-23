@@ -51,11 +51,6 @@ impl Default for DirectPeerDialer {
 }
 
 impl DirectPeerDialer {
-    #[must_use]
-    pub const fn with_timeout(attempt_timeout: Duration) -> Self {
-        Self { attempt_timeout }
-    }
-
     fn tcp_candidates(mesh: &MeshConfig) -> Vec<MeshCandidate> {
         mesh.candidates()
             .iter()

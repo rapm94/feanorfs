@@ -588,15 +588,7 @@ fn write_runner_reconcile_ack_store(store: &RunnerReconcileAckStore) -> anyhow::
     let path = runner_ack_path()?;
     create_store_dir(&path)?;
     let content = serde_json::to_vec_pretty(store)?;
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(&path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(&path)?;
+    let mut file = feanorfs_client::fs_util::open_private(&path)?;
     file.write_all(&content)?;
     file.commit()?;
     Ok(())
@@ -717,15 +709,7 @@ pub(super) fn write_supervisor_lock_owner_at(
         fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_vec(owner).context("serialize supervisor lock owner")?;
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(&path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(&path)?;
+    let mut file = feanorfs_client::fs_util::open_private(&path)?;
     file.write_all(&content)?;
     file.commit().context("publish supervisor lock owner")
 }
@@ -894,15 +878,7 @@ pub(super) fn publish_status(
     let path = status_path()?;
     create_store_dir(&path)?;
     let content = serde_json::to_vec_pretty(&status)?;
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(&path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(&path)?;
+    let mut file = feanorfs_client::fs_util::open_private(&path)?;
     file.write_all(&content)?;
     file.commit()?;
     Ok(())

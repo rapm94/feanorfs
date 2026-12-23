@@ -90,23 +90,6 @@ pub fn conflicts_pending(pending_paths: Option<&HashSet<String>>) -> bool {
     pending_paths.is_some_and(|p| !p.is_empty())
 }
 
-pub async fn detect_workspace_conflicts(
-    ctx: &SyncCtx<'_>,
-    last_synced: &HashMap<String, FileState>,
-    local_files: &HashMap<String, FileState>,
-    response: &SyncResponse,
-    already_pending: &HashSet<String>,
-) -> Result<Vec<(ConcurrentEdit, ConflictKind)>> {
-    let server_files = load_server_view(ctx).await?;
-    detect_workspace_conflicts_with_server_view(
-        last_synced,
-        local_files,
-        response,
-        already_pending,
-        &server_files,
-    )
-}
-
 fn detect_workspace_conflicts_with_server_view(
     last_synced: &HashMap<String, FileState>,
     local_files: &HashMap<String, FileState>,

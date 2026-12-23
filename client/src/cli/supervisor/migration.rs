@@ -18,47 +18,53 @@ struct LegacyJob {
     marker: Option<PathBuf>,
 }
 
+/// Per-user unit directory under the home folder, and its unit file suffix.
 #[cfg(target_os = "macos")]
+const LEGACY_UNITS: (&str, &str) = ("Library/LaunchAgents", ".plist");
+#[cfg(target_os = "linux")]
+const LEGACY_UNITS: (&str, &str) = (".config/systemd/user", ".service");
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn legacy_jobs() -> anyhow::Result<Vec<LegacyJob>> {
     let mut jobs = Vec::new();
     let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let agents = PathBuf::from(home).join("Library/LaunchAgents");
-    let entries = match fs::read_dir(&agents) {
+    let (directory, suffix) = LEGACY_UNITS;
+    let entries = match fs::read_dir(PathBuf::from(home).join(directory)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(jobs),
-        Err(error) => return Err(error).context("list legacy launch agents"),
+        Err(error) => return Err(error).context("list legacy background jobs"),
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let sync = name.starts_with("com.feanorfs.sync-");
-        if !(sync || name == "com.feanorfs.hub.plist" || name == "com.feanorfs.tray.plist") {
-            continue;
-        }
-        let label = name.strip_suffix(".plist").unwrap_or(&name).to_string();
-        let mut job = LegacyJob {
-            label,
-            unit_file: Some(entry.path()),
-            marker: None,
-        };
-        let root = feanorfs_agent_core::global_state_root().ok();
-        if sync {
-            // Legacy per-workspace jobs run `feanorfs service run <workspace>`,
-            // so the workspace is ProgramArguments index 3 (0 = binary).
-            if let Some(workspace) = plist_program_argument(&entry.path(), 3) {
-                if let Ok(state) =
-                    feanorfs_agent_core::ensure_workspace_state(Path::new(&workspace))
-                {
-                    job.marker = Some(state.join("service-program"));
-                }
-            }
-        } else if name == "com.feanorfs.hub.plist" {
-            job.marker = root.map(|root| root.join("hub-data/service-program"));
+        let stem = name.strip_suffix(suffix);
+        let root = || feanorfs_agent_core::global_state_root().ok();
+        let marker = if name.starts_with("com.feanorfs.sync-") {
+            legacy_sync_workspace(&entry.path())
+                .and_then(|workspace| {
+                    feanorfs_agent_core::ensure_workspace_state(Path::new(&workspace)).ok()
+                })
+                .map(|state| state.join("service-program"))
+        } else if stem == Some("com.feanorfs.hub") {
+            root().map(|root| root.join("hub-data/service-program"))
+        } else if stem == Some("com.feanorfs.tray") {
+            root().map(|root| root.join("tray-service-program"))
         } else {
-            job.marker = root.map(|root| root.join("tray-service-program"));
-        }
-        jobs.push(job);
+            continue;
+        };
+        jobs.push(LegacyJob {
+            label: stem.unwrap_or(&name).to_string(),
+            unit_file: Some(entry.path()),
+            marker,
+        });
     }
     Ok(jobs)
+}
+
+/// Legacy per-workspace jobs run `feanorfs service run <workspace>`, so the
+/// workspace is ProgramArguments index 3 (0 = binary).
+#[cfg(target_os = "macos")]
+fn legacy_sync_workspace(unit: &Path) -> Option<String> {
+    plist_program_argument(unit, 3)
 }
 
 #[cfg(target_os = "macos")]
@@ -82,48 +88,7 @@ pub(super) fn plist_program_argument(plist: &Path, index: usize) -> Option<Strin
 }
 
 #[cfg(target_os = "linux")]
-fn legacy_jobs() -> anyhow::Result<Vec<LegacyJob>> {
-    let mut jobs = Vec::new();
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let units = PathBuf::from(home).join(".config/systemd/user");
-    let entries = match fs::read_dir(&units) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(jobs),
-        Err(error) => return Err(error).context("list legacy systemd user units"),
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let sync = name.starts_with("com.feanorfs.sync-");
-        if !(sync || name == "com.feanorfs.hub.service" || name == "com.feanorfs.tray.service") {
-            continue;
-        }
-        let label = name.strip_suffix(".service").unwrap_or(&name).to_string();
-        let mut job = LegacyJob {
-            label,
-            unit_file: Some(entry.path()),
-            marker: None,
-        };
-        let root = feanorfs_agent_core::global_state_root().ok();
-        if sync {
-            if let Some(workspace) = unit_execstart_workspace(&entry.path()) {
-                if let Ok(state) =
-                    feanorfs_agent_core::ensure_workspace_state(Path::new(&workspace))
-                {
-                    job.marker = Some(state.join("service-program"));
-                }
-            }
-        } else if name == "com.feanorfs.hub.service" {
-            job.marker = root.map(|root| root.join("hub-data/service-program"));
-        } else {
-            job.marker = root.map(|root| root.join("tray-service-program"));
-        }
-        jobs.push(job);
-    }
-    Ok(jobs)
-}
-
-#[cfg(target_os = "linux")]
-fn unit_execstart_workspace(unit: &Path) -> Option<String> {
+fn legacy_sync_workspace(unit: &Path) -> Option<String> {
     let content = fs::read_to_string(unit).ok()?;
     let line = content
         .lines()

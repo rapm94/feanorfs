@@ -135,7 +135,7 @@ use child::{
 #[cfg(not(target_os = "windows"))]
 use installation::manager;
 #[cfg(target_os = "windows")]
-use installation::schtasks;
+pub(in crate::cli) use installation::schtasks;
 #[cfg(all(test, target_os = "macos"))]
 use migration::plist_program_argument;
 #[cfg(unix)]

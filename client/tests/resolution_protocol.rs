@@ -11,16 +11,17 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::do_sync;
-use support::{spawn_test_client_with_server, spawn_test_server, write_workspace_file};
+use support::{
+    make_v3, spawn, spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file,
+};
 
 use feanorfs_agent_core::{
     defer_resolution, materialize_resolution_legs, prepare_resolution_job,
     put_resolution_candidate, resolution_protocol_status, resolution_status, send_human_answer,
-    send_resolution_assignment, send_resolution_result, send_resolution_revoke, spawn_agent,
+    send_resolution_assignment, send_resolution_result, send_resolution_revoke,
     submit_resolution_result, ProtocolAssignmentState, SyncCtx,
 };
-use feanorfs_client::{load_config, save_config};
+use feanorfs_client::load_config;
 use feanorfs_common::resolution_contract::{resolution_fixtures, HumanResolutionAnswer};
 use feanorfs_common::{
     hash_bytes, CandidateDescriptor, HumanResolutionOption, PreventionReason, ResolutionOutcome,
@@ -31,13 +32,6 @@ const CONFLICT: &str = "conflict.txt";
 const AGENT_A: &str = "agent-a";
 const AGENT_B: &str = "agent-b";
 const CANDIDATE: &[u8] = b"reconciled by the designated agent";
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
-}
 
 /// Both tests share one process-wide FEANORFS_HOME and spawn real agent
 /// processes; serialize them so agent identities never collide.
@@ -120,50 +114,10 @@ async fn publish_ab_conflict(
     server: &support::TestServer,
 ) -> String {
     write_workspace_file(main.workspace.path(), CONFLICT, b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        main.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        main.workspace.path(),
-        &main.db,
-        &server.api,
-        support::WORKSPACE_ID,
-        AGENT_A,
-        Some(support::TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        second.workspace.path(),
-        &second.db,
-        &server.api,
-        support::WORKSPACE_ID,
-        AGENT_B,
-        Some(support::TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, main.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
+    spawn(&server.api, &main.db, main.workspace.path(), AGENT_A).await;
+    spawn(&server.api, &second.db, second.workspace.path(), AGENT_B).await;
     let agent_a_dir = feanorfs_agent_core::agent_dir(main.workspace.path(), AGENT_A).unwrap();
     let agent_b_dir = feanorfs_agent_core::agent_dir(second.workspace.path(), AGENT_B).unwrap();
     write_workspace_file(&agent_a_dir, CONFLICT, b"agent-a edit").await;
@@ -174,9 +128,7 @@ async fn publish_ab_conflict(
         main.workspace.path(),
         &main.db,
         &server.api,
-        support::WORKSPACE_ID,
         AGENT_A,
-        Some(support::TEST_PASSWORD),
         false,
         false,
     )
@@ -187,9 +139,7 @@ async fn publish_ab_conflict(
         second.workspace.path(),
         &second.db,
         &server.api,
-        support::WORKSPACE_ID,
         AGENT_B,
-        Some(support::TEST_PASSWORD),
         false,
         false,
     )

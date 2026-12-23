@@ -381,16 +381,6 @@ impl Db {
         Ok(HeadSwap::Swapped)
     }
 
-    pub async fn get_referenced_hashes(&self) -> Result<Vec<String>> {
-        let rows = sqlx::query("SELECT DISTINCT hash FROM files WHERE deleted = 0")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| r.get::<String, _>("hash"))
-            .collect())
-    }
-
     pub async fn upsert_manifest(
         &self,
         workspace_id: &str,

@@ -10,9 +10,8 @@ mod support;
 
 use feanorfs_agent_core::{inbox, send_message};
 use feanorfs_client::{
-    do_sync, integrator_assign, integrator_observe, integrator_resume, integrator_revoke,
-    integrator_status, load_config, materialize_conflicts, save_config, IntegratorObserveOptions,
-    SyncCtx,
+    integrator_assign, integrator_observe, integrator_resume, integrator_revoke, integrator_status,
+    load_config, materialize_conflicts, IntegratorObserveOptions, SyncCtx,
 };
 use feanorfs_common::{
     encode_integrator_profile, parse_integrator_profile, AgentInboxQuery, AgentMessageInput,
@@ -20,16 +19,9 @@ use feanorfs_common::{
     IntegratorOutcomeState, IntegratorProfile, VerificationStatus, VerificationSummary,
 };
 use support::{
-    read_workspace_file, spawn_test_client_with_server, spawn_test_server, write_workspace_file,
-    TEST_PASSWORD, WORKSPACE_ID,
+    collect_files, contains_bytes, make_v3, message, read_inbox, read_workspace_file, spawn,
+    spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file, WORKSPACE_ID,
 };
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
-}
 
 fn candidate(name: &str) -> IntegratorCandidate {
     IntegratorCandidate {
@@ -84,16 +76,7 @@ async fn seeded_v3_ctx(
 ) -> feanorfs_client::Config {
     let config = make_v3(client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
     config
 }
 
@@ -126,16 +109,7 @@ async fn dispatcher_lifecycle_completes_over_http_hub() {
     assert!(assigned.fallback_order.len() == 1);
 
     // The selected integrator sees exactly one ffint1 assignment request.
-    let selected_inbox = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: assigned.selected.clone(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let selected_inbox = read_inbox(&ctx, &assigned.selected, None, 50).await;
     assert_eq!(selected_inbox.messages.len(), 1);
     let request = &selected_inbox.messages[0];
     assert_eq!(request.kind, AgentMessageKind::Request);
@@ -172,13 +146,14 @@ async fn dispatcher_lifecycle_completes_over_http_hub() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: accepted,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Status,
+                &accepted,
+            )
         },
     )
     .await
@@ -216,13 +191,14 @@ async fn dispatcher_lifecycle_completes_over_http_hub() {
     let result_sent = send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Result,
-            body: result,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Result,
+                &result,
+            )
         },
     )
     .await
@@ -300,13 +276,9 @@ async fn fast_acceptance_and_result_complete_in_one_observe_pass() {
         send_message(
             &ctx,
             AgentMessageInput {
-                to: "human".into(),
-                kind,
-                body,
                 about_snapshot: Some(head.clone()),
                 reply_to: Some(assigned.request_message_id.clone()),
-                from: Some(assigned.selected.clone()),
-                about_workspace: None,
+                ..message(&assigned.selected, "human", kind, &body)
             },
         )
         .await
@@ -430,16 +402,7 @@ async fn pre_acceptance_timeout_advances_to_next_candidate() {
     assert_eq!(status.attempts[1].selected, second);
 
     // Only the second candidate holds an open assignment request.
-    let second_inbox = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: second.clone(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let second_inbox = read_inbox(&ctx, &second, None, 50).await;
     assert_eq!(second_inbox.messages.len(), 1);
     let profile = parse_integrator_profile(&second_inbox.messages[0].body).unwrap();
     let IntegratorProfile::Assignment {
@@ -452,16 +415,7 @@ async fn pre_acceptance_timeout_advances_to_next_candidate() {
     assert_eq!(selected, &second);
 
     // The first candidate never accepted; no message went to it again.
-    let first_inbox = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: first,
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let first_inbox = read_inbox(&ctx, &first, None, 50).await;
     assert_eq!(first_inbox.messages.len(), 1);
 }
 
@@ -488,13 +442,14 @@ async fn post_acceptance_timeout_never_silently_falls_back() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: accepted,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Status,
+                &accepted,
+            )
         },
     )
     .await
@@ -517,16 +472,7 @@ async fn post_acceptance_timeout_never_silently_falls_back() {
         Some(feanorfs_common::IntegratorAssignmentState::Accepted),
         "a timeout after acceptance must not activate a fallback"
     );
-    let other_inbox = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: other,
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let other_inbox = read_inbox(&ctx, &other, None, 50).await;
     assert!(other_inbox.messages.is_empty());
 }
 
@@ -554,13 +500,14 @@ async fn blocked_reply_with_fallback_policy_offers_next() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Blocked,
-            body: blocked,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Blocked,
+                &blocked,
+            )
         },
     )
     .await
@@ -591,13 +538,14 @@ async fn blocked_reply_with_fallback_policy_offers_next() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Blocked,
-            body: blocked2,
             about_snapshot: Some(head.clone()),
             reply_to: Some(second.request_message_id.clone()),
-            from: Some(second.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &second.selected,
+                "human",
+                AgentMessageKind::Blocked,
+                &blocked2,
+            )
         },
     )
     .await
@@ -662,13 +610,9 @@ async fn late_acceptance_after_supersession_is_rejected_end_to_end() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: late,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(first.clone()),
-            about_workspace: None,
+            ..message(&first, "human", AgentMessageKind::Status, &late)
         },
     )
     .await
@@ -704,13 +648,9 @@ async fn late_acceptance_after_supersession_is_rejected_end_to_end() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: accepted,
             about_snapshot: Some(head.clone()),
             reply_to: status.attempts[1].request_message_id.clone(),
-            from: Some(second),
-            about_workspace: None,
+            ..message(&second, "human", AgentMessageKind::Status, &accepted)
         },
     )
     .await
@@ -739,38 +679,15 @@ async fn conflict_materialization_is_portable_read_only_and_staleness_safe() {
 
     // Shared base, then a land conflict published into the encrypted head.
     write_workspace_file(main.workspace.path(), "conflict.txt", b"base").await;
-    do_sync(
+    sync(&server.api, &main.db, main.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
+    spawn(
         &server.api,
         &main.db,
         main.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    feanorfs_client::spawn_agent(
-        main.workspace.path(),
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
         "portable-conflict",
-        Some(TEST_PASSWORD),
-        false,
-        false,
     )
-    .await
-    .unwrap();
+    .await;
     write_workspace_file(
         &feanorfs_agent_core::agent_dir(main.workspace.path(), "portable-conflict").unwrap(),
         "conflict.txt",
@@ -778,23 +695,12 @@ async fn conflict_materialization_is_portable_read_only_and_staleness_safe() {
     )
     .await;
     write_workspace_file(second.workspace.path(), "conflict.txt", b"folder edit").await;
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
     let landed = feanorfs_client::land_agent(
         main.workspace.path(),
         &main.db,
         &server.api,
-        WORKSPACE_ID,
         "portable-conflict",
-        Some(TEST_PASSWORD),
         false,
         false,
     )
@@ -914,13 +820,14 @@ async fn hub_storage_contains_no_plaintext_assignment_traffic() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: accepted,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Status,
+                &accepted,
+            )
         },
     )
     .await
@@ -971,16 +878,7 @@ async fn resume_after_restart_completes_without_duplicate_request() {
         .unwrap();
     assert_eq!(resumed.action, "none");
 
-    let selected_inbox = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: assigned.selected.clone(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let selected_inbox = read_inbox(&ctx, &assigned.selected, None, 50).await;
     assert_eq!(
         selected_inbox.messages.len(),
         1,
@@ -997,13 +895,14 @@ async fn resume_after_restart_completes_without_duplicate_request() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: "human".to_string(),
-            kind: AgentMessageKind::Status,
-            body: accepted,
             about_snapshot: Some(head.clone()),
             reply_to: Some(assigned.request_message_id.clone()),
-            from: Some(assigned.selected.clone()),
-            about_workspace: None,
+            ..message(
+                &assigned.selected,
+                "human",
+                AgentMessageKind::Status,
+                &accepted,
+            )
         },
     )
     .await
@@ -1130,18 +1029,7 @@ fn simulate_crash_before_offer_record(workspace: &std::path::Path) -> String {
 }
 
 async fn selected_request_count(ctx: &SyncCtx<'_>, selected: &str) -> usize {
-    inbox(
-        ctx,
-        AgentInboxQuery {
-            recipient: selected.to_string(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap()
-    .messages
-    .len()
+    read_inbox(ctx, selected, None, 50).await.messages.len()
 }
 
 /// A crash after publishing but before recording the offer adopts the existing
@@ -1243,13 +1131,13 @@ async fn resume_refuses_ambiguous_duplicate_offers() {
     send_message(
         &ctx,
         AgentMessageInput {
-            to: assigned.selected.clone(),
-            kind: AgentMessageKind::Request,
-            body: duplicate_body,
             about_snapshot: Some(head.clone()),
-            reply_to: None,
-            from: Some("human".to_string()),
-            about_workspace: None,
+            ..message(
+                "human",
+                &assigned.selected,
+                AgentMessageKind::Request,
+                &duplicate_body,
+            )
         },
     )
     .await
@@ -1271,24 +1159,4 @@ async fn resume_refuses_ambiguous_duplicate_offers() {
             || status.unwrap().state == feanorfs_common::IntegratorAssignmentState::RequiresHuman,
         "ambiguous assignment must be terminal or requires-human"
     );
-}
-
-fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }

@@ -25,8 +25,8 @@ use super::materialize::{
     must_preserve_materialization_stage, open_materialization_anchors,
     preserve_materialization_stage, remove_empty_destination_tree,
     revalidate_materialization_input_at, revalidate_materialization_inputs, sync_directory,
-    sync_directory_chain, validate_worktree_ancestors, JournalDownload, MaterializationBackup,
-    MaterializationJournal, PublishedDownload,
+    sync_directory_chain, validate_worktree_ancestors, JournalDownload, MaterializationAnchors,
+    MaterializationBackup, MaterializationJournal, PublishedDownload,
 };
 use super::negotiate::preflight_download_projection;
 use super::pause_sync_test;
@@ -316,12 +316,7 @@ async fn activate_prepared_downloads(
             .await?;
             let metadata = match fs::symlink_metadata(&original).await {
                 Ok(metadata) => metadata,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
+                Err(error) if crate::fs_util::is_absent(&error) => {
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -348,8 +343,7 @@ async fn activate_prepared_downloads(
                 validate_worktree_ancestors(ctx.base, path).await?;
             }
             let point = format!("before-backup-{}", backups.len() + 1);
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
             #[cfg(unix)]
             let (original_parent, backup_parent) =
                 backup_original_no_follow(&anchors, path).await?;
@@ -377,8 +371,7 @@ async fn activate_prepared_downloads(
             // Record the namespace mutation before any fallible durability
             // step so rollback still owns the moved original if fsync fails.
             let mutation_point = format!("after-backup-mutation-{}", backups.len());
-            pause_sync_test(ctx, &mutation_point).await?;
-            inject_materialization_failure(ctx, &mutation_point).await?;
+            materialization_test_point(ctx, &mutation_point).await?;
             #[cfg(unix)]
             sync_backup_directories(backups.last().context("missing backup state")?).await?;
             #[cfg(not(unix))]
@@ -407,8 +400,7 @@ async fn activate_prepared_downloads(
             )
             .await?;
             let point = format!("after-backup-{}", backups.len());
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
         }
 
         let mut cache_entries = Vec::with_capacity(prepared.len());
@@ -418,8 +410,7 @@ async fn activate_prepared_downloads(
             let path = &item.file.path;
             let destination = ctx.base.join(path);
             let point = format!("before-publish-{}", published.len() + 1);
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
             validate_worktree_ancestors(ctx.base, path).await?;
             remove_empty_destination_tree(&destination).await?;
             validate_worktree_ancestors(ctx.base, path).await?;
@@ -427,16 +418,11 @@ async fn activate_prepared_downloads(
                 Ok(_) => anyhow::bail!(
                     "local path {path} appeared while a staged download was being published"
                 ),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
+                Err(error) if crate::fs_util::is_absent(&error) => {}
                 Err(error) => return Err(error.into()),
             }
             let point = format!("after-final-validation-{}", published.len() + 1);
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
             let expected = JournalDownload {
                 file: item.file.clone(),
                 plaintext_hash: item.plaintext_hash.clone(),
@@ -519,8 +505,7 @@ async fn activate_prepared_downloads(
             // Rollback ownership begins at the namespace mutation, not after
             // the following directory durability step succeeds.
             let mutation_point = format!("after-publish-mutation-{}", published.len());
-            pause_sync_test(ctx, &mutation_point).await?;
-            inject_materialization_failure(ctx, &mutation_point).await?;
+            materialization_test_point(ctx, &mutation_point).await?;
             #[cfg(unix)]
             sync_published_directories(published.last().context("missing publication state")?)
                 .await?;
@@ -532,8 +517,7 @@ async fn activate_prepared_downloads(
             // stage is durably removed. Crash recovery can therefore identify
             // the exact published inode instead of trusting content equality.
             let point = format!("after-publish-{}", published.len());
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
             #[cfg(unix)]
             let actual_mtime = apply_materialized_file_state(
                 &published.last().context("missing publication state")?.file,
@@ -549,8 +533,7 @@ async fn activate_prepared_downloads(
                 published.mode_applied = true;
             }
             let point = format!("after-mode-{}", published.len());
-            pause_sync_test(ctx, &point).await?;
-            inject_materialization_failure(ctx, &point).await?;
+            materialization_test_point(ctx, &point).await?;
             if !item.hydrated {
                 placeholders += 1;
             } else {
@@ -589,66 +572,41 @@ async fn activate_prepared_downloads(
     let (cache_entries, downloads, placeholders) = match activation {
         Ok(value) => value,
         Err(error) => {
-            if let Err(rollback) = rollback_materialization(
+            let error = roll_back(
                 ctx,
                 &anchors,
                 stage,
-                &journal.original_paths,
-                published,
-                &backups,
-                &journal.downloads,
-                &journal.created_directories,
+                &journal,
+                (published, &backups),
+                (error, "materialization rollback"),
             )
-            .await
-            {
-                return Err(preserve_materialization_stage(
-                    error.context(format!("materialization rollback failed: {rollback:#}")),
-                ));
-            }
+            .await?;
             return Err(error);
         }
     };
     journal.phase = "activated".to_string();
     if let Err(error) = write_materialization_journal(stage, &journal).await {
-        if let Err(rollback) = rollback_materialization(
+        let error = roll_back(
             ctx,
             &anchors,
             stage,
-            &journal.original_paths,
-            published,
-            &backups,
-            &journal.downloads,
-            &journal.created_directories,
+            &journal,
+            (published, &backups),
+            (error, "journal update and materialization rollback"),
         )
-        .await
-        {
-            return Err(preserve_materialization_stage(error.context(format!(
-                "journal update and materialization rollback failed: {rollback:#}"
-            ))));
-        }
+        .await?;
         return Err(error).context("mark materialization activated");
     }
-    let before_cache = match pause_sync_test(ctx, "before-cache").await {
-        Ok(()) => inject_materialization_failure(ctx, "before-cache").await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = before_cache {
-        if let Err(rollback) = rollback_materialization(
+    if let Err(error) = materialization_test_point(ctx, "before-cache").await {
+        let error = roll_back(
             ctx,
             &anchors,
             stage,
-            &journal.original_paths,
-            published,
-            &backups,
-            &journal.downloads,
-            &journal.created_directories,
+            &journal,
+            (published, &backups),
+            (error, "materialization rollback"),
         )
-        .await
-        {
-            return Err(preserve_materialization_stage(
-                error.context(format!("materialization rollback failed: {rollback:#}")),
-            ));
-        }
+        .await?;
         return Err(error);
     }
     if let Err(error) = ctx
@@ -661,22 +619,15 @@ async fn activate_prepared_downloads(
                 error.context("commit materialized cache state"),
             ));
         }
-        if let Err(rollback) = rollback_materialization(
+        let error = roll_back(
             ctx,
             &anchors,
             stage,
-            &journal.original_paths,
-            published,
-            &backups,
-            &journal.downloads,
-            &journal.created_directories,
+            &journal,
+            (published, &backups),
+            (error, "cache commit and materialization rollback"),
         )
-        .await
-        {
-            return Err(preserve_materialization_stage(error.context(format!(
-                "cache commit and materialization rollback failed: {rollback:#}"
-            ))));
-        }
+        .await?;
         return Err(error).context("commit materialized cache state");
     }
     for entry in &cache_entries {
@@ -685,7 +636,26 @@ async fn activate_prepared_downloads(
     Ok((downloads, placeholders))
 }
 
-async fn inject_materialization_failure(ctx: &SyncCtx<'_>, point: &str) -> Result<()> {
+/// Rolls the activation back and returns `error`. A failed rollback keeps the
+/// stage for crash recovery instead, reported as `what` having failed.
+async fn roll_back(
+    ctx: &SyncCtx<'_>,
+    anchors: &MaterializationAnchors,
+    stage: &Path,
+    journal: &MaterializationJournal,
+    (published, backups): (Vec<PublishedDownload>, &[MaterializationBackup]),
+    (error, what): (anyhow::Error, &str),
+) -> Result<anyhow::Error> {
+    match rollback_materialization(ctx, anchors, stage, journal, published, backups).await {
+        Ok(()) => Ok(error),
+        Err(rollback) => Err(preserve_materialization_stage(
+            error.context(format!("{what} failed: {rollback:#}")),
+        )),
+    }
+}
+
+async fn materialization_test_point(ctx: &SyncCtx<'_>, point: &str) -> Result<()> {
+    pause_sync_test(ctx, point).await?;
     #[cfg(debug_assertions)]
     {
         let path = ctx.state_dir()?.join("test-materialize-failpoint");
@@ -715,11 +685,7 @@ async fn ensure_same_device(
                     anyhow::bail!("materialization path {path} is on a different filesystem")
                 }
                 Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
+                Err(error) if crate::fs_util::is_absent(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }

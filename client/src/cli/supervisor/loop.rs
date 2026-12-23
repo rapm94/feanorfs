@@ -8,7 +8,7 @@
 use anyhow::{ensure, Context as _};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -262,15 +262,7 @@ pub(super) fn acquire_supervisor_lock_at(path: &Path) -> anyhow::Result<Option<S
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
+    let file = feanorfs_client::fs_util::open_private_persistent(path)
         .context("open supervisor instance lock")?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => {

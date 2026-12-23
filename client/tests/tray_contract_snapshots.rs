@@ -13,6 +13,10 @@ fn normalize_package_version(json: String) -> String {
     json.replacen(&version, "\"version\":\"<package-version>\"", 1)
 }
 
+fn json(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
 macro_rules! contract_snapshot {
     ($name:ident, $json:expr) => {
         #[test]
@@ -28,13 +32,16 @@ macro_rules! contract_snapshot {
     };
 }
 
-contract_snapshot!(tray_status_json, fixtures::tray_status_json());
-contract_snapshot!(tray_overview_json, fixtures::tray_overview_json());
-contract_snapshot!(recent_workspaces_json, fixtures::recent_workspaces_json());
-contract_snapshot!(tray_pause_json, fixtures::tray_pause_json());
-contract_snapshot!(conflict_keep_json, fixtures::conflict_keep_json());
-contract_snapshot!(conflict_show_json, fixtures::conflict_show_json());
+contract_snapshot!(tray_status_json, json(&fixtures::tray_status_result()));
+contract_snapshot!(tray_overview_json, json(&fixtures::tray_overview_result()));
+contract_snapshot!(
+    recent_workspaces_json,
+    json(&fixtures::recent_workspaces_result())
+);
+contract_snapshot!(tray_pause_json, json(&fixtures::tray_pause_result()));
+contract_snapshot!(conflict_keep_json, json(&fixtures::conflict_keep_result()));
+contract_snapshot!(conflict_show_json, json(&fixtures::conflict_show_result()));
 contract_snapshot!(
     worker_status_json,
-    normalize_package_version(fixtures::worker_status_json())
+    normalize_package_version(json(&fixtures::worker_status()))
 );

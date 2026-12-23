@@ -31,10 +31,7 @@ pub(super) fn write_private_json(path: &Path, content: &str) -> Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
 
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        let mut file = options.open(path)?;
+        let mut file = crate::fs_util::open_private(path)?;
         file.write_all(content.as_bytes())?;
         file.commit()?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

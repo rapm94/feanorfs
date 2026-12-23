@@ -28,7 +28,7 @@ mod tests {
 
     use super::super::agent_live::RunnerControllerHandle;
     use super::super::process_tree;
-    use super::super::process_tree::{ChildReaper, ReadyChildReaper};
+    use super::super::process_tree::{wait_for_reaper_idle, ChildReaper, ReadyChildReaper};
     use feanorfs_agent_core::messages::HeadConditionalSendResult;
     use feanorfs_agent_core::{
         RunnerAttention, RunnerExecutionMode, RunnerExecutionSession, RunnerLaunch, RunnerPhase,
@@ -97,16 +97,6 @@ mod tests {
         })
         .await
         .expect("descendant became ready")
-    }
-
-    async fn wait_for_reaper_idle(reaper: &'static ChildReaper) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !reaper.is_idle() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("child reaper became idle");
     }
 
     fn setup_active_runner() -> (crate::cli::RunnerTestWorkspace, RunnerStore) {

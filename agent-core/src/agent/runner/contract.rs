@@ -60,12 +60,6 @@ impl RunnerScopeMode {
         matches!(self, Self::Enforced)
     }
 
-    /// Whether this level participates in work projection at all.
-    #[must_use]
-    pub const fn participates(self) -> bool {
-        matches!(self, Self::Advisory | Self::Enforced)
-    }
-
     /// Stable wire string for this level.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -367,40 +361,6 @@ impl RunnerOwnership {
         Ok(())
     }
 
-    /// Publishes the deduplicated scope-change request record when the
-    /// out-of-scope path set changed since the last publication. Returns
-    /// `true` when a new record was persisted.
-    pub fn record_scope_change_request(
-        &self,
-        base: &Path,
-        agent: &str,
-        message_id: &str,
-        task_id: &str,
-        intent_message_id: &str,
-        paths_fingerprint: &str,
-    ) -> Result<bool> {
-        self.verify(base, agent)?;
-        let store = RunnerStore::open_configured(base)?;
-        store.record_scope_change_request_locked(
-            message_id,
-            task_id,
-            intent_message_id,
-            paths_fingerprint,
-        )
-    }
-
-    /// Current persisted scope-change path fingerprint, when one was
-    /// published. Used to deduplicate before sending.
-    pub fn scope_change_fingerprint(&self, base: &Path, agent: &str) -> Result<Option<String>> {
-        self.verify(base, agent)?;
-        let store = RunnerStore::open_configured(base)?;
-        let state = store.load()?;
-        Ok(state
-            .runtime
-            .scope_change_request
-            .map(|record| record.paths_fingerprint))
-    }
-
     /// Full dedup tuple (task, intent, fingerprint) plus publish lifecycle of
     /// the one persisted scope-change request record. The pre-publish gate
     /// compares this whole tuple — never the fingerprint alone — and fails
@@ -454,13 +414,6 @@ impl RunnerOwnership {
     pub fn mark_scope_change_awaiting_confirmation(&self, base: &Path, agent: &str) -> Result<()> {
         self.verify(base, agent)?;
         RunnerStore::open_configured(base)?.mark_scope_change_awaiting_confirmation_locked()
-    }
-
-    /// Clears the scope-amendment wait so admission re-resolves the pending
-    /// request after an amendment changed the accepted scope.
-    pub fn clear_scope_amendment_wait(&self, base: &Path, agent: &str) -> Result<()> {
-        self.verify(base, agent)?;
-        RunnerStore::open_configured(base)?.clear_scope_amendment_wait_locked()
     }
 
     /// Abandons a scope-change request whose send failed (clears the record

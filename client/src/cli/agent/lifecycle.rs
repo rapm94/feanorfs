@@ -3,8 +3,8 @@
 use anyhow::Result;
 use feanorfs_agent_core::{hibernate_agent, prune_idle_agents};
 use feanorfs_client::{
-    clean_agent, invalidate_agent_cache, land_agent, load_config, refresh_agent_with_options,
-    spawn_agent, AgentCleanResult, RefreshOptions, SpawnResult,
+    clean_agent, invalidate_agent_cache, land_agent, refresh_agent_with_options, spawn_agent,
+    AgentCleanResult, RefreshOptions, SpawnResult,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,9 +18,7 @@ pub(super) async fn spawn(
     replace: bool,
     json: bool,
 ) -> Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let count = spawn_agent(
         current_dir,
         &db,
@@ -54,20 +52,8 @@ pub(super) async fn land(
     propose: bool,
     json: bool,
 ) -> Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
-    let result = land_agent(
-        current_dir,
-        &db,
-        &api,
-        &config.workspace_id,
-        &name,
-        config.encryption_password.as_deref(),
-        clean,
-        propose,
-    )
-    .await?;
+    let (_, db, api) = crate::open_workspace(current_dir).await?;
+    let result = land_agent(current_dir, &db, &api, &name, clean, propose).await?;
     invalidate_agent_cache(current_dir);
     if json {
         super::output_json(&result)?;
@@ -83,19 +69,10 @@ pub(super) async fn refresh(
     replace: bool,
     json: bool,
 ) -> Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
-    let result = refresh_agent_with_options(
-        current_dir,
-        &db,
-        &api,
-        &config.workspace_id,
-        &name,
-        config.encryption_password.as_deref(),
-        RefreshOptions { replace },
-    )
-    .await?;
+    let (_, db, api) = crate::open_workspace(current_dir).await?;
+    let result =
+        refresh_agent_with_options(current_dir, &db, &api, &name, RefreshOptions { replace })
+            .await?;
     if json {
         super::output_json(&result)?;
     } else {

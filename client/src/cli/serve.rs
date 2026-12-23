@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand};
 use feanorfs_common::{encode_hub_invite, HubInvite};
 use feanorfs_server::{
     acquire_hub_runtime, export_recovery_bundle, import_recovery_bundle, prepare_tls,
-    resolve_or_create_auth_token, rotate_hub_identity, run_gc, run_http_server_guarded,
-    ServeOptions,
+    resolve_or_create_auth_token, rotate_hub_identity, run_gc_and_report, run_http_server_guarded,
+    ServeArgs, ServeOptions,
 };
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -16,63 +16,17 @@ use super::util::copy_to_clipboard;
 pub struct ServeCli {
     #[command(subcommand)]
     pub command: Option<ServeCommand>,
-    /// Bearer token (default: generate and persist one in the hub data directory)
-    #[arg(long, env = "FEANORFS_TOKEN", visible_alias = "password")]
-    pub token: Option<String>,
-    #[arg(long)]
-    pub allow_open: bool,
-    /// Disable native TLS (development or an external TLS reverse proxy only)
-    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "tls_ca"])]
-    pub allow_http: bool,
-    /// PEM certificate chain (default: generate a private hub CA and leaf certificate)
-    #[arg(long, requires = "tls_key")]
-    pub tls_cert: Option<PathBuf>,
-    /// PEM private key matching --tls-cert
-    #[arg(long, requires = "tls_cert")]
-    pub tls_key: Option<PathBuf>,
-    /// Optional PEM private CA certificate to embed in secure hub invites
-    #[arg(long, requires = "tls_cert")]
-    pub tls_ca: Option<PathBuf>,
+    #[command(flatten)]
+    pub args: ServeArgs,
     /// Public URL placed in the secure hub invite
     #[arg(long)]
     pub public_url: Option<String>,
     /// Print the secret-bearing hub invite even when stdout is not a terminal
     #[arg(long)]
     pub show_invite: bool,
-    #[arg(long)]
-    pub mdns: bool,
-    /// Enable public, opaque pairing and inner-TLS tunnel relay routes
-    #[arg(long, visible_alias = "pair-relay")]
-    pub relay: bool,
-    #[arg(long, default_value = "3030", env = "FEANORFS_PORT")]
-    pub port: u16,
-    /// Address to listen on (use 127.0.0.1 for local maintenance)
-    #[arg(
-        long,
-        default_value = "0.0.0.0",
-        env = "FEANORFS_BIND",
-        value_parser = parse_bind_ip
-    )]
-    pub bind: Box<std::net::IpAddr>,
-    #[arg(long, default_value = "server-data", env = "FEANORFS_DATA_DIR")]
-    pub data_dir: PathBuf,
-    #[arg(long, env = "FEANORFS_GC_INTERVAL", default_value = "0")]
-    pub gc_interval: u64,
-    #[arg(long, default_value = "10")]
-    pub gc_grace_minutes: u64,
-    #[arg(long, default_value = "30")]
-    pub tombstone_retention_days: u64,
-    #[arg(long, default_value = "30")]
-    pub snapshot_retention_days: u64,
-    #[arg(long, default_value = "50")]
-    pub snapshot_keep_last: usize,
     /// Run blob GC once and exit (no HTTP server)
     #[arg(long)]
     pub gc_only: bool,
-}
-
-fn parse_bind_ip(value: &str) -> Result<Box<std::net::IpAddr>, std::net::AddrParseError> {
-    value.parse().map(Box::new)
 }
 
 #[derive(Subcommand)]
@@ -118,29 +72,6 @@ pub enum RecoveryAction {
     },
 }
 
-impl From<ServeCli> for ServeOptions {
-    fn from(c: ServeCli) -> Self {
-        ServeOptions {
-            data_dir: c.data_dir,
-            bind_ip: *c.bind,
-            port: c.port,
-            token: c.token,
-            allow_open: c.allow_open,
-            allow_http: c.allow_http,
-            tls_cert: c.tls_cert,
-            tls_key: c.tls_key,
-            tls_ca: c.tls_ca,
-            mdns: c.mdns,
-            relay: c.relay,
-            gc_interval_secs: c.gc_interval,
-            gc_grace_minutes: c.gc_grace_minutes,
-            tombstone_retention_days: c.tombstone_retention_days,
-            snapshot_retention_days: c.snapshot_retention_days,
-            snapshot_keep_last: c.snapshot_keep_last,
-        }
-    }
-}
-
 pub async fn run_serve(mut args: ServeCli, json: bool) -> anyhow::Result<()> {
     if json {
         anyhow::bail!("`feanorfs serve` is interactive and does not support --json");
@@ -149,11 +80,11 @@ pub async fn run_serve(mut args: ServeCli, json: bool) -> anyhow::Result<()> {
         return run_serve_command(command);
     }
     if args.gc_only {
-        return run_gc_cli(args).await;
+        return run_gc_and_report(&args.args.into()).await;
     }
     let public_url = args.public_url.clone();
     let show_invite = args.show_invite;
-    let mut opts: ServeOptions = args.into();
+    let mut opts: ServeOptions = args.args.into();
     let guard = acquire_hub_runtime(&opts.data_dir)?;
     opts.token = resolve_or_create_auth_token(&opts.data_dir, opts.token.take(), opts.allow_open)?;
     let tls = prepare_tls(&mut opts)?;
@@ -290,21 +221,4 @@ fn default_public_url(scheme: &str, port: u16) -> String {
         })
         .unwrap_or_else(|| "127.0.0.1".into());
     format!("{scheme}://{host}:{port}")
-}
-
-pub async fn run_gc_cli(args: ServeCli) -> anyhow::Result<()> {
-    let stats = run_gc(&ServeOptions {
-        data_dir: args.data_dir,
-        gc_grace_minutes: args.gc_grace_minutes,
-        tombstone_retention_days: args.tombstone_retention_days,
-        snapshot_retention_days: args.snapshot_retention_days,
-        snapshot_keep_last: args.snapshot_keep_last,
-        ..ServeOptions::default()
-    })
-    .await?;
-    println!(
-        "GC complete: {} blobs deleted ({} bytes), {} tombstones purged",
-        stats.blobs_deleted, stats.bytes_freed, stats.tombstones_purged
-    );
-    Ok(())
 }

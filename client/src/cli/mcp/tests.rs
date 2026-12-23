@@ -1,10 +1,10 @@
-use super::dispatch::{agent_identity, compact_sync_status, mcp_tool_result, route_compact};
+use super::dispatch::{compact_sync_status, mcp_tool_result, route_compact};
 use super::schemas::{
     compact_tool_list, AgentInboxParams, AgentSendParams, IntegratorResumeParams, PeerCatParams,
     PeerDiffParams, PeerFindParams, PeerGrepParams, PeerLsParams, ROUTES,
 };
 use super::{dispatch, parse_params, response_error_code, EmptyParams, ToolsCallParams};
-use feanorfs_client::{MirrorState, StatusResult};
+use feanorfs_client::{agent_identity, MirrorState, StatusResult};
 use feanorfs_common::FileState;
 use serde_json::json;
 use std::collections::HashMap;

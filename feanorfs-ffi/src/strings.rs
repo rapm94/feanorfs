@@ -98,10 +98,6 @@ pub(crate) fn ok_json<T: serde::Serialize>(value: &T) -> *const c_char {
     }
 }
 
-pub(crate) fn ok_string(value: impl Into<Vec<u8>>) -> *const c_char {
-    return_string(value)
-}
-
 pub(crate) fn runtime() -> Result<Arc<Runtime>, String> {
     RUNTIME
         .lock()

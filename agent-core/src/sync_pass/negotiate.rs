@@ -202,22 +202,13 @@ async fn ensure_destination_replaceable(
                     );
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+            Err(error) if crate::fs_util::is_absent(&error) => {}
             Err(error) => return Err(error.into()),
         }
     }
     let metadata = match fs::symlink_metadata(&destination).await {
         Ok(metadata) => metadata,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(());
         }
         Err(error) => return Err(error.into()),

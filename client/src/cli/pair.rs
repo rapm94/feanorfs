@@ -409,7 +409,7 @@ pub async fn offer(
             .await
             .context("Pairing code expired before another computer connected")??;
         let local_address = stream.local_addr()?.ip();
-        match tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             Duration::from_secs(15),
             host_exchange(
                 PairChannel::Tcp(stream),
@@ -418,31 +418,9 @@ pub async fn offer(
                 Some(local_address),
             ),
         )
-        .await
-        {
-            Ok(Ok(())) => {
-                match presentation {
-                    PairPresentation::Human => println!(
-                        "Pairing credentials delivered. The other computer is connecting now."
-                    ),
-                    PairPresentation::Tray => {
-                        write_tray_event(&PairCompleteEvent { event: "paired" })?
-                    }
-                }
-                return Ok(());
-            }
-            Ok(Err(error)) => {
-                tracing::warn!("Rejected pairing attempt: {error:#}");
-                if attempt < MAX_ATTEMPTS {
-                    eprintln!(
-                        "Pairing attempt rejected; still waiting ({attempt}/{MAX_ATTEMPTS})."
-                    );
-                }
-            }
-            Err(_) if attempt < MAX_ATTEMPTS => {
-                eprintln!("Pairing attempt timed out; still waiting ({attempt}/{MAX_ATTEMPTS}).");
-            }
-            Err(_) => {}
+        .await;
+        if attempt_delivered(outcome, attempt, "pairing", presentation)? {
+            return Ok(());
         }
     }
     bail!("Pairing stopped after {MAX_ATTEMPTS} rejected or incomplete attempts")
@@ -475,38 +453,45 @@ async fn offer_via_relay(
                 .await
                 .context("Pairing capability expired before another computer connected")??,
         };
-        match tokio::time::timeout_at(
+        let outcome = tokio::time::timeout_at(
             deadline.min(tokio::time::Instant::now() + Duration::from_secs(30)),
             host_exchange(channel, &code, invite, None),
         )
-        .await
-        {
-            Ok(Ok(())) => {
-                match presentation {
-                    PairPresentation::Human => println!(
-                        "Pairing credentials delivered. The other computer is connecting now."
-                    ),
-                    PairPresentation::Tray => {
-                        write_tray_event(&PairCompleteEvent { event: "paired" })?
-                    }
-                }
-                return Ok(());
-            }
-            Ok(Err(error)) => {
-                tracing::warn!("Rejected relayed pairing attempt: {error:#}");
-                if attempt < MAX_ATTEMPTS {
-                    eprintln!(
-                        "Pairing attempt rejected; still waiting ({attempt}/{MAX_ATTEMPTS})."
-                    );
-                }
-            }
-            Err(_) if attempt < MAX_ATTEMPTS => {
-                eprintln!("Pairing attempt timed out; still waiting ({attempt}/{MAX_ATTEMPTS}).");
-            }
-            Err(_) => {}
+        .await;
+        if attempt_delivered(outcome, attempt, "relayed pairing", presentation)? {
+            return Ok(());
         }
     }
     bail!("Pairing stopped after {MAX_ATTEMPTS} rejected or incomplete attempts")
+}
+
+/// Reports one host attempt; `true` means the credentials were delivered.
+fn attempt_delivered(
+    outcome: Result<anyhow::Result<()>, tokio::time::error::Elapsed>,
+    attempt: usize,
+    kind: &str,
+    presentation: PairPresentation,
+) -> anyhow::Result<bool> {
+    let reason = match outcome {
+        Ok(Ok(())) => {
+            match presentation {
+                PairPresentation::Human => {
+                    println!("Pairing credentials delivered. The other computer is connecting now.")
+                }
+                PairPresentation::Tray => write_tray_event(&PairCompleteEvent { event: "paired" })?,
+            }
+            return Ok(true);
+        }
+        Ok(Err(error)) => {
+            tracing::warn!("Rejected {kind} attempt: {error:#}");
+            "rejected"
+        }
+        Err(_) => "timed out",
+    };
+    if attempt < MAX_ATTEMPTS {
+        eprintln!("Pairing attempt {reason}; still waiting ({attempt}/{MAX_ATTEMPTS}).");
+    }
+    Ok(false)
 }
 
 fn present_code(

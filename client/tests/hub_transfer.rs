@@ -2,9 +2,9 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_sync, transfer_hub};
+use feanorfs_client::transfer_hub;
 
-use support::{spawn_test_client_with_server, spawn_test_server, TEST_PASSWORD, WORKSPACE_ID};
+use support::{spawn_test_client_with_server, spawn_test_server, sync, WORKSPACE_ID};
 
 async fn configure_v3(workspace: &std::path::Path) {
     let mut config = feanorfs_client::load_config(workspace).unwrap();
@@ -21,16 +21,7 @@ async fn hub_transfer_copies_history_between_hubs_through_concurrent_object_phas
     for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
         support::write_workspace_file(uploader.workspace.path(), name, name.as_bytes()).await;
     }
-    let uploaded = do_sync(
-        &source_server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let uploaded = sync(&source_server.api, &uploader.db, uploader.workspace.path()).await;
     assert_eq!(uploaded.uploads, 3);
 
     let destination_server = spawn_test_server().await;

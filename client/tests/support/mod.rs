@@ -1,7 +1,14 @@
 #![allow(dead_code)]
 
-use feanorfs_client::{ApiClient, ClientDb, Config};
+use feanorfs_agent_core::{inbox, send_message, SyncCtx};
+use feanorfs_client::{
+    ApiClient, ClientDb, Config, PullResult, PushResult, StatusResult, SyncResult,
+};
+use feanorfs_common::{
+    AgentInboxQuery, AgentInboxResult, AgentMessageInput, AgentMessageKind, AgentSendResult,
+};
 use feanorfs_server::{build_router, init_app_state};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -121,4 +128,185 @@ pub async fn write_workspace_file(workspace: &Path, rel: &str, content: &[u8]) -
 
 pub async fn read_workspace_file(workspace: &Path, rel: &str) -> Vec<u8> {
     tokio::fs::read(workspace.join(rel)).await.unwrap()
+}
+
+/// Unwraps `work`, naming the calling test line when it fails.
+#[track_caller]
+fn unwrap_at_caller<T>(work: impl Future<Output = anyhow::Result<T>>) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        work.await
+            .unwrap_or_else(|error| panic!("{caller}: {error:?}"))
+    }
+}
+
+/// Defines sync commands bound to the shared test workspace identity.
+macro_rules! workspace_command {
+    ($($name:ident, $try_name:ident => $command:ident($($lazy:expr)?) -> $output:ty;)*) => {$(
+        pub fn $try_name<'a>(
+            api: &'a ApiClient,
+            db: &'a ClientDb,
+            base: &'a Path,
+        ) -> impl Future<Output = anyhow::Result<$output>> + 'a {
+            feanorfs_client::$command(api, db, base, WORKSPACE_ID, Some(TEST_PASSWORD) $(, $lazy)?)
+        }
+
+        #[track_caller]
+        pub fn $name<'a>(
+            api: &'a ApiClient,
+            db: &'a ClientDb,
+            base: &'a Path,
+        ) -> impl Future<Output = $output> + 'a {
+            unwrap_at_caller($try_name(api, db, base))
+        }
+    )*};
+}
+
+workspace_command! {
+    sync, try_sync => do_sync(false) -> SyncResult;
+    push, try_push => do_push_only() -> PushResult;
+    pull, try_pull => do_pull_only(false) -> PullResult;
+    pull_lazy, try_pull_lazy => do_pull_only(true) -> PullResult;
+    status, try_status => do_status() -> StatusResult;
+}
+
+/// Spawns agent `name` from the synchronized shared test workspace.
+#[track_caller]
+pub fn spawn<'a>(
+    api: &'a ApiClient,
+    db: &'a ClientDb,
+    base: &'a Path,
+    name: &'a str,
+) -> impl Future<Output = usize> + 'a {
+    let password = Some(TEST_PASSWORD);
+    unwrap_at_caller(feanorfs_client::spawn_agent(
+        base,
+        db,
+        api,
+        WORKSPACE_ID,
+        name,
+        password,
+        false,
+        false,
+    ))
+}
+
+/// Makes the next sync pass using `state` stop when it reaches `point`.
+pub async fn pause_sync_at(state: &Path, point: &str) {
+    tokio::fs::write(state.join("test-sync-pause"), point)
+        .await
+        .unwrap();
+}
+
+/// Makes the next materialization using `state` fail at `point`.
+pub async fn fail_materialization_at(state: &Path, point: &str) {
+    tokio::fs::write(state.join("test-materialize-failpoint"), point)
+        .await
+        .unwrap();
+}
+
+pub async fn wait_for_paused_sync(state: &Path) {
+    let reached = state.join("test-sync-pause-reached");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !reached.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sync did not reach its pause point"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+pub async fn resume_sync(state: &Path) {
+    tokio::fs::remove_file(state.join("test-sync-pause"))
+        .await
+        .unwrap();
+}
+
+/// Starts a sync of `workspace` in the background and returns once it is
+/// paused at `point`.
+pub async fn spawn_sync_paused_at(
+    server: &TestServer,
+    workspace: &Path,
+    point: &str,
+) -> tokio::task::JoinHandle<anyhow::Result<SyncResult>> {
+    let state = state_path(workspace);
+    pause_sync_at(&state, point).await;
+    let (url, base, task_state) = (server.url.clone(), workspace.to_path_buf(), state.clone());
+    let task = tokio::spawn(async move {
+        let api = ApiClient::new(&url, None);
+        let db = ClientDb::new(task_state).await.unwrap();
+        try_sync(&api, &db, &base).await
+    });
+    wait_for_paused_sync(&state).await;
+    task
+}
+
+pub fn message(from: &str, to: &str, kind: AgentMessageKind, body: &str) -> AgentMessageInput {
+    AgentMessageInput {
+        to: to.to_string(),
+        kind,
+        body: body.to_string(),
+        about_snapshot: None,
+        reply_to: None,
+        from: Some(from.to_string()),
+        about_workspace: None,
+    }
+}
+
+#[track_caller]
+pub fn send<'a>(
+    ctx: &'a SyncCtx<'a>,
+    from: &str,
+    to: &str,
+    kind: AgentMessageKind,
+    body: &str,
+) -> impl Future<Output = AgentSendResult> + 'a {
+    unwrap_at_caller(send_message(ctx, message(from, to, kind, body)))
+}
+
+#[track_caller]
+pub fn read_inbox<'a>(
+    ctx: &'a SyncCtx<'a>,
+    recipient: &str,
+    after: Option<String>,
+    limit: usize,
+) -> impl Future<Output = AgentInboxResult> + 'a {
+    let recipient = recipient.to_string();
+    unwrap_at_caller(inbox(
+        ctx,
+        AgentInboxQuery {
+            recipient,
+            after,
+            limit,
+        },
+    ))
+}
+
+/// Moves the client's workspace to format v3 and returns its config.
+pub fn make_v3(client: &TestClient) -> Config {
+    let mut config = feanorfs_client::load_config(client.workspace.path()).unwrap();
+    config.format_version = 3;
+    feanorfs_client::save_config(client.workspace.path(), &config).unwrap();
+    config
+}
+
+pub fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }

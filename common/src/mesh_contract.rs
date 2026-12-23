@@ -212,7 +212,9 @@ fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-const fn hex_nibble(byte: u8) -> Option<u8> {
+/// Value of one lowercase hexadecimal digit.
+#[must_use]
+pub const fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),

@@ -10,18 +10,8 @@ use std::path::Path;
 use super::terminal_line;
 
 pub(super) async fn run_agent_check(current_dir: &Path, name: &str, json: bool) -> Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
-    let result = check_agent(
-        current_dir,
-        &db,
-        &api,
-        &config.workspace_id,
-        name,
-        config.encryption_password.as_deref(),
-    )
-    .await?;
+    let (_, db, api) = crate::open_workspace(current_dir).await?;
+    let result = check_agent(current_dir, &db, &api, name).await?;
     if json {
         super::output_json(&result)?;
     } else {
@@ -79,15 +69,13 @@ async fn agent_one_line_state(
     current_dir: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    workspace_id: &str,
-    password: Option<&str>,
     name: &str,
 ) -> String {
     let live = match feanorfs_agent_core::live_continuous_status(current_dir, name) {
         Ok(Some(status)) if status.active => Some(status),
         _ => None,
     };
-    match check_agent(current_dir, db, api, workspace_id, name, password).await {
+    match check_agent(current_dir, db, api, name).await {
         Ok(check) => {
             let state = if !check.conflicts.is_empty() {
                 format!("{} conflict(s)", check.conflicts.len())
@@ -107,29 +95,18 @@ async fn agent_one_line_state(
 
 pub(super) async fn run_agent_status_list(current_dir: &Path, json: bool) -> Result<()> {
     let db = crate::open_client_db(current_dir).await?;
-    let names = list_agents(current_dir, &db).await?;
+    let names = list_agents(current_dir).await?;
 
     let enriched = match load_config(current_dir) {
-        Ok(config) => match crate::open_api_client(current_dir, &config).await {
-            Ok(api) => Some((config, api)),
-            Err(_) => None,
-        },
+        Ok(config) => crate::open_api_client(current_dir, &config).await.ok(),
         Err(_) => None,
     };
 
     if json {
-        if let Some((config, api)) = enriched {
+        if let Some(api) = enriched {
             let mut agents = Vec::new();
             for name in &names {
-                let state = agent_one_line_state(
-                    current_dir,
-                    &db,
-                    &api,
-                    &config.workspace_id,
-                    config.encryption_password.as_deref(),
-                    name,
-                )
-                .await;
+                let state = agent_one_line_state(current_dir, &db, &api, name).await;
                 agents.push(AgentListEntry {
                     name: name.clone(),
                     state,
@@ -141,17 +118,9 @@ pub(super) async fn run_agent_status_list(current_dir: &Path, json: bool) -> Res
         }
     } else if names.is_empty() {
         println!("No agent workspaces.");
-    } else if let Some((config, api)) = enriched {
+    } else if let Some(api) = enriched {
         for name in &names {
-            let state = agent_one_line_state(
-                current_dir,
-                &db,
-                &api,
-                &config.workspace_id,
-                config.encryption_password.as_deref(),
-                name,
-            )
-            .await;
+            let state = agent_one_line_state(current_dir, &db, &api, name).await;
             println!("  {name}: {state}");
         }
     } else {

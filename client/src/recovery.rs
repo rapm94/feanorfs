@@ -209,15 +209,7 @@ fn atomic_private_create_new(path: &Path, bytes: &[u8]) -> Result<()> {
 /// atomic rename, post-commit mode fix, and parent-directory sync on Unix so
 /// an exported recovery kit survives power loss (used for `--replace`).
 fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = crate::fs_util::open_private(path)?;
     file.write_all(bytes)?;
     file.commit()?;
     #[cfg(unix)]

@@ -215,11 +215,7 @@ impl ApiClient {
                     return Ok(None);
                 }
                 let status = response.status();
-                if status == http::StatusCode::UNAUTHORIZED {
-                    bail!(
-                        "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-                    );
-                }
+                ensure_authorized(status)?;
                 if !status.is_success() {
                     return Err(request_status_error("GET", "/api/version", status, &[]));
                 }
@@ -301,7 +297,6 @@ impl ApiClient {
                             self.server_password.as_deref(),
                             self.migration_token.as_deref(),
                         ),
-                        None,
                     )
                     .await?;
                 self.read_response_local(response, ExpectedStatus::Success, max_bytes)
@@ -309,17 +304,22 @@ impl ApiClient {
                     .map_err(download_status_error("GET", &path))?
             }
         };
-        if status == http::StatusCode::UNAUTHORIZED {
-            bail!(
-                "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-            );
-        }
+        ensure_authorized(status)?;
         Ok(body)
     }
 
     pub async fn get_workspaces(&self) -> Result<Vec<String>> {
         self.get_json("/api/workspaces", "").await
     }
+}
+
+pub(crate) fn ensure_authorized(status: http::StatusCode) -> Result<()> {
+    if status == http::StatusCode::UNAUTHORIZED {
+        bail!(
+            "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
+        );
+    }
+    Ok(())
 }
 
 fn bounded_error_body(bytes: &[u8]) -> String {

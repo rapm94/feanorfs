@@ -156,6 +156,16 @@ fn rewrite_active_states(value: &mut serde_json::Value) {
     }
 }
 
+fn ensure_schema(state: &IntegratorStateFile) -> Result<()> {
+    ensure!(
+        state.schema_version == INTEGRATOR_STATE_SCHEMA_VERSION,
+        "unsupported integrator dispatcher state schema {} (expected {INTEGRATOR_STATE_SCHEMA_VERSION}); \
+         do not infer assignment state from signal history alone",
+        state.schema_version
+    );
+    Ok(())
+}
+
 impl IntegratorStore {
     /// Opens (creating when absent) the orchestrator state store for a
     /// workspace. Corrupt or unsupported-schema state fails closed; legacy
@@ -172,26 +182,14 @@ impl IntegratorStore {
                 history: Vec::new(),
             },
         )?;
-        inner.with_read(|state| {
-            ensure!(
-                state.schema_version == INTEGRATOR_STATE_SCHEMA_VERSION,
-                "unsupported integrator dispatcher state schema {} (expected {INTEGRATOR_STATE_SCHEMA_VERSION}); \
-                 do not infer assignment state from signal history alone",
-                state.schema_version
-            );
-            Ok(())
-        })?;
-        Ok(Self { inner, dir })
+        let store = Self { inner, dir };
+        store.load()?;
+        Ok(store)
     }
 
     pub fn load(&self) -> Result<IntegratorStateFile> {
         self.inner.with_read(|state| {
-            ensure!(
-                state.schema_version == INTEGRATOR_STATE_SCHEMA_VERSION,
-                "unsupported integrator dispatcher state schema {} (expected {INTEGRATOR_STATE_SCHEMA_VERSION}); \
-                 do not infer assignment state from signal history alone",
-                state.schema_version
-            );
+            ensure_schema(state)?;
             Ok(state.clone())
         })
     }
@@ -201,11 +199,7 @@ impl IntegratorStore {
         f: impl FnOnce(&mut IntegratorStateFile) -> Result<()>,
     ) -> Result<IntegratorStateFile> {
         self.inner.with_write(|state| {
-            ensure!(
-                state.schema_version == INTEGRATOR_STATE_SCHEMA_VERSION,
-                "unsupported integrator dispatcher state schema {}",
-                state.schema_version
-            );
+            ensure_schema(state)?;
             f(state)?;
             state.schema_version = INTEGRATOR_STATE_SCHEMA_VERSION;
             Ok(())

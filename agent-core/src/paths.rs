@@ -25,10 +25,6 @@ pub(crate) fn agent_runtime_dir(base: &Path, name: &str) -> Result<PathBuf> {
     Ok(agent_state_dir(base, name)?.join("runtime"))
 }
 
-pub fn agent_runner_dir(base: &Path, name: &str) -> Result<PathBuf> {
-    Ok(agent_state_dir(base, name)?.join("runner"))
-}
-
 pub fn agent_base_ref(base: &Path, name: &str) -> Result<PathBuf> {
     Ok(agent_state_dir(base, name)?.join("base-snapshot"))
 }

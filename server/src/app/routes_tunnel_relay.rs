@@ -1,4 +1,4 @@
-use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -6,11 +6,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 
 use super::relay_common::{
-    relay, relay_source, valid_lower_hex, wait_for_peer, ForwardPolicy, PeerWaitPolicy,
-    SourceLimiter, SourcePermit,
+    relay, valid_lower_hex, wait_for_peer, AdmittedSocket, ForwardPolicy, PeerWaitPolicy,
+    RelayAdmission,
 };
 use super::AppState;
 
@@ -53,9 +53,8 @@ const TUNNEL_FORWARD: ForwardPolicy = ForwardPolicy {
 pub(crate) struct TunnelRelayState {
     pending: Arc<Mutex<HashMap<String, VecDeque<PendingHost>>>>,
     active: Arc<Semaphore>,
-    connections: Arc<Semaphore>,
+    admission: RelayAdmission,
     next_id: Arc<AtomicU64>,
-    sources: SourceLimiter,
 }
 
 impl Default for TunnelRelayState {
@@ -63,9 +62,12 @@ impl Default for TunnelRelayState {
         Self {
             pending: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(Semaphore::new(MAX_ACTIVE_TUNNELS)),
-            connections: Arc::new(Semaphore::new(MAX_RELAY_CONNECTIONS)),
+            admission: RelayAdmission::new(
+                MAX_RELAY_CONNECTIONS,
+                MAX_SOCKETS_PER_SOURCE,
+                MAX_FRAME_BYTES,
+            ),
             next_id: Arc::new(AtomicU64::new(1)),
-            sources: SourceLimiter::default(),
         }
     }
 }
@@ -74,12 +76,6 @@ struct PendingHost {
     id: u64,
     created_at: Instant,
     client: oneshot::Sender<AdmittedSocket>,
-}
-
-struct AdmittedSocket {
-    socket: WebSocket,
-    _permit: OwnedSemaphorePermit,
-    _source: SourcePermit,
 }
 
 pub(crate) async fn handle_tunnel_relay(
@@ -96,35 +92,14 @@ pub(crate) async fn handle_tunnel_relay(
         return StatusCode::NOT_FOUND.into_response();
     }
     let relay = state.tunnel_relay.clone();
-    let Ok(permit) = relay.connections.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let source = relay_source(
-        connect.map(|axum::Extension(ConnectInfo(addr))| addr),
-        &headers,
-    );
-    let Some(source_permit) = relay.sources.try_acquire(source, MAX_SOCKETS_PER_SOURCE) else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
-    let upgrade = upgrade
-        .max_frame_size(MAX_FRAME_BYTES)
-        .max_message_size(MAX_FRAME_BYTES)
-        .write_buffer_size(MAX_FRAME_BYTES)
-        .max_write_buffer_size(MAX_FRAME_BYTES * 4);
-    upgrade
-        .on_upgrade(move |socket| async move {
-            let admitted = AdmittedSocket {
-                socket,
-                _permit: permit,
-                _source: source_permit,
-            };
-            if role == "host" {
-                relay.host(route, admitted).await;
-            } else {
-                relay.client(route, admitted).await;
-            }
-        })
-        .into_response()
+    let admission = relay.admission.clone();
+    admission.upgrade(connect, &headers, upgrade, move |admitted| async move {
+        if role == "host" {
+            relay.host(route, admitted).await;
+        } else {
+            relay.client(route, admitted).await;
+        }
+    })
 }
 
 impl TunnelRelayState {
@@ -226,11 +201,26 @@ mod tests {
     fn tunnel_connection_admission_is_globally_bounded() {
         let relay = TunnelRelayState::default();
         let permits = (0..MAX_RELAY_CONNECTIONS)
-            .map(|_| relay.connections.clone().try_acquire_owned().unwrap())
+            .map(|_| {
+                relay
+                    .admission
+                    .connections
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
             .collect::<Vec<_>>();
-        assert!(relay.connections.clone().try_acquire_owned().is_err());
+        assert!(relay
+            .admission
+            .connections
+            .clone()
+            .try_acquire_owned()
+            .is_err());
         drop(permits);
-        assert_eq!(relay.connections.available_permits(), MAX_RELAY_CONNECTIONS);
+        assert_eq!(
+            relay.admission.connections.available_permits(),
+            MAX_RELAY_CONNECTIONS
+        );
     }
 
     #[tokio::test]

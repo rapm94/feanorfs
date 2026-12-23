@@ -33,8 +33,8 @@ use super::materialize::windows::{
 };
 use super::materialize::{
     fingerprint_local_path, materialization_mode_matches, portable_mode, sync_directory,
-    JournalDownload, MaterializationAnchors, MaterializationBackup, MaterializationDirectoryProof,
-    MaterializationJournal, PublishedDownload,
+    JournalDownload, MaterializationAnchors, MaterializationBackup, MaterializationJournal,
+    PublishedDownload,
 };
 #[cfg(all(not(unix), not(windows)))]
 use super::materialize::{remove_empty_destination_tree, sync_directory_chain, sync_file};
@@ -298,14 +298,7 @@ async fn recover_activating_materialization(
             let destination = ctx.base.join(&item.file.path);
             let staged_exists = match fs::symlink_metadata(&staged).await {
                 Ok(_) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    false
-                }
+                Err(error) if crate::fs_util::is_absent(&error) => false,
                 Err(error) => return Err(error.into()),
             };
             let backup_exists =
@@ -313,14 +306,7 @@ async fn recover_activating_materialization(
                     .await?;
             let destination_exists = match fs::symlink_metadata(&destination).await {
                 Ok(_) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    false
-                }
+                Err(error) if crate::fs_util::is_absent(&error) => false,
                 Err(error) => return Err(error.into()),
             };
             if has_publication_progress {
@@ -438,14 +424,7 @@ async fn recover_activating_materialization(
             let staged_exists = fs::symlink_metadata(&staged).await.is_ok();
             let destination_exists = match fs::symlink_metadata(&destination).await {
                 Ok(_) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    false
-                }
+                Err(error) if crate::fs_util::is_absent(&error) => false,
                 Err(error) => return Err(error.into()),
             };
             if !destination_exists {
@@ -490,14 +469,7 @@ async fn recover_activating_materialization(
             let backup_exists = match fs::symlink_metadata(&backup).await {
                 Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => true,
                 Ok(_) => anyhow::bail!("materialization backup {path} changed type"),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    false
-                }
+                Err(error) if crate::fs_util::is_absent(&error) => false,
                 Err(error) => return Err(error.into()),
             };
             if !backup_exists {
@@ -523,11 +495,7 @@ async fn recover_activating_materialization(
                         ),
                     ));
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
+                Err(error) if crate::fs_util::is_absent(&error) => {}
                 Err(error) => return Err(error.into()),
             }
             if let Some(parent) = original.parent() {
@@ -619,17 +587,20 @@ async fn verify_materialized_destination(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn rollback_materialization(
     ctx: &SyncCtx<'_>,
     anchors: &MaterializationAnchors,
     stage: &Path,
-    original_paths: &[String],
+    journal: &MaterializationJournal,
     published: Vec<PublishedDownload>,
     backups: &[MaterializationBackup],
-    downloads: &[JournalDownload],
-    created_directories: &[MaterializationDirectoryProof],
 ) -> Result<()> {
+    let MaterializationJournal {
+        original_paths,
+        downloads,
+        created_directories,
+        ..
+    } = journal;
     #[cfg(not(windows))]
     let _ = (stage, original_paths);
     #[cfg(not(unix))]
@@ -646,12 +617,9 @@ pub(crate) async fn rollback_materialization(
             {
                 Ok(()) => {}
                 Err(error)
-                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        )
-                    }) =>
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(crate::fs_util::is_absent) =>
                 {
                     remove_created_directories_at(&published.created_directories)?;
                     continue;
@@ -713,12 +681,7 @@ pub(crate) async fn rollback_materialization(
                     )
                     .await?;
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
+                Err(error) if crate::fs_util::is_absent(&error) => {
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -769,12 +732,7 @@ pub(crate) async fn rollback_materialization(
                     "materialization backup {} changed type",
                     item.backup.display()
                 ),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
+                Err(error) if crate::fs_util::is_absent(&error) => {
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -792,11 +750,7 @@ pub(crate) async fn rollback_materialization(
                         ),
                     ));
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
+                Err(error) if crate::fs_util::is_absent(&error) => {}
                 Err(error) => return Err(error.into()),
             }
             if let Some(parent) = item.original.parent() {

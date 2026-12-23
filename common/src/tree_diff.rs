@@ -1,5 +1,5 @@
 use crate::{
-    is_safe_rel_path, Tree, TreeChange, TreeChangeKind, TreeEntry, MAX_TREE_DEPTH,
+    is_safe_rel_path, join_path, Tree, TreeChange, TreeChangeKind, TreeEntry, MAX_TREE_DEPTH,
     MAX_TREE_OBJECTS, MAX_TREE_OUTPUT_PATHS, MAX_TREE_PATH_BYTES_TOTAL, MAX_TREE_WORK_ITEMS,
 };
 use anyhow::{bail, Context, Result};
@@ -359,12 +359,4 @@ fn validate_output_path(path: &str, depth: usize) -> Result<()> {
         bail!("canonical tree diff produced an unsafe or oversized path");
     }
     Ok(())
-}
-
-fn join_path(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}/{name}")
-    }
 }

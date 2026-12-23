@@ -893,22 +893,21 @@ fn finish_writer(writer: &mut impl std::io::Write) -> anyhow::Result<()> {
 }
 
 fn render_human_to(mut writer: impl std::io::Write, report: &OverviewReport) -> anyhow::Result<()> {
-    if !report.configured {
-        if !render_unconfigured_human(&mut writer, report)? {
+    let mut lines = Vec::new();
+    if report.configured {
+        render_configured_human(&mut lines, report);
+    } else {
+        render_unconfigured_human(&mut lines, report);
+    }
+    for line in lines {
+        if !write_line(&mut writer, &line)? {
             return Ok(());
         }
-        return finish_writer(&mut writer);
-    }
-    if !render_configured_human(&mut writer, report)? {
-        return Ok(());
     }
     finish_writer(&mut writer)
 }
 
-fn render_unconfigured_human(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
+fn render_unconfigured_human(lines: &mut Vec<String>, report: &OverviewReport) {
     let tray = if report.tray_running {
         "running"
     } else {
@@ -921,22 +920,14 @@ fn render_unconfigured_human(
         format!("Tray:       {tray}"),
         String::new(),
     ] {
-        if !write_line(writer, &line)? {
-            return Ok(false);
-        }
+        lines.push(line);
     }
 
     if report.registered_workspaces.is_empty() {
-        if !write_line(
-            writer,
-            "Registered mirrored folders: none on this machine yet.",
-        )? {
-            return Ok(false);
-        }
+        lines.push("Registered mirrored folders: none on this machine yet.".to_string());
     } else {
-        if !write_line(writer, "Registered mirrored folders:")? {
-            return Ok(false);
-        }
+        lines.push("Registered mirrored folders:".to_string());
+
         for entry in &report.registered_workspaces {
             let marker = if entry.active { "* " } else { "  " };
             let line = format!(
@@ -944,29 +935,20 @@ fn render_unconfigured_human(
                 terminal_line(&entry.label),
                 terminal_line(&entry.path)
             );
-            if !write_line(writer, &line)? {
-                return Ok(false);
-            }
+            lines.push(line);
         }
     }
 
-    if !write_line(writer, "")? {
-        return Ok(false);
-    }
-    if !write_line(
-        writer,
-        "Next: run `feanorfs start [folder]` to create or resume a mirrored folder.",
-    )? {
-        return Ok(false);
-    }
+    lines.push(String::new());
 
-    render_warnings_section(writer, &report.warnings)
+    lines.push(
+        "Next: run `feanorfs start [folder]` to create or resume a mirrored folder.".to_string(),
+    );
+
+    render_warnings_section(lines, &report.warnings);
 }
 
-fn render_configured_human(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
+fn render_configured_human(lines: &mut Vec<String>, report: &OverviewReport) {
     let id = report.workspace_id.as_deref().unwrap_or("unknown");
     let version = report.format_version.unwrap_or(0);
     let service_label = match report.service_status {
@@ -981,64 +963,38 @@ fn render_configured_human(
         "stopped"
     };
 
-    if !write_line(writer, "FeanorFS Overview")? {
-        return Ok(false);
-    }
-    if !write_line(
-        writer,
-        &format!("Workspace:  {}", terminal_line(&report.workspace)),
-    )? {
-        return Ok(false);
-    }
-    if !write_line(
-        writer,
-        &format!("ID:         {} (format v{version})", terminal_line(id)),
-    )? {
-        return Ok(false);
-    }
+    lines.push("FeanorFS Overview".to_string());
+
+    lines.push(format!("Workspace:  {}", terminal_line(&report.workspace)));
+
+    lines.push(format!(
+        "ID:         {} (format v{version})",
+        terminal_line(id)
+    ));
+
     if let Some(git) = &report.git_baseline {
         let short = match &git.branch {
             Some(branch) => format!("{}@{}", terminal_line(branch), terminal_line(&git.commit)),
             None => terminal_line(&git.commit),
         };
-        if !write_line(writer, &format!("Git:        {short}"))? {
-            return Ok(false);
-        }
+        lines.push(format!("Git:        {short}"));
     }
-    if !write_line(
-        writer,
-        &format!("Service:    {service_label} (tray: {tray_label})"),
-    )? {
-        return Ok(false);
-    }
+    lines.push(format!("Service:    {service_label} (tray: {tray_label})"));
 
-    if !render_sync_section(writer, report)? {
-        return Ok(false);
-    }
-    if !render_agents_section(writer, report)? {
-        return Ok(false);
-    }
-    if !render_coordination_section(writer, report)? {
-        return Ok(false);
-    }
-    if !render_fleet_section(writer, report)? {
-        return Ok(false);
-    }
-    render_warnings_section(writer, &report.warnings)
+    render_sync_section(lines, report);
+    render_agents_section(lines, report);
+    render_coordination_section(lines, report);
+    render_fleet_section(lines, report);
+    render_warnings_section(lines, &report.warnings);
 }
 
-fn render_sync_section(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
-    if !write_line(writer, "")? || !write_line(writer, "Sync & Conflicts:")? {
-        return Ok(false);
-    }
+fn render_sync_section(lines: &mut Vec<String>, report: &OverviewReport) {
+    lines.push(String::new());
+    lines.push("Sync & Conflicts:".to_string());
+
     if let Some(local) = &report.local_changes {
         if let Some(state) = &local.mirror_state {
-            if !write_line(writer, &format!("  Mirror:    {}", terminal_line(state)))? {
-                return Ok(false);
-            }
+            lines.push(format!("  Mirror:    {}", terminal_line(state)));
         }
         let summary = if local.total == 0 {
             "clean (no local changes)".to_string()
@@ -1048,9 +1004,8 @@ fn render_sync_section(
                 local.total, local.added, local.modified, local.deleted
             )
         };
-        if !write_line(writer, &format!("  Local:     {summary}"))? {
-            return Ok(false);
-        }
+        lines.push(format!("  Local:     {summary}"));
+
         if !local.sample_paths.is_empty() {
             let paths = local
                 .sample_paths
@@ -1058,45 +1013,31 @@ fn render_sync_section(
                 .map(|path| terminal_line(path))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if !write_line(writer, &format!("             {paths}"))? {
-                return Ok(false);
-            }
+            lines.push(format!("             {paths}"));
         }
     }
     if let Some(conflicts) = &report.pending_conflicts {
         if conflicts.count == 0 {
-            if !write_line(writer, "  Conflicts: none")? {
-                return Ok(false);
-            }
+            lines.push("  Conflicts: none".to_string());
         } else {
-            if !write_line(writer, &format!("  Conflicts: {} pending", conflicts.count))? {
-                return Ok(false);
-            }
+            lines.push(format!("  Conflicts: {} pending", conflicts.count));
+
             for path in &conflicts.paths {
-                if !write_line(writer, &format!("    ! {}", terminal_line(path)))? {
-                    return Ok(false);
-                }
+                lines.push(format!("    ! {}", terminal_line(path)));
             }
         }
     }
-    Ok(true)
 }
 
-fn render_agents_section(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
-    if !write_line(writer, "")? || !write_line(writer, "Agents & Runner:")? {
-        return Ok(false);
-    }
+fn render_agents_section(lines: &mut Vec<String>, report: &OverviewReport) {
+    lines.push(String::new());
+    lines.push("Agents & Runner:".to_string());
+
     if report.agents.is_empty() {
-        if !write_line(writer, "  Agents:    none")? {
-            return Ok(false);
-        }
+        lines.push("  Agents:    none".to_string());
     } else {
-        if !write_line(writer, &format!("  Agents:    {}", report.agents.len()))? {
-            return Ok(false);
-        }
+        lines.push(format!("  Agents:    {}", report.agents.len()));
+
         for agent in &report.agents {
             let activity = if agent.active { "active" } else { "inactive" };
             let phase = agent.phase.as_deref().unwrap_or("dormant");
@@ -1114,9 +1055,7 @@ fn render_agents_section(
                 terminal_line(&agent.name),
                 terminal_line(phase)
             );
-            if !write_line(writer, &line)? {
-                return Ok(false);
-            }
+            lines.push(line);
         }
     }
     if let Some(runner) = &report.runner {
@@ -1135,62 +1074,39 @@ fn render_agents_section(
             terminal_line(&runner.agent),
             runner.pending_count
         );
-        if !write_line(writer, &line)? {
-            return Ok(false);
-        }
+        lines.push(line);
     }
-    Ok(true)
 }
 
-fn render_coordination_section(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
-    if !write_line(writer, "")? || !write_line(writer, "Coordination:")? {
-        return Ok(false);
-    }
-    if !write_line(
-        writer,
-        &format!("  Next:      {} actionable item(s)", report.next_items),
-    )? {
-        return Ok(false);
-    }
+fn render_coordination_section(lines: &mut Vec<String>, report: &OverviewReport) {
+    lines.push(String::new());
+    lines.push("Coordination:".to_string());
+
+    lines.push(format!(
+        "  Next:      {} actionable item(s)",
+        report.next_items
+    ));
+
     for item in &report.actionable_items {
-        if !write_line(
-            writer,
-            &format!(
-                "    - [{}] {}",
-                terminal_line(&item.actor),
-                terminal_line(&item.summary)
-            ),
-        )? {
-            return Ok(false);
-        }
-        if !write_line(
-            writer,
-            &format!("      {}", terminal_line(&item.next_command)),
-        )? {
-            return Ok(false);
-        }
+        lines.push(format!(
+            "    - [{}] {}",
+            terminal_line(&item.actor),
+            terminal_line(&item.summary)
+        ));
+
+        lines.push(format!("      {}", terminal_line(&item.next_command)));
     }
-    Ok(true)
 }
 
-fn render_fleet_section(
-    writer: &mut impl std::io::Write,
-    report: &OverviewReport,
-) -> anyhow::Result<bool> {
-    if !write_line(writer, "")? || !write_line(writer, "Fleet & Presence:")? {
-        return Ok(false);
-    }
+fn render_fleet_section(lines: &mut Vec<String>, report: &OverviewReport) {
+    lines.push(String::new());
+    lines.push("Fleet & Presence:".to_string());
+
     if report.peers.is_empty() {
-        if !write_line(writer, "  Peers:     none")? {
-            return Ok(false);
-        }
+        lines.push("  Peers:     none".to_string());
     } else {
-        if !write_line(writer, &format!("  Peers:     {}", report.peers.len()))? {
-            return Ok(false);
-        }
+        lines.push(format!("  Peers:     {}", report.peers.len()));
+
         for peer in &report.peers {
             let globs = if peer.watch_globs.is_empty() {
                 String::new()
@@ -1208,32 +1124,23 @@ fn render_fleet_section(
                 terminal_line(&peer.alias),
                 direction_label(peer.direction)
             );
-            if !write_line(writer, &line)? {
-                return Ok(false);
-            }
+            lines.push(line);
         }
     }
-    if !write_line(
-        writer,
-        &format!(
-            "  Events:    {} recent peer event(s)",
-            report.recent_peer_events
-        ),
-    )? {
-        return Ok(false);
-    }
+    lines.push(format!(
+        "  Events:    {} recent peer event(s)",
+        report.recent_peer_events
+    ));
+
     if report.active_presence.is_empty() {
-        if !write_line(writer, "  Presence:  none")? {
-            return Ok(false);
-        }
+        lines.push("  Presence:  none".to_string());
     } else {
         let now_ms = now_unix_ms();
-        if !write_line(
-            writer,
-            &format!("  Presence:  {} active", report.active_presence.len()),
-        )? {
-            return Ok(false);
-        }
+        lines.push(format!(
+            "  Presence:  {} active",
+            report.active_presence.len()
+        ));
+
         for entry in &report.active_presence {
             let ttl_secs = entry.expires_at_ms().saturating_sub(now_ms).max(0) / 1000;
             let paths = if entry.paths.is_empty() {
@@ -1257,35 +1164,24 @@ fn render_fleet_section(
                 terminal_line(&entry.alias),
                 terminal_line(&entry.workspace)
             );
-            if !write_line(writer, &line)? {
-                return Ok(false);
-            }
+            lines.push(line);
         }
     }
     for overlap in &report.presence_overlaps {
-        if !write_line(writer, &format!("  Overlap:   {}", terminal_line(overlap)))? {
-            return Ok(false);
-        }
+        lines.push(format!("  Overlap:   {}", terminal_line(overlap)));
     }
-    Ok(true)
 }
 
-fn render_warnings_section(
-    writer: &mut impl std::io::Write,
-    warnings: &[String],
-) -> anyhow::Result<bool> {
+fn render_warnings_section(lines: &mut Vec<String>, warnings: &[String]) {
     if warnings.is_empty() {
-        return Ok(true);
+        return;
     }
-    if !write_line(writer, "")? || !write_line(writer, "Warnings:")? {
-        return Ok(false);
-    }
+    lines.push(String::new());
+    lines.push("Warnings:".to_string());
+
     for warning in warnings {
-        if !write_line(writer, &format!("  ! {}", terminal_line(warning)))? {
-            return Ok(false);
-        }
+        lines.push(format!("  ! {}", terminal_line(warning)));
     }
-    Ok(true)
 }
 
 const fn direction_label(direction: PeerDirection) -> &'static str {

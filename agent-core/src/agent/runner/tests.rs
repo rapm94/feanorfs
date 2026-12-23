@@ -1671,30 +1671,14 @@ async fn refresh_and_land_refuse_while_configured_runner_owns_the_lease() {
         .unwrap()
         .unwrap();
 
-    let refresh_error = crate::agent::refresh_agent(
-        base.path(),
-        &db,
-        &api,
-        "runner-test",
-        "worker",
-        Some(&"e".repeat(64)),
-    )
-    .await
-    .unwrap_err();
+    let refresh_error = crate::agent::refresh_agent(base.path(), &db, &api, "worker")
+        .await
+        .unwrap_err();
     assert!(refresh_error.to_string().contains("already active"));
 
-    let land_error = crate::agent::land_agent(
-        base.path(),
-        &db,
-        &api,
-        "runner-test",
-        "worker",
-        Some(&"e".repeat(64)),
-        false,
-        false,
-    )
-    .await
-    .unwrap_err();
+    let land_error = crate::agent::land_agent(base.path(), &db, &api, "worker", false, false)
+        .await
+        .unwrap_err();
     assert!(land_error.to_string().contains("already active"));
     drop(lease);
 }
@@ -1714,30 +1698,17 @@ async fn assert_configure_waits_for_unconfigured_operation(operation: TestWorktr
     let operation_base = base.path().to_path_buf();
     let operation_task = tokio::spawn(async move {
         let api = crate::api::ApiClient::new("http://127.0.0.1:1", None);
-        let password = "e".repeat(64);
         match operation {
-            TestWorktreeMutation::Refresh => crate::agent::refresh_agent(
-                &operation_base,
-                &db,
-                &api,
-                "runner-test",
-                "worker",
-                Some(&password),
-            )
-            .await
-            .map(|_| ()),
-            TestWorktreeMutation::Land => crate::agent::land_agent(
-                &operation_base,
-                &db,
-                &api,
-                "runner-test",
-                "worker",
-                Some(&password),
-                false,
-                false,
-            )
-            .await
-            .map(|_| ()),
+            TestWorktreeMutation::Refresh => {
+                crate::agent::refresh_agent(&operation_base, &db, &api, "worker")
+                    .await
+                    .map(|_| ())
+            }
+            TestWorktreeMutation::Land => {
+                crate::agent::land_agent(&operation_base, &db, &api, "worker", false, false)
+                    .await
+                    .map(|_| ())
+            }
         }
     });
     operation_pause.wait("worktree mutation did not acquire its unconfigured runner guard");
@@ -1781,17 +1752,10 @@ async fn guarded_refresh_requires_exact_identity_and_does_not_self_lock() {
         .execution_session(owned_base.path(), RunnerExecutionMode::Foreground)
         .unwrap();
 
-    let mismatch = crate::agent::refresh_agent_guarded(
-        other_base.path(),
-        &db,
-        &api,
-        "runner-test",
-        "worker",
-        Some(&"e".repeat(64)),
-        &session,
-    )
-    .await
-    .unwrap_err();
+    let mismatch =
+        crate::agent::refresh_agent_guarded(other_base.path(), &db, &api, "worker", &session)
+            .await
+            .unwrap_err();
     assert!(mismatch.to_string().contains("does not own agent"));
 
     fs::remove_file(
@@ -1800,17 +1764,10 @@ async fn guarded_refresh_requires_exact_identity_and_does_not_self_lock() {
             .join("state/base-snapshot"),
     )
     .unwrap();
-    let validation = crate::agent::refresh_agent_guarded(
-        owned_base.path(),
-        &db,
-        &api,
-        "runner-test",
-        "worker",
-        Some(&"e".repeat(64)),
-        &session,
-    )
-    .await
-    .unwrap_err();
+    let validation =
+        crate::agent::refresh_agent_guarded(owned_base.path(), &db, &api, "worker", &session)
+            .await
+            .unwrap_err();
     assert!(validation.to_string().contains("base snapshot"));
     assert!(!validation.to_string().contains("already active"));
 }
@@ -2142,17 +2099,22 @@ fn scope_amendment_wait_and_dedup_record_validate() {
         observed_at_ms: 2,
     };
     session.record_work_wait(&wait).unwrap();
-    assert!(store
-        .record_scope_change_request_locked(&id('7'), "task-one", &request.message_id, "abc123",)
-        .unwrap());
+    let begin = |fingerprint| {
+        store
+            .begin_scope_change_request_locked("task-one", &request.message_id, fingerprint, "")
+            .unwrap()
+    };
+    assert!(begin("abc123"));
+    store
+        .complete_scope_change_request_locked(&id('7'))
+        .unwrap();
     // Identical (task, intent, fingerprint) is not republished.
-    assert!(!store
-        .record_scope_change_request_locked(&id('8'), "task-one", &request.message_id, "abc123",)
-        .unwrap());
+    assert!(!begin("abc123"));
+    let stored = store.load().unwrap().runtime.scope_change_request.unwrap();
+    assert_eq!(stored.message_id, Some(id('7')));
+    assert_eq!(stored.publish_state, ScopeChangePublishState::Confirmed);
     // A changed fingerprint republishes.
-    assert!(store
-        .record_scope_change_request_locked(&id('9'), "task-one", &request.message_id, "def456",)
-        .unwrap());
+    assert!(begin("def456"));
     let status = store.status().unwrap();
     assert_eq!(
         status.work_wait.as_ref().map(|w| w.kind),

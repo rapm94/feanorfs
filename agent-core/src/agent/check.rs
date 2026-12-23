@@ -12,9 +12,7 @@ pub async fn check_agent(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
 ) -> Result<AgentCheckResult> {
     let config = crate::local::load_config(base)?;
     let ctx = SyncCtx::from_config(api, db, base, &config)?;

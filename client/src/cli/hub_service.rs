@@ -87,15 +87,7 @@ fn save_listen_port(data_dir: &Path, port: u16) -> anyhow::Result<()> {
     }
     std::fs::create_dir_all(data_dir).context("create private-hub data directory")?;
     let path = listen_port_path(data_dir);
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(&path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(&path)?;
+    let mut file = feanorfs_client::fs_util::open_private(&path)?;
     writeln!(file, "{port}")?;
     file.commit()?;
     #[cfg(unix)]
@@ -344,15 +336,7 @@ fn save_hub_relay(data_dir: &Path, relay: &feanorfs_common::RelayConfig) -> anyh
     std::fs::create_dir_all(data_dir).context("create private-hub data directory")?;
     let content = serde_json::to_vec_pretty(relay).context("encode private-hub relay config")?;
     let path = relay_config_path(data_dir);
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(&path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(&path)?;
+    let mut file = feanorfs_client::fs_util::open_private(&path)?;
     file.write_all(&content)?;
     file.commit()?;
     #[cfg(unix)]

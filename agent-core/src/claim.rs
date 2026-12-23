@@ -421,16 +421,9 @@ async fn landed_snapshot(ctx: &SyncCtx<'_>, agent: &str, deadline: Instant) -> R
                 if let (true, false, Some(snapshot)) =
                     (quiet, live.pending_local, live.settled_snapshot)
                 {
-                    let landed = crate::agent::check_agent(
-                        ctx.base,
-                        ctx.db,
-                        ctx.api,
-                        ctx.workspace_id(),
-                        agent,
-                        ctx.password(),
-                    )
-                    .await
-                    .is_ok_and(|check| check.our_changes.is_empty());
+                    let landed = crate::agent::check_agent(ctx.base, ctx.db, ctx.api, agent)
+                        .await
+                        .is_ok_and(|check| check.our_changes.is_empty());
                     if landed {
                         return Ok(snapshot);
                     }

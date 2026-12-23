@@ -2,9 +2,11 @@
 feanorfs_test_support::isolate_test_process!();
 mod support;
 
-use feanorfs_client::{do_sync, set_paused, watch};
+use feanorfs_client::{set_paused, watch};
 use std::time::Duration;
-use support::{spawn_test_client_with_server, spawn_test_server, TEST_PASSWORD, WORKSPACE_ID};
+use support::{
+    spawn_test_client_with_server, spawn_test_server, sync, TEST_PASSWORD, WORKSPACE_ID,
+};
 
 #[tokio::test]
 async fn paused_watcher_converges_local_edit_after_resume() {
@@ -61,16 +63,7 @@ async fn pause_resume_converges(local_edit: bool) {
                 .await
                 .unwrap();
         }
-        do_sync(
-            &server.api,
-            &remote.db,
-            remote.workspace.path(),
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-        .unwrap();
+        sync(&server.api, &remote.db, remote.workspace.path()).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             !root.join("remote.txt").exists(),
@@ -79,16 +72,7 @@ async fn pause_resume_converges(local_edit: bool) {
         set_paused(&root, false).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                do_sync(
-                    &server.api,
-                    &remote.db,
-                    remote.workspace.path(),
-                    WORKSPACE_ID,
-                    Some(TEST_PASSWORD),
-                    false,
-                )
-                .await
-                .unwrap();
+                sync(&server.api, &remote.db, remote.workspace.path()).await;
                 let converged = if local_edit {
                     tokio::fs::read(remote.workspace.path().join("local.txt"))
                         .await

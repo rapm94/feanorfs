@@ -17,20 +17,9 @@ pub async fn refresh_agent(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    workspace_id: &str,
     name: &str,
-    password: Option<&str>,
 ) -> Result<AgentRefreshResult> {
-    refresh_agent_with_options(
-        base,
-        db,
-        api,
-        workspace_id,
-        name,
-        password,
-        RefreshOptions::default(),
-    )
-    .await
+    refresh_agent_with_options(base, db, api, name, RefreshOptions::default()).await
 }
 
 /// Pull current-head state into an agent using explicit refresh semantics.
@@ -41,9 +30,7 @@ pub async fn refresh_agent_with_options(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     options: RefreshOptions,
 ) -> Result<AgentRefreshResult> {
     let _runner_guard = RunnerOperationGuard::acquire_async(base, name).await?;
@@ -55,9 +42,7 @@ pub async fn refresh_agent_guarded(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     runner_session: &RunnerExecutionSession<'_>,
 ) -> Result<AgentRefreshResult> {
     runner_session.ensure_matches(base, name)?;

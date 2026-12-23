@@ -8,7 +8,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use feanorfs_agent_core::{
-    ContinuousOwnerLock, HeadObserver, RunnerOwnership, ScopeChangePublishState,
+    bounded_detail, ContinuousOwnerLock, HeadObserver, RunnerOwnership, ScopeChangePublishState,
 };
 use feanorfs_common::{ContinuousAttention, ContinuousPhase};
 use std::path::{Path, PathBuf};
@@ -668,16 +668,4 @@ async fn load_tree_root(core: &ControllerCore, head: &str) -> Result<String> {
     let ctx = core.sync_ctx();
     let engine = feanorfs_agent_core::SnapshotEngine::new(&ctx);
     Ok(engine.load_snapshot(head).await?.root)
-}
-
-fn bounded_detail(error: &anyhow::Error) -> String {
-    let mut out = String::new();
-    for character in format!("{error:#}").chars().take(1024) {
-        if character.is_control() {
-            out.extend(character.escape_default());
-        } else {
-            out.push(character);
-        }
-    }
-    out
 }

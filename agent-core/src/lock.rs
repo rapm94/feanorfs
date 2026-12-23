@@ -126,14 +126,7 @@ fn write_pid_ts(file: &mut File) -> Result<()> {
 /// already-open contender and a newly-created file. Stale diagnostics are
 /// overwritten only after ownership is won; closing the file releases it.
 pub(crate) fn try_acquire_lock_file(path: &Path, label: &str) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    let mut file = crate::fs_util::open_private_persistent(path)?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => {
             write_pid_ts(&mut file)?;

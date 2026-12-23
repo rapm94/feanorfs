@@ -12,14 +12,16 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use support::{spawn_test_client_with_server, spawn_test_server, write_workspace_file};
+use support::{
+    make_v3, spawn, spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file,
+};
 
 use feanorfs_agent_core::work::{WorkProposalRecord, WorkStore, WorkTaskRecord};
 use feanorfs_agent_core::{
-    ensure_workspace_state, land_agent, prepare_resolution_job, resolution_status, spawn_agent,
-    ApiClient, ClientDb, ResolutionApplyOutcome, SyncCtx,
+    ensure_workspace_state, land_agent, prepare_resolution_job, resolution_status, ApiClient,
+    ClientDb, ResolutionApplyOutcome, SyncCtx,
 };
-use feanorfs_client::{do_sync, load_config, save_config};
+use feanorfs_client::load_config;
 use feanorfs_common::work_contract::WorkScope;
 use feanorfs_common::{
     compute_conflict_identity_fingerprint, hash_bytes, resolution_contract::resolution_fixtures,
@@ -34,13 +36,6 @@ use std::process::{Output, Stdio};
 
 const CONFLICT: &str = "conflict.txt";
 const CANDIDATE: &[u8] = b"reconciled content";
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
-}
 
 fn hex64(byte: u8) -> String {
     std::iter::repeat_n(byte as char, 64).collect()
@@ -136,38 +131,9 @@ async fn publish_conflict(
     agent: &str,
 ) -> String {
     write_workspace_file(main.workspace.path(), CONFLICT, b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        main.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        main.workspace.path(),
-        &main.db,
-        &server.api,
-        support::WORKSPACE_ID,
-        agent,
-        Some(support::TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, main.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
+    spawn(&server.api, &main.db, main.workspace.path(), agent).await;
     write_workspace_file(
         &feanorfs_agent_core::agent_dir(main.workspace.path(), agent).unwrap(),
         CONFLICT,
@@ -175,23 +141,12 @@ async fn publish_conflict(
     )
     .await;
     write_workspace_file(second.workspace.path(), CONFLICT, b"folder edit").await;
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
     let landed = land_agent(
         main.workspace.path(),
         &main.db,
         &server.api,
-        support::WORKSPACE_ID,
         agent,
-        Some(support::TEST_PASSWORD),
         false,
         false,
     )
@@ -642,26 +597,8 @@ async fn full_lifecycle_is_equivalent_inline_cli_and_mcp_with_fixture_parity() {
 
     // Resync both folders to the new head so the second conflict setup
     // starts from a clean state (spawn refuses folders needing attention).
-    do_sync(
-        &server.api,
-        &main.db,
-        main.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, main.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
 
     // Inline status projection: the job is completed, metadata only.
     let projection = resolution_status(&ctx, None).await.unwrap();
@@ -876,26 +813,8 @@ async fn full_lifecycle_is_equivalent_inline_cli_and_mcp_with_fixture_parity() {
 
     // Resync both folders to the published head so the third conflict setup
     // starts from a clean state (spawn refuses folders needing attention).
-    do_sync(
-        &server.api,
-        &main.db,
-        main.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(support::TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, main.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
 
     // Fresh conflict: apply-before-submit is refused, an invalid prevention
     // type is rejected, and the human prepare output states that submit

@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use sqlx::Row;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use feanorfs_agent_core::{
     MigrationAccessEntry, MigrationCacheEntry, MigrationConflictRecord,
@@ -12,8 +12,8 @@ use feanorfs_agent_core::{
 };
 
 use super::journal::{
-    self, archive_cache_db, fingerprint_component, fingerprint_component_if_exists, reset_store,
-    save_journal, Fault, MigrationJournal, StorePhase,
+    self, advance, archive_cache_db, fingerprint_component, open_checkpointed, record_fingerprints,
+    resume_phase, sidecar, Fault, MigrationJournal, StorePhase,
 };
 
 pub(crate) async fn migrate_cache_store(
@@ -23,87 +23,32 @@ pub(crate) async fn migrate_cache_store(
     journal: &mut MigrationJournal,
     fault: Fault,
 ) -> Result<()> {
-    let mut phase = journal
-        .stores
-        .get(key)
-        .map(|s| s.phase)
-        .unwrap_or(StorePhase::Discovered);
-    if phase == StorePhase::Archived {
-        if db_path.exists() {
-            reset_store(key, journal);
-            phase = StorePhase::Discovered;
-        } else {
-            return Ok(());
-        }
-    }
-    if !db_path.exists() {
-        if phase == StorePhase::Verified || phase == StorePhase::Imported {
-            fault.inject("before_archive")?;
-            archive_cache_db(db_path, key, root, fault)?;
-        }
+    let archivable = [StorePhase::Verified, StorePhase::Imported];
+    let Some(mut phase) = resume_phase(root, db_path, key, journal, fault, &archivable)? else {
         return Ok(());
-    }
+    };
     let stored = journal.stores.get(key).cloned().unwrap_or_default();
     if !stored.db_fingerprint.is_empty() {
         if fingerprint_component(db_path)? != stored.db_fingerprint {
             bail!("cache DB fingerprint changed for {key}");
         }
-        let wal_p = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
-        if wal_p.exists()
-            && !stored.wal_fingerprint.is_empty()
-            && fingerprint_component(&wal_p)? != stored.wal_fingerprint
-        {
-            bail!("WAL fingerprint changed for {key}");
-        }
-        let shm_p = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
-        if shm_p.exists()
-            && !stored.shm_fingerprint.is_empty()
-            && fingerprint_component(&shm_p)? != stored.shm_fingerprint
-        {
-            bail!("SHM fingerprint changed for {key}");
+        for (suffix, label, recorded) in [
+            ("-wal", "WAL", &stored.wal_fingerprint),
+            ("-shm", "SHM", &stored.shm_fingerprint),
+        ] {
+            let path = sidecar(db_path, suffix);
+            if path.exists() && !recorded.is_empty() && fingerprint_component(&path)? != *recorded {
+                bail!("{label} fingerprint changed for {key}");
+            }
         }
     }
 
-    let mut dto;
+    let pool = open_checkpointed(db_path).await?;
+    let mut dto = read_cache_dto(&pool).await?;
+    normalize_dto(&mut dto);
+    pool.close().await;
     if phase == StorePhase::Discovered {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .context("connect")?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
-            .await?;
-        dto = read_cache_dto(&pool).await?;
-        normalize_dto(&mut dto);
-        pool.close().await;
-        {
-            let e = journal.stores.entry(key.to_string()).or_default();
-            e.db_fingerprint = fingerprint_component(db_path)?;
-            e.wal_fingerprint = fingerprint_component_if_exists(&PathBuf::from(format!(
-                "{}-wal",
-                db_path.to_string_lossy()
-            )))?;
-            e.shm_fingerprint = fingerprint_component_if_exists(&PathBuf::from(format!(
-                "{}-shm",
-                db_path.to_string_lossy()
-            )))?;
-        }
-        save_journal(root, journal)?;
-    } else {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .context("connect")?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
-            .await?;
-        dto = read_cache_dto(&pool).await?;
-        normalize_dto(&mut dto);
-        pool.close().await;
+        record_fingerprints(root, db_path, key, journal)?;
     }
 
     let fs_dir = db_path.parent().context("parent")?;
@@ -117,12 +62,7 @@ pub(crate) async fn migrate_cache_store(
                 target.replace_from_migration(&dto).await?;
                 fault.inject("after_target_write")?;
             }
-            {
-                let e = journal.stores.entry(key.to_string()).or_default();
-                e.phase = StorePhase::Imported;
-            }
-            save_journal(root, journal)?;
-            phase = StorePhase::Imported;
+            phase = advance(root, key, journal, StorePhase::Imported)?;
         } else {
             bail!("divergent SQLite and JSON state for {key}");
         }
@@ -134,12 +74,7 @@ pub(crate) async fn migrate_cache_store(
         if exported != dto {
             bail!("verify failed for {key}");
         }
-        {
-            let e = journal.stores.entry(key.to_string()).or_default();
-            e.phase = StorePhase::Verified;
-        }
-        save_journal(root, journal)?;
-        phase = StorePhase::Verified;
+        phase = advance(root, key, journal, StorePhase::Verified)?;
     }
     if phase == StorePhase::Verified {
         fault.inject("before_archive")?;
