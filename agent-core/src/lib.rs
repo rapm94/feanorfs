@@ -120,7 +120,7 @@ pub use local::{
     save_config_secure, save_global_config, save_global_config_secure, validate_e2ee_key, ClientDb,
     Config, CredentialProtection, GlobalConfig, LOCAL_HUB_URL,
 };
-pub use messages::{inbox, send_message, signals_since};
+pub use messages::{inbox, send_message, signal_may_have_been_sent, signals_since};
 pub use objects::{is_peer_secret_path, ObjectStore, VirtualGrepBudget, VirtualGrepMatch};
 pub use paths::legacy_policy_for_config;
 pub use paths::{agent_dir, agents_dir, conflicts_dir, validate_name};

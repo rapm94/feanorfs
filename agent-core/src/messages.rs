@@ -33,6 +33,24 @@ pub enum HeadConditionalSendResult {
     Conflict(Option<String>),
 }
 
+/// Marks a [`send_message`] failure whose head swap got no clear answer.
+#[derive(Debug)]
+struct SignalOutcomeUnknown;
+
+impl std::fmt::Display for SignalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the hub did not confirm the signal; it may have been sent")
+    }
+}
+
+/// Whether a failed [`send_message`] may still have published its signal.
+/// Every other failure left the head unchanged, so sending again cannot
+/// duplicate it.
+#[must_use]
+pub fn signal_may_have_been_sent(error: &anyhow::Error) -> bool {
+    error.is::<SignalOutcomeUnknown>()
+}
+
 /// Publishes one encrypted agent signal and returns its immutable snapshot id.
 ///
 /// The signal's `about_snapshot` defaults to the head observed when sending
@@ -43,6 +61,7 @@ pub enum HeadConditionalSendResult {
 /// # Errors
 /// Returns an error for invalid names/ids/bodies, unreachable snapshot
 /// references, offline transport, or repeated concurrent head changes.
+/// [`signal_may_have_been_sent`] tells whether the signal may be out anyway.
 pub async fn send_message(
     ctx: &SyncCtx<'_>,
     #[cfg_attr(not(feature = "coordination"), allow(unused_mut))] mut input: AgentMessageInput,
@@ -88,7 +107,8 @@ pub async fn send_message(
         match ctx
             .api
             .swap_head(ctx.workspace_id(), expected.as_deref(), &candidate)
-            .await?
+            .await
+            .context(SignalOutcomeUnknown)?
         {
             SwapHeadResult::Swapped => {
                 return Ok(AgentSendResult {
