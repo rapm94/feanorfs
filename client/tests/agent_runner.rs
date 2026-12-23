@@ -3324,20 +3324,33 @@ async fn sigterm_stops_an_interactive_run_while_new_heads_keep_arriving() {
     let child = spawn_interactive_sleep(&fixture);
     let stopped = async {
         wait_for_scope_change_count(&fixture, &intent, 1).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Count heads, not seconds: a slow machine publishes few per second.
+        let before = published.get();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while published.get() < before + 5 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("other heads arrive before the signal");
+        let at_signal = published.get();
         // SAFETY: signals the live child this test owns.
         unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
-        child
+        let output = child
             .wait_with_output_bounded(Duration::from_secs(20))
             .await
-            .expect("new heads must not block SIGTERM")
+            .expect("new heads must not block SIGTERM");
+        (output, at_signal)
     };
-    let output = tokio::select! {
+    let (output, at_signal) = tokio::select! {
         () = churn => unreachable!("the churn never ends"),
         output = stopped => output,
     };
-    assert!(published.get() > 5, "other heads really kept arriving");
-    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(output.status.code(), Some(143), "{}", output.status);
+    assert!(
+        published.get() > at_signal,
+        "heads kept arriving after the signal"
+    );
 }
 
 /// The command writes and exits at once, before the controller has seen the
