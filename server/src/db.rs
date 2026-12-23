@@ -93,6 +93,12 @@ async fn insert_expired_manifests(
     Ok(())
 }
 
+/// Whether every entry of `list` is in `newer`; both are sorted and unique.
+fn contains_list(newer: &[String], list: &[String]) -> bool {
+    let mut newer = newer.iter();
+    list.iter().all(|hash| newer.any(|other| other == hash))
+}
+
 fn manifest_storage_available(
     workspace_count: i64,
     workspace_bytes: i64,
@@ -679,6 +685,8 @@ impl Db {
         let mut cursor: Option<(String, i64, String)> = None;
         let mut current_workspace: Option<String> = None;
         let mut workspace_rank = 0usize;
+        // Entries of the newer lists this workspace retains.
+        let mut newer_retained: Vec<String> = Vec::new();
         loop {
             // Fetch only bounded metadata pages. A kept manifest BLOB is read
             // separately by primary key, so SQLite never needs to sort or
@@ -748,10 +756,11 @@ impl Db {
                 if current_workspace.as_deref() != Some(workspace_id.as_str()) {
                     current_workspace = Some(workspace_id.clone());
                     workspace_rank = 0;
+                    newer_retained.clear();
                 }
-                let keep = is_head != 0 || workspace_rank < keep_last || created_at_ms >= cutoff_ms;
+                let pinned = is_head != 0 || workspace_rank < keep_last;
                 workspace_rank = workspace_rank.saturating_add(1);
-                if !keep {
+                if !pinned && created_at_ms < cutoff_ms {
                     expired.push((workspace_id, snapshot_id));
                     continue;
                 }
@@ -788,7 +797,23 @@ impl Db {
                 let hashes = canonical_manifest_hashes(&snapshot_id, text).with_context(|| {
                     format!("stored retained manifest {workspace_id}/{snapshot_id} is invalid")
                 })?;
+                // Each snapshot's list repeats its ancestors' lists, which
+                // would fill the storage caps inside the retention window. A
+                // list whose entries are all in newer retained ones keeps no
+                // extra blob alive, now or later: rank and age never expire a
+                // newer list first.
+                if !pinned && contains_list(&newer_retained, &hashes) {
+                    expired.push((workspace_id, snapshot_id));
+                    continue;
+                }
                 insert_gc_live_hashes(&mut transaction, &hashes).await?;
+                // Forgetting entries is safe: it only retains more lists.
+                if newer_retained.len() > MANIFEST_MAX_ENTRIES {
+                    newer_retained.clear();
+                }
+                newer_retained.extend(hashes);
+                newer_retained.sort();
+                newer_retained.dedup();
             }
             insert_expired_manifests(&mut transaction, &expired).await?;
             if page_len < GC_MANIFEST_PAGE_SIZE as usize {

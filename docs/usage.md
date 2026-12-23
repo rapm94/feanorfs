@@ -300,6 +300,12 @@ separate secure locations.
 | `--gc-only` | Run blob/tombstone GC once and exit (no HTTP listener) | off |
 | `--gc-interval <SECS>` | Periodic GC while serving (`feanorfs serve` only) | off |
 
+GC also drops the redundant object lists that each synced snapshot adds to the
+database. Without GC, a workspace reaches its 1 GiB or 10,000-list cap and the
+hub answers `507 Insufficient Storage`; syncing resumes after the next GC. The
+private hub that `feanorfs start` creates runs GC hourly. On a dedicated server,
+set `--gc-interval 3600`.
+
 All flags can also be set via environment variables: `FEANORFS_TOKEN`, `FEANORFS_PORT`, `FEANORFS_DATA_DIR`.
 
 ### Internet deployment

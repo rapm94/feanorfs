@@ -68,7 +68,10 @@ pub(super) async fn handle_manifest(
             StatusCode::BAD_REQUEST,
             "snapshot manifest is immutable".to_string(),
         )),
-        ManifestWriteOutcome::Capacity => Err((StatusCode::INSUFFICIENT_STORAGE, String::new())),
+        ManifestWriteOutcome::Capacity => Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "snapshot list storage is full until the hub's next garbage collection".to_string(),
+        )),
     }
 }
 
