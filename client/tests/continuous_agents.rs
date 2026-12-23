@@ -10,13 +10,13 @@ use feanorfs_agent_core::{
     classify_continuous_error, land_agent_continuous, refresh_agent_continuous,
     ContinuousErrorClass, ContinuousOwnerLock, SnapshotEngine,
 };
-use feanorfs_client::{do_push_only, do_sync, load_config, save_config, spawn_agent, SyncCtx};
+use feanorfs_client::{do_push_only, load_config, save_config, SyncCtx};
 use feanorfs_common::{AgentMessageInput, AgentMessageKind, ContinuousPhase};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::{
-    spawn_test_client_with_server, spawn_test_server, write_workspace_file, TestClient, TestServer,
-    TEST_PASSWORD, WORKSPACE_ID,
+    message, spawn, spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file,
+    TestClient, TestServer, TEST_PASSWORD, WORKSPACE_ID,
 };
 use tokio::io::AsyncBufReadExt as _;
 
@@ -45,19 +45,7 @@ async fn seed_and_push(server: &TestServer, client: &TestClient) {
 }
 
 async fn spawn_test_agent(client: &TestClient, server: &TestServer, name: &str) {
-    let config = load_config(client.workspace.path()).unwrap();
-    spawn_agent(
-        client.workspace.path(),
-        &client.db,
-        &server.api,
-        &config.workspace_id,
-        name,
-        config.encryption_password.as_deref(),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &client.db, client.workspace.path(), name).await;
 }
 
 fn agent_worktree(client: &TestClient, name: &str) -> PathBuf {
@@ -94,15 +82,13 @@ async fn non_overlapping_agents_converge_via_guarded_entries() {
     let lock_a = ContinuousOwnerLock::try_acquire(client_a.workspace.path(), "agent-a")
         .unwrap()
         .expect("interactive lease");
-    let config_a = load_config(client_a.workspace.path()).unwrap();
     let landed = land_agent_continuous(
         client_a.workspace.path(),
         &client_a.db,
         &server.api,
-        &config_a.workspace_id,
         "agent-a",
-        config_a.encryption_password.as_deref(),
         &lock_a,
+        None,
     )
     .await
     .expect("automatic outbound land");
@@ -120,14 +106,11 @@ async fn non_overlapping_agents_converge_via_guarded_entries() {
     let lock_b = ContinuousOwnerLock::try_acquire(client_b.workspace.path(), "agent-b")
         .unwrap()
         .expect("interactive lease");
-    let config_b = load_config(client_b.workspace.path()).unwrap();
     let refreshed = refresh_agent_continuous(
         client_b.workspace.path(),
         &client_b.db,
         &server.api,
-        &config_b.workspace_id,
         "agent-b",
-        config_b.encryption_password.as_deref(),
         &lock_b,
     )
     .await
@@ -155,16 +138,12 @@ async fn land_keeps_unseen_remote_paths_inbound_until_refresh_materializes_them(
     require_format_v3(agent_client.workspace.path());
     require_format_v3(remote_client.workspace.path());
     seed_and_push(&server, &agent_client).await;
-    do_sync(
+    sync(
         &server.api,
         &remote_client.db,
         remote_client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
     )
-    .await
-    .unwrap();
+    .await;
     spawn_test_agent(&agent_client, &server, "agent-partial-base").await;
 
     write_workspace_file(
@@ -194,15 +173,13 @@ async fn land_keeps_unseen_remote_paths_inbound_until_refresh_materializes_them(
         ContinuousOwnerLock::try_acquire(agent_client.workspace.path(), "agent-partial-base")
             .unwrap()
             .unwrap();
-    let config = load_config(agent_client.workspace.path()).unwrap();
     let landed = land_agent_continuous(
         agent_client.workspace.path(),
         &agent_client.db,
         &server.api,
-        &config.workspace_id,
         "agent-partial-base",
-        config.encryption_password.as_deref(),
         &owner,
+        None,
     )
     .await
     .expect("land disjoint local change over a newer remote head");
@@ -224,9 +201,7 @@ async fn land_keeps_unseen_remote_paths_inbound_until_refresh_materializes_them(
         agent_client.workspace.path(),
         &agent_client.db,
         &server.api,
-        &config.workspace_id,
         "agent-partial-base",
-        config.encryption_password.as_deref(),
         &owner,
     )
     .await
@@ -251,9 +226,7 @@ async fn land_keeps_unseen_remote_paths_inbound_until_refresh_materializes_them(
         agent_client.workspace.path(),
         &agent_client.db,
         &server.api,
-        &config.workspace_id,
         "agent-partial-base",
-        config.encryption_password.as_deref(),
     )
     .await
     .unwrap();
@@ -288,15 +261,13 @@ async fn overlapping_edits_preserve_legs_and_pause() {
     let lock_a = ContinuousOwnerLock::try_acquire(client_a.workspace.path(), "agent-a")
         .unwrap()
         .unwrap();
-    let config_a = load_config(client_a.workspace.path()).unwrap();
     let landed = land_agent_continuous(
         client_a.workspace.path(),
         &client_a.db,
         &server.api,
-        &config_a.workspace_id,
         "agent-a",
-        config_a.encryption_password.as_deref(),
         &lock_a,
+        None,
     )
     .await
     .expect("first clean CAS");
@@ -307,14 +278,11 @@ async fn overlapping_edits_preserve_legs_and_pause() {
     let lock_b = ContinuousOwnerLock::try_acquire(client_b.workspace.path(), "agent-b")
         .unwrap()
         .unwrap();
-    let config_b = load_config(client_b.workspace.path()).unwrap();
     let refreshed = refresh_agent_continuous(
         client_b.workspace.path(),
         &client_b.db,
         &server.api,
-        &config_b.workspace_id,
         "agent-b",
-        config_b.encryption_password.as_deref(),
         &lock_b,
     )
     .await
@@ -333,10 +301,9 @@ async fn overlapping_edits_preserve_legs_and_pause() {
         client_b.workspace.path(),
         &client_b.db,
         &server.api,
-        &config_b.workspace_id,
         "agent-b",
-        config_b.encryption_password.as_deref(),
         &lock_b,
+        None,
     )
     .await
     .expect("overlapping land");
@@ -377,10 +344,8 @@ async fn overlapping_edits_preserve_legs_and_pause() {
             client_b.workspace.path(),
             &client_b.db,
             &server.api,
-            &config_b.workspace_id,
             "agent-b",
-            config_b.encryption_password.as_deref(),
-            &lock_b,
+            &lock_b
         )
         .await
         .is_err(),
@@ -407,9 +372,7 @@ async fn overlapping_edits_preserve_legs_and_pause() {
         client_b.workspace.path(),
         &client_b.db,
         &server.api,
-        &config_b.workspace_id,
         "agent-b",
-        config_b.encryption_password.as_deref(),
         &lock_b,
     )
     .await
@@ -426,9 +389,7 @@ async fn overlapping_edits_preserve_legs_and_pause() {
         client_b.workspace.path(),
         &client_b.db,
         &server.api,
-        &config_b.workspace_id,
         "agent-b",
-        config_b.encryption_password.as_deref(),
         &lock_b,
     )
     .await
@@ -467,13 +428,8 @@ async fn signal_only_head_produces_zero_file_work() {
     let sent = feanorfs_agent_core::send_message(
         &ctx,
         AgentMessageInput {
-            to: "*".to_string(),
-            kind: AgentMessageKind::Status,
-            body: "checkpoint".to_string(),
             about_snapshot: Some(before_head.clone()),
-            reply_to: None,
-            from: Some("human".to_string()),
-            about_workspace: None,
+            ..message("human", "*", AgentMessageKind::Status, "checkpoint")
         },
     )
     .await
@@ -497,14 +453,11 @@ async fn signal_only_head_produces_zero_file_work() {
     let lock = ContinuousOwnerLock::try_acquire(client.workspace.path(), "agent-sig")
         .unwrap()
         .unwrap();
-    let config = load_config(client.workspace.path()).unwrap();
     let refreshed = refresh_agent_continuous(
         client.workspace.path(),
         &client.db,
         &server.api,
-        &config.workspace_id,
         "agent-sig",
-        config.encryption_password.as_deref(),
         &lock,
     )
     .await
@@ -570,9 +523,7 @@ async fn lease_exclusivity_rejects_manual_mutation() {
         client.workspace.path(),
         &client.db,
         &server.api,
-        &config.workspace_id,
         "agent-lease",
-        config.encryption_password.as_deref(),
         false,
         false,
     )
@@ -972,13 +923,13 @@ async fn two_active_agents_resume_after_resolution_and_continue_work() {
     let request = feanorfs_agent_core::send_message(
         &ctx_a,
         AgentMessageInput {
-            from: Some("journey-a".into()),
-            to: "journey-b".into(),
-            kind: AgentMessageKind::Request,
-            body: "Verify the recovered workspace".into(),
             about_snapshot: Some(tested.clone()),
-            reply_to: None,
-            about_workspace: None,
+            ..message(
+                "journey-a",
+                "journey-b",
+                AgentMessageKind::Request,
+                "Verify the recovered workspace",
+            )
         },
     )
     .await
@@ -1002,13 +953,14 @@ async fn two_active_agents_resume_after_resolution_and_continue_work() {
     let result = feanorfs_agent_core::send_message(
         &ctx_b,
         AgentMessageInput {
-            from: Some("journey-b".into()),
-            to: "journey-a".into(),
-            kind: AgentMessageKind::Result,
-            body: report.to_string(),
             about_snapshot: Some(tested.clone()),
             reply_to: Some(request.message_id.clone()),
-            about_workspace: None,
+            ..message(
+                "journey-b",
+                "journey-a",
+                AgentMessageKind::Result,
+                &report.to_string(),
+            )
         },
     )
     .await
@@ -1244,16 +1196,7 @@ async fn inbound_refresh_settles_without_echo_snapshot() {
     require_format_v3(client_a.workspace.path());
     require_format_v3(client_b.workspace.path());
     seed_and_push(&server, &client_a).await;
-    do_sync(
-        &server.api,
-        &client_b.db,
-        client_b.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, client_b.workspace.path()).await;
     spawn_test_agent(&client_a, &server, "inbound").await;
 
     let ready_dir = tempfile::tempdir().unwrap();
@@ -1505,15 +1448,12 @@ async fn events_loop_wakes_on_signals_and_projects_reconcile_events() {
     let publish = || {
         feanorfs_agent_core::send_message(
             &ctx,
-            AgentMessageInput {
-                to: "*".to_string(),
-                kind: AgentMessageKind::Status,
-                body: "secret-checkpoint-body".to_string(),
-                about_snapshot: None,
-                reply_to: None,
-                from: Some("human".to_string()),
-                about_workspace: None,
-            },
+            message(
+                "human",
+                "*",
+                AgentMessageKind::Status,
+                "secret-checkpoint-body",
+            ),
         )
     };
 
@@ -1593,14 +1533,11 @@ async fn land_test_agent(
     server: &TestServer,
     name: &str,
 ) -> feanorfs_common::AgentLandResult {
-    let config = load_config(client.workspace.path()).unwrap();
     feanorfs_client::land_agent(
         client.workspace.path(),
         &client.db,
         &server.api,
-        &config.workspace_id,
         name,
-        config.encryption_password.as_deref(),
         false,
         false,
     )
@@ -1651,17 +1588,9 @@ async fn a_no_op_land_never_adopts_an_unresolved_conflict_as_the_agent_base() {
     .await
     .unwrap();
 
-    let config = load_config(b.workspace.path()).unwrap();
-    feanorfs_client::refresh_agent(
-        b.workspace.path(),
-        &b.db,
-        &server.api,
-        &config.workspace_id,
-        "edit-b",
-        config.encryption_password.as_deref(),
-    )
-    .await
-    .unwrap();
+    feanorfs_client::refresh_agent(b.workspace.path(), &b.db, &server.api, "edit-b")
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(tree_b.join("seed.txt")).unwrap(), b"resolved");
     land_test_agent(&b, &server, "edit-b").await;
     let head = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();

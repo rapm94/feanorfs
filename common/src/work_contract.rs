@@ -11,7 +11,10 @@
 //! returns `None` for unknown discriminators, unknown versions, malformed
 //! payloads, or non-canonical JSON, and never partially applies a profile.
 
-use crate::{is_safe_rel_path, is_valid_agent_name, is_valid_hash, AGENT_MESSAGE_MAX_BODY_BYTES};
+use crate::fleet_contract::ensure_sorted_unique;
+use crate::{
+    is_valid_agent_name, is_valid_hash, is_valid_scope_entry, AGENT_MESSAGE_MAX_BODY_BYTES,
+};
 use anyhow::{ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
@@ -50,8 +53,6 @@ pub const WORK_MAX_CONCERNS: usize = 32;
 pub const WORK_MAX_DEPENDENCIES: usize = 32;
 /// Maximum number of capabilities in one proposal.
 pub const WORK_MAX_CAPABILITIES: usize = 64;
-/// Maximum number of causal/source references retained per applied record.
-pub const WORK_MAX_SOURCE_REFS: usize = 16;
 /// Maximum number of overlap entries in one explicit overlap acceptance.
 pub const WORK_MAX_OVERLAP_ENTRIES: usize = 32;
 /// Maximum number of active (non-terminal) tasks retained in the local
@@ -59,8 +60,6 @@ pub const WORK_MAX_OVERLAP_ENTRIES: usize = 32;
 pub const WORK_MAX_ACTIVE_TASKS: usize = 64;
 /// Maximum number of terminal tasks retained in bounded local history.
 pub const WORK_MAX_TERMINAL_TASKS: usize = 512;
-/// Maximum combined active + terminal projection entries retained locally.
-pub const WORK_MAX_PROJECTION_ENTRIES: usize = WORK_MAX_ACTIVE_TASKS + WORK_MAX_TERMINAL_TASKS;
 /// Maximum number of evidence records (losing branches, invalid decisions,
 /// superseded transitions) retained locally.
 pub const WORK_MAX_EVIDENCE: usize = 1024;
@@ -94,37 +93,6 @@ pub fn is_valid_capability(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// Whether a scope entry is a supported directory-containment glob of the
-/// exact form `<safe-rel-path>/**`. The `**` must be the final component and
-/// the root must itself be a canonical portable path (which cannot contain
-/// `*`). This is the entire supported glob subset: no other metacharacters,
-/// no framework semantics.
-#[must_use]
-pub fn is_directory_glob(entry: &str) -> bool {
-    let Some(root) = entry.strip_suffix("/**") else {
-        return false;
-    };
-    !root.is_empty() && is_safe_rel_path(root)
-}
-
-/// Whether a scope entry is either an exact canonical path or the supported
-/// directory-containment glob form.
-#[must_use]
-pub fn is_valid_scope_entry(entry: &str) -> bool {
-    is_safe_rel_path(entry) || is_directory_glob(entry)
-}
-
-fn ensure_sorted_unique(list: &[String], label: &str, maximum: usize) -> Result<()> {
-    ensure!(list.len() <= maximum, "{label} exceeds {maximum} entries");
-    for pair in list.windows(2) {
-        ensure!(
-            pair[0] < pair[1],
-            "{label} must be sorted ascending with no duplicates"
-        );
-    }
-    Ok(())
 }
 
 fn ensure_bounded_text(

@@ -21,7 +21,7 @@ use feanorfs_common::{
 pub async fn work_propose(ctx: &SyncCtx<'_>, input: WorkProposeInput) -> Result<WorkSendResult> {
     let sender = resolve_sender(input.agent.as_deref());
     let profile = WorkProfile::WorkIntent(feanorfs_common::WorkIntentProfile {
-        task_id: input.task_id.clone(),
+        task_id: input.task_id,
         agent: sender.clone(),
         sequence: input.sequence,
         causal_base: input.causal_base,
@@ -31,19 +31,12 @@ pub async fn work_propose(ctx: &SyncCtx<'_>, input: WorkProposeInput) -> Result<
         dependencies: input.dependencies,
         capabilities: input.capabilities,
     });
-    let to = input
-        .to
-        .or_else(|| input.coordinator.clone())
-        .unwrap_or_else(|| "*".to_string());
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Request,
-        Some(&to),
+    let route = (
+        Some(sender),
+        input.to.or(input.coordinator),
         input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    );
+    publish_profile(ctx, &profile, AgentMessageKind::Request, route).await
 }
 
 /// Sends one coordinator decision for an exact proposal.
@@ -51,20 +44,12 @@ pub async fn work_propose(ctx: &SyncCtx<'_>, input: WorkProposeInput) -> Result<
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_decide(ctx: &SyncCtx<'_>, input: WorkDecideInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkDecision(feanorfs_common::WorkDecisionProfile {
         proposal_message_id: input.proposal_message_id,
         kind: input.kind,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Status,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Status, route).await
 }
 
 /// Sends one scope amendment against an accepted intent.
@@ -72,7 +57,7 @@ pub async fn work_decide(ctx: &SyncCtx<'_>, input: WorkDecideInput) -> Result<Wo
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_amend(ctx: &SyncCtx<'_>, input: WorkAmendInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkAmendment(feanorfs_common::WorkAmendmentProfile {
         task_id: input.task_id,
         intent_message_id: input.intent_message_id,
@@ -87,15 +72,7 @@ pub async fn work_amend(ctx: &SyncCtx<'_>, input: WorkAmendInput) -> Result<Work
         approval_decision_id: None,
         reason: input.reason,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Request,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Request, route).await
 }
 
 /// Sends one explicit yield relinquishing accepted overlap.
@@ -103,22 +80,14 @@ pub async fn work_amend(ctx: &SyncCtx<'_>, input: WorkAmendInput) -> Result<Work
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_yield(ctx: &SyncCtx<'_>, input: WorkYieldInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkYield(feanorfs_common::WorkYieldProfile {
         task_id: input.task_id,
         intent_message_id: input.intent_message_id,
         sequence: input.sequence,
         reason: input.reason,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Status,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Status, route).await
 }
 
 /// Sends one settled profile with verification evidence.
@@ -126,7 +95,7 @@ pub async fn work_yield(ctx: &SyncCtx<'_>, input: WorkYieldInput) -> Result<Work
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_settle(ctx: &SyncCtx<'_>, input: WorkSettleInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkSettled(feanorfs_common::WorkSettledProfile {
         task_id: input.task_id,
         intent_message_id: input.intent_message_id,
@@ -134,15 +103,7 @@ pub async fn work_settle(ctx: &SyncCtx<'_>, input: WorkSettleInput) -> Result<Wo
         inspected_snapshot: input.inspected_snapshot,
         verification: input.verification,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Status,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Status, route).await
 }
 
 /// Sends one terminal completion.
@@ -150,22 +111,14 @@ pub async fn work_settle(ctx: &SyncCtx<'_>, input: WorkSettleInput) -> Result<Wo
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_complete(ctx: &SyncCtx<'_>, input: WorkCompleteInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkCompleted(feanorfs_common::WorkCompletedProfile {
         task_id: input.task_id,
         intent_message_id: input.intent_message_id,
         sequence: input.sequence,
         outcome: input.outcome,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Result,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Result, route).await
 }
 
 /// Sends one terminal blocker.
@@ -173,22 +126,14 @@ pub async fn work_complete(ctx: &SyncCtx<'_>, input: WorkCompleteInput) -> Resul
 /// # Errors
 /// Returns an error for invalid input or failed signal publication.
 pub async fn work_block(ctx: &SyncCtx<'_>, input: WorkBlockInput) -> Result<WorkSendResult> {
-    let sender = resolve_sender(input.from.as_deref());
+    let route = (input.from, input.to, input.about_snapshot);
     let profile = WorkProfile::WorkBlocked(feanorfs_common::WorkBlockedProfile {
         task_id: input.task_id,
         intent_message_id: input.intent_message_id,
         sequence: input.sequence,
         reason: input.reason,
     });
-    publish_profile(
-        ctx,
-        &profile,
-        AgentMessageKind::Blocked,
-        input.to.as_deref(),
-        input.about_snapshot,
-        Some(&sender),
-    )
-    .await
+    publish_profile(ctx, &profile, AgentMessageKind::Blocked, route).await
 }
 
 /// Observes new signals since the persisted cursor through the reducer and

@@ -5,16 +5,49 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
+/// Whether a filesystem error means the path (or one of its ancestors) is absent.
+pub(crate) fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Opens `path` for atomic replacement by a file only the owner can access
+/// (0o600 on Unix). The caller writes, commits, and applies its own
+/// parent-directory sync policy (see `crate::durable`).
+pub fn open_private(path: &Path) -> io::Result<atomic_write_file::AtomicWriteFile> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = atomic_write_file::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
+    }
+    options.open(path)
+}
+
+/// Opens `path` for reading and writing without truncating it, creating it
+/// readable only by the owner (0o600 on Unix). Used for lock files and logs
+/// that must keep their inode.
+pub fn open_private_persistent(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-struct TempFileGuard(Option<PathBuf>);
+pub(crate) struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -150,7 +183,7 @@ async fn atomic_write_inner(
 /// Fsync the parent directory of `path` so a completed rename survives power
 /// loss. Unix-only: on Windows, directory handles cannot be opened with
 /// `std`, so this is a documented no-op (see `crate::durable` module docs).
-async fn sync_parent_directory(path: &Path) -> Result<()> {
+pub(crate) async fn sync_parent_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let parent = path

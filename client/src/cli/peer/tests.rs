@@ -1,8 +1,9 @@
 use super::args::{parse_links, DirectionArg, LinkRequest};
 use super::fleet::{apply_explicit_links, auto_link_siblings, classify_services, LocalWorkspace};
-use super::inspect::{path_under_prefix, summarize_paths, MAX_EVENT_DETAIL_BYTES};
+use super::inspect::path_under_prefix;
 use super::manage::{connection_from_target, connection_secret, link_peer, PeerConnection};
 use feanorfs_agent_core::fleet::list_peers;
+use feanorfs_client::watch::{summarize_peer_paths, MAX_PEER_EVENT_DETAIL_BYTES};
 use feanorfs_client::Config;
 use feanorfs_common::{FleetManifest, FleetService, PeerDirection, WorkspaceInvite};
 use std::path::Path;
@@ -149,10 +150,10 @@ fn watch_event_detail_stays_bounded() {
     let paths = (0..40)
         .map(|index| format!("src/directory-{index}/file-with-a-fairly-long-name.rs"))
         .collect::<Vec<_>>();
-    let detail = summarize_paths(&paths);
-    assert!(detail.len() <= MAX_EVENT_DETAIL_BYTES + 5);
+    let detail = summarize_peer_paths(&paths);
+    assert!(detail.len() <= MAX_PEER_EVENT_DETAIL_BYTES + 5);
     assert!(detail.ends_with("..."));
-    assert_eq!(summarize_paths(&[]), "watched paths changed");
+    assert_eq!(summarize_peer_paths(&[]), "watched paths changed");
 }
 
 #[test]

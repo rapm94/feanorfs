@@ -1,9 +1,8 @@
 //! Outbound land, inbound refresh, and bounded final reconciliation.
 
 use feanorfs_agent_core::{
-    land_agent_continuous, land_agent_continuous_scoped, land_agent_runner_owned,
-    land_agent_runner_owned_scoped, partition_agent_scope, refresh_agent_continuous,
-    refresh_agent_runner_owned, verify_agent_worktree,
+    land_agent_continuous, land_agent_runner_owned, partition_agent_scope,
+    refresh_agent_continuous, refresh_agent_runner_owned, verify_agent_worktree,
 };
 use feanorfs_common::{ContinuousAttention, ContinuousPhase, WORK_MAX_PATHS};
 use std::time::Duration;
@@ -50,7 +49,7 @@ impl ControllerCore {
         };
         match guard {
             LandGuard::AllPath => {
-                self.land_all_path().await;
+                self.land(None).await;
             }
             LandGuard::Skip => {
                 // Enforced runner with no active accepted work: nothing may
@@ -101,7 +100,7 @@ impl ControllerCore {
                     self.hold_local().await;
                     return;
                 }
-                self.land_scoped(&scope).await;
+                self.land(Some(&scope)).await;
             }
         }
     }
@@ -171,67 +170,16 @@ impl ControllerCore {
         }
     }
 
-    /// Outbound land without a scope guard (legacy/advisory behavior).
-    async fn land_all_path(&mut self) {
+    /// Outbound land, guarded by the accepted scope when there is one.
+    async fn land(&mut self, scope: Option<&feanorfs_common::WorkScope>) {
         self.set_phase(ContinuousPhase::ReconcilingLocal);
+        let (base, db, api, agent) = (&self.base, &self.db, &self.api, &self.agent);
         let result = match &self.owner {
             Owner::Interactive(lock) => {
-                land_agent_continuous(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    lock,
-                )
-                .await
+                land_agent_continuous(base, db, api, agent, lock, scope).await
             }
             Owner::Runner(ownership) => {
-                land_agent_runner_owned(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    ownership,
-                )
-                .await
-            }
-        };
-        self.settle_land_result(result).await;
-    }
-
-    /// Outbound land guarded by one accepted scope.
-    async fn land_scoped(&mut self, scope: &feanorfs_common::WorkScope) {
-        self.set_phase(ContinuousPhase::ReconcilingLocal);
-        let result = match &self.owner {
-            Owner::Interactive(lock) => {
-                land_agent_continuous_scoped(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    lock,
-                    scope,
-                )
-                .await
-            }
-            Owner::Runner(ownership) => {
-                land_agent_runner_owned_scoped(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    ownership,
-                    Some(scope),
-                )
-                .await
+                land_agent_runner_owned(base, db, api, agent, ownership, scope).await
             }
         };
         self.settle_land_result(result).await;
@@ -319,30 +267,11 @@ impl ControllerCore {
             return;
         }
         // 2. Agent worktree refresh with safe defaults; never --replace.
+        let (base, db, api, agent) = (&self.base, &self.db, &self.api, &self.agent);
         let result = match &self.owner {
-            Owner::Interactive(lock) => {
-                refresh_agent_continuous(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    lock,
-                )
-                .await
-            }
+            Owner::Interactive(lock) => refresh_agent_continuous(base, db, api, agent, lock).await,
             Owner::Runner(ownership) => {
-                refresh_agent_runner_owned(
-                    &self.base,
-                    &self.db,
-                    &self.api,
-                    &self.workspace_id,
-                    &self.agent,
-                    self.password.as_deref(),
-                    ownership,
-                )
-                .await
+                refresh_agent_runner_owned(base, db, api, agent, ownership).await
             }
         };
         match result {

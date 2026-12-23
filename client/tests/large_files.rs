@@ -2,9 +2,7 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::do_sync;
-
-use support::{spawn_test_client_with_server, spawn_test_server, TEST_PASSWORD, WORKSPACE_ID};
+use support::{spawn_test_client_with_server, spawn_test_server, sync};
 
 #[tokio::test]
 #[ignore = "101 MiB authenticated chunk transport product proof"]
@@ -27,32 +25,14 @@ async fn format_v3_syncs_file_above_100_mib_through_authenticated_chunks() {
     file.sync_all().unwrap();
     drop(file);
 
-    let uploaded = do_sync(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let uploaded = sync(&server.api, &uploader.db, uploader.workspace.path()).await;
     assert_eq!(uploaded.uploads, 1);
 
     let downloader = spawn_test_client_with_server(&server).await;
     let mut downloader_config = feanorfs_client::load_config(downloader.workspace.path()).unwrap();
     downloader_config.format_version = 3;
     feanorfs_client::save_config(downloader.workspace.path(), &downloader_config).unwrap();
-    let downloaded = do_sync(
-        &server.api,
-        &downloader.db,
-        downloader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let downloaded = sync(&server.api, &downloader.db, downloader.workspace.path()).await;
     assert_eq!(downloaded.downloads, 1);
     let destination = downloader.workspace.path().join("large.bin");
     assert_eq!(std::fs::metadata(&destination).unwrap().len(), SIZE);

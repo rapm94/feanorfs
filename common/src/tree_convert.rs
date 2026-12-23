@@ -1,7 +1,7 @@
 use crate::{
-    is_safe_rel_path, ConcurrentEdit, ConflictModes, FileState, Tree, TreeBundle, TreeEntry,
-    TreeEntryKind, EXECUTABLE_MODE, MAX_TREE_DEPTH, MAX_TREE_OBJECTS, MAX_TREE_OUTPUT_PATHS,
-    MAX_TREE_PATH_BYTES_TOTAL, MAX_TREE_WORK_ITEMS,
+    is_safe_rel_path, join_path, ConcurrentEdit, ConflictModes, FileState, Tree, TreeBundle,
+    TreeEntry, TreeEntryKind, EXECUTABLE_MODE, MAX_TREE_DEPTH, MAX_TREE_OBJECTS,
+    MAX_TREE_OUTPUT_PATHS, MAX_TREE_PATH_BYTES_TOTAL, MAX_TREE_WORK_ITEMS,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -508,13 +508,5 @@ where
             .checked_sub(amount)
             .context("canonical tree pending-path counter underflow")?;
         Ok(())
-    }
-}
-
-fn join_path(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}/{name}")
     }
 }

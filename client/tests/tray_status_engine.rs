@@ -10,13 +10,12 @@ feanorfs_test_support::isolate_test_process!();
 mod support;
 
 use feanorfs_client::{
-    do_push_only, do_tray_status, do_tray_status_with, invalidate_worker_status, load_config,
-    publish_worker_status, register_workspace, save_config, MirrorState, TrayOverviewResult,
+    do_tray_status, do_tray_status_with, invalidate_worker_status, load_config,
+    publish_worker_status, register_workspace, MirrorState, TrayOverviewResult,
 };
 use std::time::Duration;
 use support::{
-    spawn_test_client_with_server, spawn_test_server, write_workspace_file, TEST_PASSWORD,
-    WORKSPACE_ID,
+    make_v3, push, spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file,
 };
 
 const LARGE_WORKSPACE_FILES: usize = 1000;
@@ -62,15 +61,7 @@ async fn tray_preserves_worker_activity_and_old_snapshots_remain_readable() {
             "Resolutions last reported: 1 need your answer",
         ]
     );
-    let public = feanorfs_client::do_status(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let public = support::status(&server.api, &client.db, root).await;
     assert_eq!(public.reported_at_ms, status.reported_at_ms);
     assert_eq!(public.continuous, status.continuous);
     assert_eq!(public.resolution, status.resolution);
@@ -83,13 +74,6 @@ async fn tray_preserves_worker_activity_and_old_snapshots_remain_readable() {
     assert!(old.continuous.is_none());
     assert!(old.resolution.is_none());
     assert!(old.activity_lines().is_empty());
-}
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
 }
 
 #[tokio::test]
@@ -105,15 +89,7 @@ async fn tray_polling_reads_worker_snapshot_without_lock_or_scan() {
     for i in 0..LARGE_WORKSPACE_FILES {
         write_workspace_file(root, &format!("src/f{i:04}.txt"), b"payload").await;
     }
-    let pushed = do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let pushed = push(&server.api, &client.db, root).await;
     assert_eq!(pushed.uploads, LARGE_WORKSPACE_FILES as u32);
 
     // The worker publishes its snapshot after the sync completes.
@@ -158,15 +134,7 @@ async fn worker_snapshot_refreshes_after_next_sync() {
     let _config = make_v3(&client);
     let root = client.workspace.path();
     write_workspace_file(root, "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, root).await;
 
     publish_worker_status(root, &MirrorState::OutOfSync, &client.db)
         .await
@@ -178,16 +146,7 @@ async fn worker_snapshot_refreshes_after_next_sync() {
 
     // Next sync completes normally (polling never delayed it), then the
     // worker publishes the refreshed snapshot.
-    let result = feanorfs_client::do_sync(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let result = sync(&server.api, &client.db, root).await;
     assert_eq!(result.mirror_state, MirrorState::Idle);
     publish_worker_status(root, &MirrorState::Idle, &client.db)
         .await
@@ -202,15 +161,7 @@ async fn missing_worker_snapshot_never_falls_back_to_a_project_scan() {
     let _config = make_v3(&client);
     let root = client.workspace.path();
     write_workspace_file(root, "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, root).await;
 
     invalidate_worker_status(root);
     write_workspace_file(root, "after-snapshot.txt", b"not yet synced").await;
@@ -287,15 +238,7 @@ async fn snapshot_poll_does_not_require_a_reachable_hub() {
     let _config = make_v3(&client);
     let root = client.workspace.path();
     write_workspace_file(root, "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, root).await;
     drop(server);
 
     publish_worker_status(root, &MirrorState::Offline, &client.db)
@@ -372,15 +315,7 @@ async fn tray_refresh_reads_only_bounded_status_state_regardless_of_workspace_si
     // from fixture setup, so no one-time workspace walk can fire while the
     // sentinel permissions are armed.
     write_workspace_file(root, "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        root,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, root).await;
     publish_worker_status(root, &MirrorState::Idle, &client.db)
         .await
         .unwrap();

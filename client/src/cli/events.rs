@@ -2,7 +2,7 @@ use feanorfs_client::commands::MirrorState;
 use feanorfs_client::conflicts::load_last_synced_snapshot;
 use feanorfs_client::lock::try_acquire_sync_lock;
 use feanorfs_client::watch::event_warrants_sync;
-use feanorfs_client::{do_status, load_config, SyncCtx};
+use feanorfs_client::{do_status, SyncCtx};
 use notify::Watcher;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
@@ -511,9 +511,7 @@ fn signal_events(
 }
 
 pub async fn run_events(current_dir: &Path) -> anyhow::Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let ctx = SyncCtx::from_config(&api, &db, current_dir, &config)?;
     let mut current_snapshot = api.get_head(&config.workspace_id).await?;
 

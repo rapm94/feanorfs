@@ -43,9 +43,6 @@ pub const RESOLUTION_MAX_CAUSAL_REFS: usize = 64;
 /// policy, owner).
 pub const RESOLUTION_MAX_ID_BYTES: usize = 512;
 
-/// Maximum UTF-8 byte length of one lowercase hex digest field.
-pub const RESOLUTION_MAX_HASH_BYTES: usize = 64;
-
 /// Maximum plaintext size of one conflict leg or candidate (engine bound).
 pub const RESOLUTION_MAX_LEG_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -72,9 +69,6 @@ pub const RESOLUTION_MAX_OUTPUT_PATHS: usize = 64;
 
 /// Maximum number of artifact descriptors in one job (one per leg role).
 pub const RESOLUTION_MAX_ARTIFACTS: usize = 3;
-
-/// Maximum number of additional paths a guarded publication may apply.
-pub const RESOLUTION_MAX_ADDITIONAL_PATHS: usize = 16;
 
 /// Maximum verification timeout in milliseconds (24 h).
 pub const RESOLUTION_MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;

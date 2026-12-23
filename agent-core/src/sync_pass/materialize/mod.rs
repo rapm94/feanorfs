@@ -284,11 +284,7 @@ pub(crate) async fn revalidate_materialization_input_at(
         _ => match fs::symlink_metadata(actual_path).await {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => anyhow::bail!("untracked local path {path} appeared during download"),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+            Err(error) if crate::fs_util::is_absent(&error) => {}
             Err(error) => return Err(error.into()),
         },
     }
@@ -341,14 +337,7 @@ pub(crate) async fn ensure_materialization_ancestors(
         current.push(component);
         let existing = match fs::symlink_metadata(&current).await {
             Ok(metadata) => Some(metadata),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
+            Err(error) if crate::fs_util::is_absent(&error) => None,
             Err(error) => return Err(error.into()),
         };
         if let Some(metadata) = existing {
@@ -478,12 +467,7 @@ pub(crate) async fn validate_worktree_ancestors(base: &Path, path: &str) -> Resu
             Ok(_) => anyhow::bail!(
                 "materialization path {path} traverses a non-directory or symlink ancestor"
             ),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
+            Err(error) if crate::fs_util::is_absent(&error) => {
                 break;
             }
             Err(error) => return Err(error.into()),

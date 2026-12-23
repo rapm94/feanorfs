@@ -111,6 +111,36 @@ fn fleet_signal_workspace_config(workspace_state: &Path) -> Option<(Config, Opti
     }
 }
 
+/// Open connection for flow signals: the dedicated `fleet-signal` workspace
+/// when one is configured, otherwise this workspace.
+struct SignalLink {
+    root: PathBuf,
+    config: Config,
+    db: feanorfs_client::ClientDb,
+    api: feanorfs_client::ApiClient,
+    dedicated: bool,
+}
+
+impl SignalLink {
+    async fn open(control_root: &Path, config: &Config, state: &Path) -> Result<Self> {
+        let signal = fleet_signal_workspace_config(state);
+        let dedicated = signal.is_some();
+        let (config, base) = signal.unwrap_or_else(|| (config.clone(), None));
+        let root = base.unwrap_or_else(|| control_root.to_path_buf());
+        Ok(Self {
+            db: crate::open_client_db(&root).await?,
+            api: crate::open_api_client(&root, &config).await?,
+            root,
+            config,
+            dedicated,
+        })
+    }
+
+    fn ctx(&self) -> Result<feanorfs_client::SyncCtx<'_>> {
+        feanorfs_client::SyncCtx::from_config(&self.api, &self.db, &self.root, &self.config)
+    }
+}
+
 /// Tags `about_workspace` with the local workspace ID when a dedicated
 /// `fleet-signal` workspace carries a local `--about` snapshot reference.
 pub(super) fn notify_about_workspace(
@@ -193,14 +223,8 @@ pub(super) async fn notify(current_dir: &Path, json: bool, args: NotifyArgs) -> 
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let signal_config = fleet_signal_workspace_config(&state);
-    let (transport_root, transport) = match signal_config.as_ref() {
-        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
-        None => (control_root.as_path(), &config),
-    };
-    let db = crate::open_client_db(transport_root).await?;
-    let api = crate::open_api_client(transport_root, transport).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
+    let link = SignalLink::open(&control_root, &config, &state).await?;
+    let ctx = link.ctx()?;
     let sender = agent_sender(None);
     let profile = FlowSignalProfile {
         kind: FlowSignalKind::Notify,
@@ -215,7 +239,7 @@ pub(super) async fn notify(current_dir: &Path, json: bool, args: NotifyArgs) -> 
     let about_workspace = notify_about_workspace(
         args.about_workspace.as_deref(),
         profile.about_snapshot.is_some(),
-        signal_config.is_some(),
+        link.dedicated,
         &config.workspace_id,
     );
     let body = encode_flow_signal(&profile)?;
@@ -252,14 +276,8 @@ pub(super) async fn ask(current_dir: &Path, json: bool, args: AskArgs) -> Result
     let control_root = control_workspace_root(current_dir)?;
     let config = load_config(&control_root)?;
     let state = feanorfs_agent_core::ensure_workspace_state(&control_root)?;
-    let signal_config = fleet_signal_workspace_config(&state);
-    let (transport_root, transport) = match signal_config.as_ref() {
-        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
-        None => (control_root.as_path(), &config),
-    };
-    let db = crate::open_client_db(transport_root).await?;
-    let api = crate::open_api_client(transport_root, transport).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
+    let link = SignalLink::open(&control_root, &config, &state).await?;
+    let ctx = link.ctx()?;
     let sender = agent_sender(None);
     if args.target.is_some() && (args.upstream || args.downstream) {
         anyhow::bail!("pass a target alias or --upstream/--downstream, not both");
@@ -378,14 +396,8 @@ pub(super) async fn presence(current_dir: &Path, json: bool, paths: Vec<String>)
         return Ok(());
     }
     let touch_paths = canonical_presence_paths(&paths)?;
-    let signal_config = fleet_signal_workspace_config(&state);
-    let (transport_root, transport) = match signal_config.as_ref() {
-        Some((sig_cfg, sig_base)) => (sig_base.as_deref().unwrap_or(&control_root), sig_cfg),
-        None => (control_root.as_path(), &config),
-    };
-    let db = crate::open_client_db(transport_root).await?;
-    let api = crate::open_api_client(transport_root, transport).await?;
-    let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, transport_root, transport)?;
+    let link = SignalLink::open(&control_root, &config, &state).await?;
+    let ctx = link.ctx()?;
     let sender = agent_sender(None);
     let entry = PresenceEntry {
         alias: sender.clone(),

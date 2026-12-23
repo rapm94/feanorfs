@@ -1,8 +1,6 @@
 use clap::Subcommand;
 
-use feanorfs_client::ApiClient;
-use feanorfs_client::ClientDb;
-use feanorfs_client::{commands, load_config, watch};
+use feanorfs_client::{commands, watch};
 use std::path::Path;
 
 use super::util::terminal_line;
@@ -69,17 +67,8 @@ pub async fn run(current_dir: &Path, action: SyncAction, json: bool) -> anyhow::
     }
 }
 
-async fn open(
-    current_dir: &Path,
-) -> anyhow::Result<(feanorfs_client::Config, ClientDb, ApiClient)> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
-    Ok((config, db, api))
-}
-
 async fn run_status(current_dir: &Path, json: bool) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     if !json {
         println!("Scanning workspace directory...");
     }
@@ -188,7 +177,7 @@ fn skipped_symlink_summary(paths: &[String]) -> String {
 }
 
 async fn run_push(current_dir: &Path, json: bool) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     if !json {
         println!("Pushing...");
     }
@@ -216,7 +205,7 @@ async fn run_push(current_dir: &Path, json: bool) -> anyhow::Result<()> {
 }
 
 async fn run_pull(current_dir: &Path, json: bool, lazy: bool) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     if !json {
         println!("Pulling...");
     }
@@ -253,7 +242,7 @@ async fn run_sync(
             "Warning: lazy sync creates 0-byte placeholders. Use full sync unless you need deferred downloads."
         );
     }
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     if up && down {
         anyhow::bail!("Use at most one of --up or --down");
     }
@@ -353,7 +342,7 @@ fn print_large_file_notice(count: usize, examples: &[String]) {
 }
 
 async fn run_watch(current_dir: &Path) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     watch::run_watch(
         watch::WatchTarget {
             api: &api,
@@ -368,7 +357,7 @@ async fn run_watch(current_dir: &Path) -> anyhow::Result<()> {
 }
 
 async fn run_prune(current_dir: &Path, json: bool, dry_run: bool) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let result =
         commands::prune_ignored(&api, &db, current_dir, &config.workspace_id, dry_run).await?;
     if json {

@@ -2,13 +2,12 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{
-    commit_agent, do_pull_only, do_push_only, do_status, do_sync, land_agent, spawn_agent,
-};
+use feanorfs_client::{commit_agent, land_agent};
 
 use support::{
-    agent_path, read_workspace_file, spawn_test_client, spawn_test_client_with_server,
-    spawn_test_server, state_path, write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
+    agent_path, pull, push, read_workspace_file, spawn, spawn_test_client,
+    spawn_test_client_with_server, spawn_test_server, state_path, status, sync, try_sync,
+    write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
 };
 
 #[tokio::test]
@@ -18,54 +17,20 @@ async fn concurrent_file_directory_transition_fails_before_worktree_mutation() {
     let second = spawn_test_client_with_server(&server).await;
 
     write_workspace_file(first.workspace.path(), "node", b"base").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
 
     write_workspace_file(first.workspace.path(), "node", b"local-edit").await;
     tokio::fs::remove_file(second.workspace.path().join("node"))
         .await
         .unwrap();
     write_workspace_file(second.workspace.path(), "node/child.txt", b"cloud-child").await;
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
     let head_before = server.api.get_head(WORKSPACE_ID).await.unwrap();
 
-    let error = do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("concurrent hierarchical edits must fail closed");
+    let error = try_sync(&server.api, &first.db, first.workspace.path())
+        .await
+        .expect_err("concurrent hierarchical edits must fail closed");
     assert!(
         error.to_string().contains("file/directory")
             || error.to_string().contains("path collision"),
@@ -89,54 +54,20 @@ async fn filtered_descendant_conflict_cannot_publish_beside_local_ancestor_file(
     let cloud = spawn_test_client_with_server(&server).await;
 
     write_workspace_file(local.workspace.path(), "a/x.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &cloud.db,
-        cloud.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &local.db, local.workspace.path()).await;
+    sync(&server.api, &cloud.db, cloud.workspace.path()).await;
 
     tokio::fs::remove_dir_all(local.workspace.path().join("a"))
         .await
         .unwrap();
     write_workspace_file(local.workspace.path(), "a", b"local-file").await;
     write_workspace_file(cloud.workspace.path(), "a/x.txt", b"cloud-edit").await;
-    do_sync(
-        &server.api,
-        &cloud.db,
-        cloud.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &cloud.db, cloud.workspace.path()).await;
     let head_before = server.api.get_head(WORKSPACE_ID).await.unwrap();
 
-    let error = do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .expect_err("filtered descendant conflict must block ancestor publication");
+    let error = try_sync(&server.api, &local.db, local.workspace.path())
+        .await
+        .expect_err("filtered descendant conflict must block ancestor publication");
     assert!(
         error.to_string().contains("file/directory")
             || error.to_string().contains("path collision")
@@ -168,26 +99,8 @@ async fn format_v3_cloud_resolution_does_not_publish_unrelated_local_file() {
     }
 
     write_workspace_file(first.workspace.path(), "shared.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_pull_only(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    pull(&server.api, &second.db, second.workspace.path()).await;
 
     write_workspace_file(first.workspace.path(), "shared.txt", b"cloud").await;
     #[cfg(unix)]
@@ -198,27 +111,9 @@ async fn format_v3_cloud_resolution_does_not_publish_unrelated_local_file() {
         permissions.set_mode(0o755);
         std::fs::set_permissions(path, permissions).unwrap();
     }
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
     write_workspace_file(second.workspace.path(), "shared.txt", b"local").await;
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
     assert_eq!(
         second.db.list_pending_conflict_paths().await.unwrap(),
         vec!["shared.txt"]
@@ -253,15 +148,7 @@ async fn format_v3_cloud_resolution_does_not_publish_unrelated_local_file() {
         read_workspace_file(second.workspace.path(), "local-only.txt").await,
         b"local-only"
     );
-    let status = do_status(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let status = status(&server.api, &second.db, second.workspace.path()).await;
     assert_eq!(status.upload_required, vec!["local-only.txt"]);
 }
 
@@ -272,53 +159,19 @@ async fn agent_commit_detects_concurrent_edit() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "doc.txt", b"base version").await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "ci1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "ci1").await;
 
     write_workspace_file(&agent_path(base, "ci1"), "doc.txt", b"agent version").await;
 
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     write_workspace_file(base, "doc.txt", b"server version").await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
 
-    let commit = commit_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "ci1",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let commit = commit_agent(base, &main.db, &server.api, "ci1")
+        .await
+        .unwrap();
 
     assert_eq!(commit.conflicts.len(), 1);
     assert_eq!(commit.conflicts[0].path, "doc.txt");
@@ -339,38 +192,9 @@ async fn agent_conflict_snapshot_roundtrips_through_second_client() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "conflict.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "portable-conflict",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
+    spawn(&server.api, &main.db, base, "portable-conflict").await;
     write_workspace_file(
         &agent_path(base, "portable-conflict"),
         "conflict.txt",
@@ -386,24 +210,13 @@ async fn agent_conflict_snapshot_roundtrips_through_second_client() {
         std::fs::set_permissions(path, permissions).unwrap();
     }
     write_workspace_file(second.workspace.path(), "conflict.txt", b"folder edit").await;
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &second.db, second.workspace.path()).await;
 
     let result = land_agent(
         base,
         &main.db,
         &server.api,
-        WORKSPACE_ID,
         "portable-conflict",
-        Some(TEST_PASSWORD),
         false,
         false,
     )
@@ -499,34 +312,14 @@ async fn agent_land_pre_sync_detects_no_base_add_add() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "add-add",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "add-add").await;
 
     write_workspace_file(base, "shared.txt", b"folder version").await;
     write_workspace_file(&agent_path(base, "add-add"), "shared.txt", b"agent version").await;
 
-    let result = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "add-add",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let result = land_agent(base, &main.db, &server.api, "add-add", false, false)
+        .await
+        .unwrap();
 
     assert_eq!(result.conflicts.len(), 1);
     assert_eq!(result.conflicts[0].path, "shared.txt");
@@ -544,28 +337,8 @@ async fn agent_land_surfaces_rename_vs_unsynced_folder_edit() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "old.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "rename",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "rename").await;
 
     let agent_base = agent_path(base, "rename");
     tokio::fs::remove_file(agent_base.join("old.txt"))
@@ -574,18 +347,9 @@ async fn agent_land_surfaces_rename_vs_unsynced_folder_edit() {
     write_workspace_file(&agent_base, "new.txt", b"base").await;
     write_workspace_file(base, "old.txt", b"folder edit").await;
 
-    let result = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "rename",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let result = land_agent(base, &main.db, &server.api, "rename", false, false)
+        .await
+        .unwrap();
 
     let conflict = result
         .conflicts
@@ -615,61 +379,17 @@ async fn sync_detects_concurrent_workspace_edit_without_silent_overwrite() {
     }
 
     write_workspace_file(base_a, "notes.txt", b"base").await;
-    do_push_only(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client_a.db, base_a).await;
 
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_b.db,
-        client_b.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_a.db, base_a).await;
+    sync(&server.api, &client_b.db, client_b.workspace.path()).await;
 
     write_workspace_file(base_a, "notes.txt", b"offline edit A").await;
     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     write_workspace_file(client_b.workspace.path(), "notes.txt", b"offline edit B").await;
-    do_sync(
-        &server.api,
-        &client_b.db,
-        client_b.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, client_b.workspace.path()).await;
 
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_a.db, base_a).await;
 
     assert_eq!(
         read_workspace_file(base_a, "notes.txt").await,
@@ -691,16 +411,7 @@ async fn sync_detects_concurrent_workspace_edit_without_silent_overwrite() {
     let mut verifier_config = feanorfs_client::load_config(verifier.workspace.path()).unwrap();
     verifier_config.format_version = 3;
     feanorfs_client::save_config(verifier.workspace.path(), &verifier_config).unwrap();
-    let result = do_pull_only(
-        &server.api,
-        &verifier.db,
-        verifier.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let result = pull(&server.api, &verifier.db, verifier.workspace.path()).await;
     assert_eq!(result.downloads, 2);
     let mut contents = Vec::new();
     for entry in std::fs::read_dir(verifier.workspace.path()).unwrap() {
@@ -732,26 +443,8 @@ async fn bulk_keep_local_resolves_and_publishes_all_workspace_conflicts() {
     for path in ["first.txt", "nested/second.txt"] {
         write_workspace_file(local.workspace.path(), path, b"base").await;
     }
-    do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &local.db, local.workspace.path()).await;
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
 
     write_workspace_file(
         local.workspace.path(),
@@ -772,26 +465,8 @@ async fn bulk_keep_local_resolves_and_publishes_all_workspace_conflicts() {
         b"remote second",
     )
     .await;
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
+    sync(&server.api, &local.db, local.workspace.path()).await;
 
     let records = local.db.list_conflict_records().await.unwrap();
     assert_eq!(records.len(), 2);
@@ -817,16 +492,7 @@ async fn bulk_keep_local_resolves_and_publishes_all_workspace_conflicts() {
     let mut verifier_config = feanorfs_client::load_config(verifier.workspace.path()).unwrap();
     verifier_config.format_version = 3;
     feanorfs_client::save_config(verifier.workspace.path(), &verifier_config).unwrap();
-    do_pull_only(
-        &server.api,
-        &verifier.db,
-        verifier.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    pull(&server.api, &verifier.db, verifier.workspace.path()).await;
     assert_eq!(
         read_workspace_file(verifier.workspace.path(), "first.txt").await,
         b"authoritative local first"
@@ -836,16 +502,7 @@ async fn bulk_keep_local_resolves_and_publishes_all_workspace_conflicts() {
         b"authoritative local second"
     );
 
-    let after = do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let after = sync(&server.api, &local.db, local.workspace.path()).await;
     assert_eq!(after.uploads, 0);
     assert_eq!(after.downloads, 0);
 }
@@ -866,26 +523,8 @@ async fn bulk_keep_cloud_materializes_and_publishes_all_mirror_versions() {
     for path in ["first.txt", "second.txt"] {
         write_workspace_file(local.workspace.path(), path, b"base").await;
     }
-    do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &local.db, local.workspace.path()).await;
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
 
     write_workspace_file(local.workspace.path(), "first.txt", b"local first").await;
     write_workspace_file(local.workspace.path(), "second.txt", b"local second").await;
@@ -893,26 +532,8 @@ async fn bulk_keep_cloud_materializes_and_publishes_all_mirror_versions() {
     tokio::fs::remove_file(remote.workspace.path().join("second.txt"))
         .await
         .unwrap();
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
+    sync(&server.api, &local.db, local.workspace.path()).await;
 
     assert_eq!(local.db.list_conflict_records().await.unwrap().len(), 2);
     let config = feanorfs_client::load_config(local.workspace.path()).unwrap();
@@ -934,16 +555,7 @@ async fn bulk_keep_cloud_materializes_and_publishes_all_mirror_versions() {
         .iter()
         .all(|resolution| resolution.method == "cloud"));
 
-    let after = do_sync(
-        &server.api,
-        &local.db,
-        local.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let after = sync(&server.api, &local.db, local.workspace.path()).await;
     assert_eq!(after.uploads, 0);
     assert_eq!(after.downloads, 0);
 }
@@ -959,35 +571,9 @@ async fn concurrent_delete_is_not_a_workspace_conflict() {
     let base_b = client_b.workspace.path();
 
     write_workspace_file(base_a, "gone.txt", b"bye").await;
-    do_push_only(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_b.db,
-        base_b,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client_a.db, base_a).await;
+    sync(&server.api, &client_a.db, base_a).await;
+    sync(&server.api, &client_b.db, base_b).await;
 
     tokio::fs::remove_file(base_a.join("gone.txt"))
         .await
@@ -996,26 +582,8 @@ async fn concurrent_delete_is_not_a_workspace_conflict() {
         .await
         .unwrap();
 
-    do_sync(
-        &server.api,
-        &client_b.db,
-        base_b,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, base_b).await;
+    sync(&server.api, &client_a.db, base_a).await;
 
     assert!(!conflicts::conflicts_pending(Some(
         &conflicts::pending_conflict_paths(&client_a.db)
@@ -1034,65 +602,20 @@ async fn agent_land_conflict_artifact_uses_agent_copy() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "doc.txt", b"base version").await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
+    sync(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "ci1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "ci1").await;
 
     write_workspace_file(&agent_path(base, "ci1"), "doc.txt", b"agent version").await;
 
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     write_workspace_file(base, "doc.txt", b"server version").await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
 
-    let result = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "ci1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let result = land_agent(base, &main.db, &server.api, "ci1", false, false)
+        .await
+        .unwrap();
 
     assert_eq!(result.conflicts.len(), 1);
     let edit = &result.conflicts[0];
@@ -1111,7 +634,7 @@ async fn agent_land_conflict_artifact_uses_agent_copy() {
 
 #[tokio::test]
 async fn join_nonempty_folder_unions_without_silent_overwrite() {
-    use feanorfs_client::{conflicts, do_sync, save_config, Config, SyncCtx};
+    use feanorfs_client::{conflicts, save_config, Config, SyncCtx};
 
     let server = spawn_test_server().await;
     let hub = spawn_test_client().await;
@@ -1119,15 +642,7 @@ async fn join_nonempty_folder_unions_without_silent_overwrite() {
 
     write_workspace_file(hub_base, "remote-only.txt", b"from-server").await;
     write_workspace_file(hub_base, "both.txt", b"server-side").await;
-    do_push_only(
-        &server.api,
-        &hub.db,
-        hub_base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &hub.db, hub_base).await;
 
     let joiner = spawn_test_client().await;
     let join_base = joiner.workspace.path();
@@ -1165,16 +680,7 @@ async fn join_nonempty_folder_unions_without_silent_overwrite() {
     conflicts::seed_last_synced_from_server(&ctx, &local_files)
         .await
         .unwrap();
-    do_sync(
-        &api,
-        &db,
-        join_base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&api, &db, join_base).await;
 
     assert_eq!(
         read_workspace_file(join_base, "local-only.txt").await,
@@ -1202,16 +708,7 @@ async fn join_preflight_classifies_nonempty_folder_without_mutating_it() {
     write_workspace_file(uploader.workspace.path(), "remote-only.txt", b"remote").await;
     write_workspace_file(uploader.workspace.path(), "same.txt", b"same").await;
     write_workspace_file(uploader.workspace.path(), "conflict.txt", b"remote").await;
-    do_sync(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &uploader.db, uploader.workspace.path()).await;
 
     let destination = tempfile::tempdir().unwrap();
     write_workspace_file(destination.path(), "local-only.txt", b"local").await;
@@ -1263,61 +760,17 @@ async fn conflicts_keep_cloud_honors_remote_deletion() {
     let base_b = client_b.workspace.path();
 
     write_workspace_file(base_a, "edited.txt", b"original").await;
-    do_push_only(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &client_b.db,
-        base_b,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client_a.db, base_a).await;
+    sync(&server.api, &client_a.db, base_a).await;
+    sync(&server.api, &client_b.db, base_b).await;
 
     tokio::fs::remove_file(base_b.join("edited.txt"))
         .await
         .unwrap();
-    do_sync(
-        &server.api,
-        &client_b.db,
-        base_b,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, base_b).await;
 
     write_workspace_file(base_a, "edited.txt", b"local edit").await;
-    do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_a.db, base_a).await;
 
     let records = client_a.db.list_conflict_records().await.unwrap();
     let record = records
@@ -1344,16 +797,7 @@ async fn conflicts_keep_cloud_honors_remote_deletion() {
         .unwrap();
     assert!(!conflicts::conflicts_pending(Some(&pending)));
 
-    let after = do_sync(
-        &server.api,
-        &client_a.db,
-        base_a,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let after = sync(&server.api, &client_a.db, base_a).await;
     assert_eq!(after.uploads, 0);
     assert_eq!(after.downloads, 0);
     assert!(!base_a.join("edited.txt").exists());

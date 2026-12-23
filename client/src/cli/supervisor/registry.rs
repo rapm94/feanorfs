@@ -77,15 +77,7 @@ pub(super) fn create_store_dir(path: &Path) -> anyhow::Result<()> {
 
 fn open_store_lock(path: &Path) -> anyhow::Result<File> {
     let lock_path = path.with_extension("lock");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let lock = options
-        .open(&lock_path)
+    let lock = feanorfs_client::fs_util::open_private_persistent(&lock_path)
         .with_context(|| format!("open supervisor registry lock {}", lock_path.display()))?;
     fs2::FileExt::lock_exclusive(&lock)
         .with_context(|| format!("lock supervisor registry {}", lock_path.display()))?;
@@ -104,15 +96,7 @@ pub(super) fn load_registry(path: &Path) -> anyhow::Result<SupervisorRegistry> {
 
 pub(super) fn save_registry(path: &Path, store: &SupervisorRegistry) -> anyhow::Result<()> {
     validate_registry(store)?;
-    #[cfg(unix)]
-    let file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let file = feanorfs_client::fs_util::open_private(path)?;
     let mut writer = BoundedWriter::new(file, MAX_REGISTRY_BYTES);
     serde_json::to_writer_pretty(&mut writer, store).context("encode supervisor registry")?;
     writer.flush()?;

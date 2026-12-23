@@ -183,7 +183,7 @@ fn install_supervisor_job(program: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn schtasks(args: &[&str]) -> anyhow::Result<std::process::Output> {
+pub(in crate::cli) fn schtasks(args: &[&str]) -> anyhow::Result<std::process::Output> {
     std::process::Command::new("schtasks.exe")
         .args(args)
         .output()

@@ -1,4 +1,5 @@
 pub mod app;
+mod args;
 pub mod db;
 pub mod gc;
 mod private_file;
@@ -7,6 +8,7 @@ pub mod serve;
 pub mod tls;
 
 pub use app::{build_router, AppState};
+pub use args::{run_gc_and_report, ServeArgs};
 pub use recovery::{
     acquire_hub_runtime, ensure_recovery_complete, export_recovery_bundle, import_recovery_bundle,
     rotate_hub_identity, HubRuntimeGuard, IdentityRotationResult, RecoveryExportResult,

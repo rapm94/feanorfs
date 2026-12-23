@@ -148,6 +148,20 @@ where
     Send: FnMut(String, AgentMessageInput) -> SendFuture,
     SendFuture: Future<Output = anyhow::Result<HeadConditionalSendResult>>,
 {
+    let settled = |batch: &feanorfs_common::AgentInboxResult| {
+        if batch.cursor_reset {
+            return Some(delivery_unknown(session, launch));
+        }
+        match session.observe_terminals_at_snapshot(
+            request,
+            &batch.messages,
+            expected_result_snapshot.as_deref(),
+        ) {
+            Ok(Some(_)) => Some(Ok(CycleOutcome::Completed)),
+            Ok(None) => None,
+            Err(_) => Some(delivery_unknown(session, launch)),
+        }
+    };
     let terminal_read = read_terminal_batch(
         store,
         session,
@@ -161,17 +175,8 @@ where
     let TerminalReadOutcome::Batch(terminal_read) = terminal_read else {
         return Ok(CycleOutcome::NeedsAttention);
     };
-    if terminal_read.cursor_reset {
-        return delivery_unknown(session, launch);
-    }
-    match session.observe_terminals_at_snapshot(
-        request,
-        &terminal_read.messages,
-        expected_result_snapshot.as_deref(),
-    ) {
-        Ok(Some(_)) => return Ok(CycleOutcome::Completed),
-        Ok(None) => {}
-        Err(_) => return delivery_unknown(session, launch),
+    if let Some(outcome) = settled(&terminal_read) {
+        return outcome;
     }
 
     let body = outcome.blocked_body().to_string();
@@ -237,17 +242,8 @@ where
         let TerminalReadOutcome::Batch(reread) = reread else {
             return Ok(CycleOutcome::NeedsAttention);
         };
-        if reread.cursor_reset {
-            return delivery_unknown(session, launch);
-        }
-        match session.observe_terminals_at_snapshot(
-            request,
-            &reread.messages,
-            expected_result_snapshot.as_deref(),
-        ) {
-            Ok(Some(_)) => return Ok(CycleOutcome::Completed),
-            Ok(None) => {}
-            Err(_) => return delivery_unknown(session, launch),
+        if let Some(outcome) = settled(&reread) {
+            return outcome;
         }
         if attempt == FALLBACK_CAS_ATTEMPTS
             || reread.cursor.is_empty()

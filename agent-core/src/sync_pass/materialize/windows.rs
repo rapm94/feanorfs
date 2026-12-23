@@ -498,11 +498,7 @@ pub(crate) async fn windows_backup_exists_for_download(
                 // the exact original path has no file backup at this level.
             }
             Ok(_) => anyhow::bail!("materialization backup {original} changed type"),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+            Err(error) if crate::fs_util::is_absent(&error) => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -632,12 +628,7 @@ fn restore_windows_backup_blocking(
                 "materialization backup changed type",
             ));
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(false);
         }
         Err(error) => return Err(error),

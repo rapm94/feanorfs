@@ -318,12 +318,7 @@ fn inspect_backup_recovery_blocking(
     };
     let backup = match open_relative_parent_at(&backup_root, relative, false) {
         Ok(backup) => backup,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(BackupRecoveryState::Missing);
         }
         Err(error) => return Err(error),
@@ -337,12 +332,7 @@ fn inspect_backup_recovery_blocking(
     };
     let original = match open_relative_parent_at(&base, relative, false) {
         Ok(original) => original,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(BackupRecoveryState::DestinationMissing);
         }
         Err(error) => return Err(error),
@@ -464,24 +454,14 @@ fn remove_recovered_publication_no_follow_blocking(
     };
     let staged = match open_relative_parent_at(&new_root, relative, false) {
         Ok(staged) => staged,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(false);
         }
         Err(error) => return Err(error),
     };
     let destination = match open_relative_parent_at(&base, relative, false) {
         Ok(destination) => destination,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(false);
         }
         Err(error) => return Err(error),
@@ -521,24 +501,14 @@ fn remove_empty_relative_directory_at(
 
     let target = match open_relative_parent_at(&base, relative, false) {
         Ok(target) => target,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(false);
         }
         Err(error) => return Err(error),
     };
     let directory = match open_directory_at(&target.parent, &target.final_name, false) {
         Ok(directory) => directory,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(error) if crate::fs_util::is_absent(&error) => {
             return Ok(false);
         }
         Err(error) => return Err(error),

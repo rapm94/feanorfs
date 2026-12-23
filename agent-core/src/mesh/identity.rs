@@ -100,19 +100,13 @@ fn decode_signing_key(encoded: &str) -> Result<[u8; 32]> {
     );
     let mut key = [0_u8; 32];
     for (slot, pair) in key.iter_mut().zip(encoded.as_bytes().as_chunks::<2>().0) {
-        let high = hex_nibble(pair[0]).context("invalid mesh identity hex")?;
-        let low = hex_nibble(pair[1]).context("invalid mesh identity hex")?;
+        let high = feanorfs_common::mesh_contract::hex_nibble(pair[0])
+            .context("invalid mesh identity hex")?;
+        let low = feanorfs_common::mesh_contract::hex_nibble(pair[1])
+            .context("invalid mesh identity hex")?;
         *slot = (high << 4) | low;
     }
     Ok(key)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 fn set_private_file(path: &Path) -> Result<()> {

@@ -82,15 +82,7 @@ fn save_update_state_at(path: &Path, state: &UpdateState) -> anyhow::Result<()> 
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .context("protect periodic update state directory")?;
     }
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = feanorfs_client::fs_util::open_private(path)?;
     file.write_all(&bytes)?;
     file.commit()?;
     Ok(())

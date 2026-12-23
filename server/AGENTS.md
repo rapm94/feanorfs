@@ -9,7 +9,7 @@ Content-addressed encrypted object storage. Axum, Rustls, and SQLite transport a
 - Crate: `feanorfs-server` (library + source-only compatibility binary
   `feanorfs-server`). The supported production and release path is embedded in
   the `feanorfs` binary via `feanorfs serve`.
-- Source layout: `src/main.rs`, `src/serve.rs` (HTTPS/HTTP + GC entry), `src/tls.rs` (private CA + leaf identity), `src/recovery.rs` (encrypted CA/token export, crash-safe offline restore, and identity rotation), `src/private_file.rs` (private atomic runtime files), `src/app.rs` + `src/app/` (router, guards, grouped routes, bounded pairing and opaque inner-TLS relays, tests), `src/db.rs` (SQLite), `src/gc.rs`. Sync delta logic lives in `feanorfs_common::compute_sync_delta`.
+- Source layout: `src/main.rs`, `src/args.rs` (hub flags shared with `feanorfs serve`), `src/serve.rs` (HTTPS/HTTP + GC entry), `src/tls.rs` (private CA + leaf identity), `src/recovery.rs` (encrypted CA/token export, crash-safe offline restore, and identity rotation), `src/private_file.rs` (private atomic runtime files), `src/app.rs` + `src/app/` (router, guards, grouped routes, bounded pairing and opaque inner-TLS relays, tests), `src/db.rs` (SQLite), `src/gc.rs`. Sync delta logic lives in `feanorfs_common::compute_sync_delta`.
 - Runtime data lives in `server-data/` which is git-ignored and MUST stay server-local — never include it in distributions.
 
 ## Local Contracts

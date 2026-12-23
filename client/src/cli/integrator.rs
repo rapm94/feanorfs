@@ -1,8 +1,7 @@
 use clap::{Subcommand, ValueEnum};
 use feanorfs_client::{
     agent_identity, integrator_assign, integrator_reply, integrator_resume, integrator_revoke,
-    integrator_status, load_config, IntegratorAssignInput, IntegratorCandidate,
-    IntegratorObserveOptions,
+    integrator_status, IntegratorAssignInput, IntegratorCandidate, IntegratorObserveOptions,
 };
 use feanorfs_common::{
     IntegratorOutcomeState, IntegratorReplyInput, IntegratorReplyKind, VerificationStatus,
@@ -154,9 +153,7 @@ fn parse_duration_ms(value: &str) -> anyhow::Result<u64> {
 pub async fn run(current_dir: &Path, action: IntegratorAction, json: bool) -> anyhow::Result<()> {
     let root = super::agent::control_workspace_root(current_dir)?;
     let current_dir = root.as_path();
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let ctx = feanorfs_client::SyncCtx::from_config(&api, &db, current_dir, &config)?;
     match action {
         IntegratorAction::Reply {

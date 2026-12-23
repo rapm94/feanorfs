@@ -9,6 +9,21 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+async fn open_db(path: impl AsRef<Path>) -> sqlx::SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true);
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+async fn exec(pool: &sqlx::SqlitePool, sql: &'static str) {
+    sqlx::query(sql).execute(pool).await.unwrap();
+}
+
 fn hub_setup() -> (TempDir, PathBuf, PathBuf) {
     let dir = TempDir::new().unwrap();
     let root = dir.path().to_path_buf();
@@ -18,29 +33,20 @@ fn hub_setup() -> (TempDir, PathBuf, PathBuf) {
 }
 
 async fn create_hub_db(db_path: &Path, blob_dir: &Path) {
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE IF NOT EXISTS files (workspace_id TEXT, path TEXT, hash TEXT, size INTEGER, mtime INTEGER, mode INTEGER DEFAULT 0, deleted BOOLEAN DEFAULT 0, PRIMARY KEY(workspace_id,path))").execute(&pool).await.unwrap();
-    sqlx::query(
+    let pool = open_db(db_path).await;
+    exec(&pool, "CREATE TABLE IF NOT EXISTS files (workspace_id TEXT, path TEXT, hash TEXT, size INTEGER, mtime INTEGER, mode INTEGER DEFAULT 0, deleted BOOLEAN DEFAULT 0, PRIMARY KEY(workspace_id,path))").await;
+    exec(
+        &pool,
         "CREATE TABLE IF NOT EXISTS heads (workspace_id TEXT PRIMARY KEY, snapshot_id TEXT)",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("CREATE TABLE IF NOT EXISTS workspace_formats (workspace_id TEXT PRIMARY KEY, format_version INTEGER)").execute(&pool).await.unwrap();
-    sqlx::query("CREATE TABLE IF NOT EXISTS snapshot_manifests (workspace_id TEXT, snapshot_id TEXT, manifest BLOB, created_at_ms INTEGER, PRIMARY KEY(workspace_id,snapshot_id))").execute(&pool).await.unwrap();
-    sqlx::query(
+    .await;
+    exec(&pool, "CREATE TABLE IF NOT EXISTS workspace_formats (workspace_id TEXT PRIMARY KEY, format_version INTEGER)").await;
+    exec(&pool, "CREATE TABLE IF NOT EXISTS snapshot_manifests (workspace_id TEXT, snapshot_id TEXT, manifest BLOB, created_at_ms INTEGER, PRIMARY KEY(workspace_id,snapshot_id))").await;
+    exec(
+        &pool,
         "CREATE TABLE IF NOT EXISTS migration_fences (workspace_id TEXT PRIMARY KEY, token TEXT)",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     let h1 = feanorfs_common::hash_bytes(b"blob1");
     std::fs::write(blob_dir.join(&h1), b"blob1").unwrap();
     let h2 = feanorfs_common::hash_bytes(b"blob2");
@@ -55,23 +61,18 @@ async fn create_hub_db(db_path: &Path, blob_dir: &Path) {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO heads VALUES ('ws1','snap1')")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO workspace_formats VALUES ('ws1',2)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    exec(&pool, "INSERT INTO heads VALUES ('ws1','snap1')").await;
+    exec(&pool, "INSERT INTO workspace_formats VALUES ('ws1',2)").await;
     sqlx::query("INSERT INTO snapshot_manifests VALUES ('ws1','snap1',?,5000)")
         .bind(format!("{h1}\n{h2}\n").as_bytes())
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO migration_fences VALUES ('ws1','fence-token')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    exec(
+        &pool,
+        "INSERT INTO migration_fences VALUES ('ws1','fence-token')",
+    )
+    .await;
     pool.close().await;
 }
 
@@ -159,20 +160,13 @@ async fn hub_mid_archive_fault_resumes() {
     let (_dir, root, hub_dir) = hub_setup();
     let db_path = hub_dir.join("db.sqlite");
     create_hub_db(&db_path, &root.join(".feanorfs/hub-data/blobs")).await;
-    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO files VALUES ('ws2','c.txt','cc',1,1,0,0)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "PRAGMA journal_mode=WAL").await;
+    exec(
+        &pool,
+        "INSERT INTO files VALUES ('ws2','c.txt','cc',1,1,0,0)",
+    )
+    .await;
     pool.close().await;
     let r = migrate_workspace_stores_with_fault(&root, Fault::MidSidecarArchive).await;
     match r {
@@ -208,20 +202,13 @@ async fn migrates_hub_wal_committed_rows() {
     let (_dir, root, hub_dir) = hub_setup();
     let db_path = hub_dir.join("db.sqlite");
     create_hub_db(&db_path, &root.join(".feanorfs/hub-data/blobs")).await;
-    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO files VALUES ('ws_wal','wal.txt','hh',99,9999,0,0)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "PRAGMA journal_mode=WAL").await;
+    exec(
+        &pool,
+        "INSERT INTO files VALUES ('ws_wal','wal.txt','hh',99,9999,0,0)",
+    )
+    .await;
     pool.close().await;
     migrate_workspace_stores_with_fault(&root, Fault::None)
         .await
@@ -242,19 +229,13 @@ async fn migrates_hub_wal_committed_rows() {
 async fn migrates_hub_with_missing_historical_tables() {
     let (_dir, root, hub_dir) = hub_setup();
     let db_path = hub_dir.join("db.sqlite");
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE files (workspace_id TEXT, path TEXT, hash TEXT, size INTEGER, mtime INTEGER, deleted BOOLEAN DEFAULT 0, PRIMARY KEY(workspace_id,path))").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO files VALUES ('ws_min','f.txt','hh',1,1,0)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "CREATE TABLE files (workspace_id TEXT, path TEXT, hash TEXT, size INTEGER, mtime INTEGER, deleted BOOLEAN DEFAULT 0, PRIMARY KEY(workspace_id,path))").await;
+    exec(
+        &pool,
+        "INSERT INTO files VALUES ('ws_min','f.txt','hh',1,1,0)",
+    )
+    .await;
     pool.close().await;
     migrate_workspace_stores_with_fault(&root, Fault::None)
         .await
@@ -376,14 +357,7 @@ fn expected_dto() -> MigrationLocalState {
 }
 
 async fn create_populated_cache(db_path: &Path) {
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
+    let pool = open_db(db_path).await;
     for stmt in [
         "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)",
         "CREATE TABLE file_access_log (path TEXT, sibling_path TEXT, weight REAL, updated_at INTEGER, PRIMARY KEY(path,sibling_path))",
@@ -437,19 +411,13 @@ async fn migrates_current_cache_exactly() {
 async fn migrates_historical_cache_with_missing_tables_and_columns() {
     let (_dir, root) = setup();
     let db_path = root.join(".feanorfs/local_cache.db");
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1)").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO local_files VALUES ('only.txt','ph','eh',1,1,1,1)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1)").await;
+    exec(
+        &pool,
+        "INSERT INTO local_files VALUES ('only.txt','ph','eh',1,1,1,1)",
+    )
+    .await;
     pool.close().await;
     migrate_workspace_stores_with_fault(&root, Fault::None)
         .await
@@ -597,23 +565,14 @@ async fn existing_different_archive_blocks() {
 async fn migrates_wal_committed_rows() {
     let (_dir, root) = setup();
     let db_path = root.join(".feanorfs/local_cache.db");
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO local_files VALUES ('wal.txt','ph-w','eh-w',42,4200,4200,0,1,NULL)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "PRAGMA journal_mode=WAL").await;
+    exec(&pool, "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").await;
+    exec(
+        &pool,
+        "INSERT INTO local_files VALUES ('wal.txt','ph-w','eh-w',42,4200,4200,0,1,NULL)",
+    )
+    .await;
     pool.close().await;
     migrate_workspace_stores_with_fault(&root, Fault::None)
         .await
@@ -635,15 +594,8 @@ async fn migrates_root_and_two_agent_caches() {
     for name in &["agent-a", "agent-b"] {
         let ad = root.join(".feanorfs/agents").join(name).join(".feanorfs");
         std::fs::create_dir_all(&ad).unwrap();
-        let opts = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(ad.join("local_cache.db"))
-            .create_if_missing(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").execute(&pool).await.unwrap();
+        let pool = open_db(ad.join("local_cache.db")).await;
+        exec(&pool, "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").await;
         sqlx::query("INSERT INTO local_files VALUES (?,'ph','eh',1,1,1,0,1,NULL)")
             .bind(format!("{name}.txt"))
             .execute(&pool)
@@ -668,23 +620,14 @@ async fn migrates_root_and_two_agent_caches() {
 async fn fault_mid_sidecar_archive_resumes() {
     let (_dir, root) = setup();
     let db_path = root.join(".feanorfs/local_cache.db");
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO local_files VALUES ('w.txt','ph','eh',1,1,1,0,1,NULL)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = open_db(&db_path).await;
+    exec(&pool, "PRAGMA journal_mode=WAL").await;
+    exec(&pool, "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").await;
+    exec(
+        &pool,
+        "INSERT INTO local_files VALUES ('w.txt','ph','eh',1,1,1,0,1,NULL)",
+    )
+    .await;
     pool.close().await;
     let r = migrate_workspace_stores_with_fault(&root, Fault::MidSidecarArchive).await;
     match r {
@@ -718,19 +661,13 @@ async fn e2e_wiring_migrates_root_agent_hub_and_opens_normally() {
     create_populated_cache(&root_db).await;
     let agent_dir = feanorfs.join("agents/ci1/.feanorfs");
     std::fs::create_dir_all(&agent_dir).unwrap();
-    let ag_opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(agent_dir.join("local_cache.db"))
-        .create_if_missing(true);
-    let ag_pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(ag_opts)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").execute(&ag_pool).await.unwrap();
-    sqlx::query("INSERT INTO local_files VALUES ('agent.txt','ph-ag','eh-ag',1,1,1,0,1,NULL)")
-        .execute(&ag_pool)
-        .await
-        .unwrap();
+    let ag_pool = open_db(agent_dir.join("local_cache.db")).await;
+    exec(&ag_pool, "CREATE TABLE local_files (path TEXT PRIMARY KEY, plaintext_hash TEXT, encrypted_hash TEXT, size INTEGER, mtime INTEGER, server_mtime INTEGER DEFAULT 0, mode INTEGER DEFAULT 0, hydrated INTEGER DEFAULT 1, deleted_at INTEGER)").await;
+    exec(
+        &ag_pool,
+        "INSERT INTO local_files VALUES ('agent.txt','ph-ag','eh-ag',1,1,1,0,1,NULL)",
+    )
+    .await;
     ag_pool.close().await;
     let hub_dir = feanorfs.join("hub-data");
     std::fs::create_dir_all(hub_dir.join("blobs")).unwrap();

@@ -281,15 +281,7 @@ impl DurableState {
             remove_wal(&self.wal_path)?;
         }
         let existed = self.wal_path.exists();
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&self.wal_path)
+        let mut file = crate::fs_util::open_private_persistent(&self.wal_path)
             .context("open local state WAL")?;
         if !wal_stale && wal_committed_bytes != wal_bytes {
             // Drop the torn trailing line so the next record stays parseable.

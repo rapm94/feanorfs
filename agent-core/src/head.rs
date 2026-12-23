@@ -1,5 +1,5 @@
-use crate::api::{request_status_error, ApiClient};
-use anyhow::{bail, Context, Result};
+use crate::api::{ensure_authorized, request_status_error, ApiClient};
+use anyhow::{Context, Result};
 use feanorfs_common::{HeadResponse, SwapHeadRequest};
 use std::time::Duration;
 
@@ -338,15 +338,6 @@ impl ApiClient {
             other => Err(request_status_error("PUT", "/api/head", other, &bytes)),
         }
     }
-}
-
-fn ensure_authorized(status: http::StatusCode) -> Result<()> {
-    if status == http::StatusCode::UNAUTHORIZED {
-        bail!(
-            "Server requires a valid access token. Paste its fnh1/fnr1 invite into `feanorfs start`, or set one with `feanorfs connect <URL> --token <TOKEN>`"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

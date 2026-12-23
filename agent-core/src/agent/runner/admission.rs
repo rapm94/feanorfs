@@ -149,50 +149,6 @@ impl RunnerStore {
         Ok(state.runtime.active.and_then(|active| active.accepted_work))
     }
 
-    /// Persists one deduplicated scope-change request record. Returns `true`
-    /// only when the (task, intent, path fingerprint) changed; identical
-    /// requests are not republished.
-    pub(super) fn record_scope_change_request_locked(
-        &self,
-        message_id: &str,
-        task_id: &str,
-        intent_message_id: &str,
-        paths_fingerprint: &str,
-    ) -> Result<bool> {
-        validate_message_id(message_id)?;
-        validate_message_id(intent_message_id)?;
-        ensure!(
-            !paths_fingerprint.is_empty()
-                && paths_fingerprint.len() <= 128
-                && paths_fingerprint.chars().all(|c| c.is_ascii_hexdigit()),
-            "runner scope-change request fingerprint is invalid"
-        );
-        let mut published = false;
-        self.update(|state| {
-            let current = state.runtime.scope_change_request.as_ref();
-            let already = current.is_some_and(|record| {
-                record.task_id == task_id
-                    && record.intent_message_id == intent_message_id
-                    && record.paths_fingerprint == paths_fingerprint
-            });
-            if !already {
-                state.runtime.scope_change_request = Some(ScopeChangeRequestState {
-                    message_id: Some(message_id.to_string()),
-                    task_id: task_id.to_string(),
-                    intent_message_id: intent_message_id.to_string(),
-                    paths_fingerprint: paths_fingerprint.to_string(),
-                    scope_fingerprint: String::new(),
-                    publish_state: ScopeChangePublishState::Confirmed,
-                    observed_at_ms: now_ms(),
-                });
-                published = true;
-            }
-            state.runtime.updated_at_ms = now_ms();
-            Ok(())
-        })?;
-        Ok(published)
-    }
-
     /// Persists the publish-pending scope-change request record (tuple +
     /// fingerprint, **no** message id yet) BEFORE the request message is
     /// sent. Returns `true` only when the (task, intent, fingerprint) tuple

@@ -239,6 +239,18 @@ pub(super) fn wait_for_test_pause_release(
 }
 
 #[cfg(test)]
+fn pause_if_requested(
+    registry: &'static std::sync::Mutex<Vec<TestPauseHook>>,
+    label: &str,
+    canonical_base: &Path,
+    agent: &str,
+) {
+    if let Some(hook) = take_test_pause(registry, label, canonical_base, agent) {
+        wait_for_test_pause_release(hook, label, TEST_HOOK_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn install_operation_guard_pause(base: &Path, agent: &str) -> Result<TestPause> {
     install_test_pause(&OPERATION_GUARD_PAUSE_HOOKS, "operation guard", base, agent)
 }
@@ -246,15 +258,13 @@ pub(super) fn install_operation_guard_pause(base: &Path, agent: &str) -> Result<
 #[cfg(test)]
 pub(super) fn pause_operation_guard_if_requested(base: &Path, agent: &str) {
     let canonical_base = fs::canonicalize(base)
-        .unwrap_or_else(|error| panic!("canonicalize runner operation pause key: {error}"));
-    if let Some(hook) = take_test_pause(
+        .unwrap_or_else(|error| panic!("canonicalize runner pause key: {error}"));
+    pause_if_requested(
         &OPERATION_GUARD_PAUSE_HOOKS,
         "operation guard",
         &canonical_base,
         agent,
-    ) {
-        wait_for_test_pause_release(hook, "operation guard", TEST_HOOK_TIMEOUT);
-    }
+    );
 }
 
 #[cfg(test)]
@@ -264,14 +274,12 @@ pub(super) fn install_inbox_admission_pause(base: &Path, agent: &str) -> Result<
 
 #[cfg(test)]
 pub(super) fn pause_inbox_admission_if_requested(identity: &RunnerIdentity) {
-    if let Some(hook) = take_test_pause(
+    pause_if_requested(
         &INBOX_ADMISSION_PAUSE_HOOKS,
         "inbox admission",
         &identity.canonical_workspace,
         &identity.agent,
-    ) {
-        wait_for_test_pause_release(hook, "inbox admission", TEST_HOOK_TIMEOUT);
-    }
+    );
 }
 
 #[cfg(test)]
@@ -287,15 +295,13 @@ pub(super) fn install_status_discovery_pause(base: &Path, agent: &str) -> Result
 #[cfg(test)]
 pub(super) fn pause_status_discovery_if_requested(base: &Path, agent: &str) {
     let canonical_base = fs::canonicalize(base)
-        .unwrap_or_else(|error| panic!("canonicalize runner status discovery key: {error}"));
-    if let Some(hook) = take_test_pause(
+        .unwrap_or_else(|error| panic!("canonicalize runner pause key: {error}"));
+    pause_if_requested(
         &STATUS_DISCOVERY_PAUSE_HOOKS,
         "status discovery",
         &canonical_base,
         agent,
-    ) {
-        wait_for_test_pause_release(hook, "status discovery", TEST_HOOK_TIMEOUT);
-    }
+    );
 }
 
 #[cfg(test)]
@@ -306,13 +312,11 @@ pub(super) fn install_status_snapshot_pause(base: &Path, agent: &str) -> Result<
 #[cfg(test)]
 pub(super) fn pause_status_snapshot_if_requested(base: &Path, agent: &str) {
     let canonical_base = fs::canonicalize(base)
-        .unwrap_or_else(|error| panic!("canonicalize runner status snapshot key: {error}"));
-    if let Some(hook) = take_test_pause(
+        .unwrap_or_else(|error| panic!("canonicalize runner pause key: {error}"));
+    pause_if_requested(
         &STATUS_SNAPSHOT_PAUSE_HOOKS,
         "status snapshot",
         &canonical_base,
         agent,
-    ) {
-        wait_for_test_pause_release(hook, "status snapshot", TEST_HOOK_TIMEOUT);
-    }
+    );
 }

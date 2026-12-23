@@ -27,6 +27,8 @@ pub(crate) mod reaper;
 mod portable;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::wait_for_reaper_idle;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

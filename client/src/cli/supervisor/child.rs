@@ -556,6 +556,25 @@ struct ChildHandleGuard<'a> {
     child: Option<tokio::process::Child>,
 }
 
+impl ChildHandleGuard<'_> {
+    fn child(&mut self) -> &mut tokio::process::Child {
+        self.child
+            .as_mut()
+            .expect("managed child handle retained until it is reaped")
+    }
+
+    /// Drops the handle of a child that exited, once its whole tree is gone.
+    fn finish_reaped(&mut self) -> anyhow::Result<()> {
+        if let Err(error) = ensure_managed_process_tree_reaped(self.managed) {
+            self.managed.state = ChildState::Stopping;
+            return Err(error);
+        }
+        mark_finished_child_exit(self.managed)?;
+        self.child.take();
+        Ok(())
+    }
+}
+
 impl Drop for ChildHandleGuard<'_> {
     fn drop(&mut self) {
         // `terminate_child` contains cancellation points while waiting for a
@@ -625,166 +644,63 @@ pub(super) async fn terminate_child(managed: &mut ManagedChild) -> anyhow::Resul
         .as_ref()
         .and_then(|child| child.id().and_then(capture_owned_identity));
     #[cfg(unix)]
-    if let Some(identity) = identity.as_ref() {
+    let signalled = identity.as_ref().is_some_and(|identity| {
         let _ = identity.request_termination();
-    } else {
+        true
+    });
+    #[cfg(not(unix))]
+    let signalled = false;
+    if !signalled {
         // This is still the direct Child handle owned by this supervisor, so
         // Tokio's handle-safe kill is preferable to leaving it unsignalled.
         // Exact identity checks remain mandatory for orphan/PID-only cleanup.
-        let _ = guard
-            .child
-            .as_mut()
-            .expect("managed child handle retained during termination")
-            .start_kill();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = guard
-            .child
-            .as_mut()
-            .expect("managed child handle retained during termination")
-            .start_kill();
+        let _ = guard.child().start_kill();
     }
 
     let deadline = Instant::now() + termination_grace();
-    let mut wait_error = None;
-    loop {
-        match guard
-            .child
-            .as_mut()
-            .expect("managed child handle retained during termination")
-            .try_wait()
-        {
-            Ok(Some(_)) => {
-                if let Err(error) = ensure_managed_process_tree_reaped(guard.managed) {
-                    guard.managed.state = ChildState::Stopping;
-                    return Err(error);
-                }
-                mark_finished_child_exit(guard.managed)?;
-                guard.child.take();
-                return wait_error.map_or(Ok(()), |error| {
-                    Err(anyhow::anyhow!("supervisor child wait failed: {error}"))
-                });
-            }
+    let wait_error = loop {
+        match guard.child().try_wait() {
+            Ok(Some(_)) => return guard.finish_reaped(),
             Ok(None) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Ok(None) => {
-                #[cfg(unix)]
-                if let Some(identity) = identity.as_ref() {
-                    if force_termination_allowed(identity.is_current(), true) {
-                        let _ = identity.force_termination();
-                    } else {
-                        tracing::warn!(
-                            "leaving managed child alive because its exact identity changed before force escalation"
-                        );
-                    }
-                } else {
-                    let _ = guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained during force escalation")
-                        .start_kill();
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained during force escalation")
-                        .start_kill();
-                }
-                if let Some(tree) = guard.managed.process_tree.as_ref() {
-                    let _ = tree.force_termination();
-                }
-                let outcome = reap_after_force(
-                    guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained during force reap"),
-                    CHILD_REAP_GRACE,
-                )
-                .await;
-                match outcome {
-                    ChildWaitOutcome::Reaped => {
-                        if let Err(error) = ensure_managed_process_tree_reaped(guard.managed) {
-                            guard.managed.state = ChildState::Stopping;
-                            return Err(error);
-                        }
-                        mark_finished_child_exit(guard.managed)?;
-                        guard.child.take();
-                        return wait_error.map_or(Ok(()), |error| {
-                            Err(anyhow::anyhow!("supervisor child wait failed: {error}"))
-                        });
-                    }
-                    ChildWaitOutcome::TimedOut | ChildWaitOutcome::WaitFailed => {
-                        guard.managed.state = ChildState::Stopping;
-                        let ticket = CHILD_REAPER.enqueue_or_wait(&mut guard.child).await;
-                        guard.managed.pending_reap = Some(ticket);
-                        return Ok(());
-                    }
-                }
-            }
-            Err(error) => {
-                wait_error = Some(error);
-                #[cfg(unix)]
-                if let Some(identity) = identity.as_ref() {
-                    if force_termination_allowed(identity.is_current(), true) {
-                        let _ = identity.force_termination();
-                    } else {
-                        tracing::warn!(
-                            "leaving managed child alive because its exact identity changed after wait failure"
-                        );
-                    }
-                } else {
-                    let _ = guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained after wait failure")
-                        .start_kill();
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained after wait failure")
-                        .start_kill();
-                }
-                if let Some(tree) = guard.managed.process_tree.as_ref() {
-                    let _ = tree.force_termination();
-                }
-                let outcome = reap_after_force(
-                    guard
-                        .child
-                        .as_mut()
-                        .expect("managed child handle retained after wait failure"),
-                    CHILD_REAP_GRACE,
-                )
-                .await;
-                match outcome {
-                    ChildWaitOutcome::Reaped => {
-                        if let Err(cleanup_error) =
-                            ensure_managed_process_tree_reaped(guard.managed)
-                        {
-                            guard.managed.state = ChildState::Stopping;
-                            return Err(cleanup_error);
-                        }
-                        mark_finished_child_exit(guard.managed)?;
-                        guard.child.take();
-                        return Err(anyhow::anyhow!(
-                            "supervisor child wait failed before bounded reap: {}",
-                            wait_error.expect("wait error recorded")
-                        ));
-                    }
-                    ChildWaitOutcome::TimedOut | ChildWaitOutcome::WaitFailed => {
-                        guard.managed.state = ChildState::Stopping;
-                        let ticket = CHILD_REAPER.enqueue_or_wait(&mut guard.child).await;
-                        guard.managed.pending_reap = Some(ticket);
-                        return Ok(());
-                    }
-                }
-            }
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        }
+    };
+    #[cfg(unix)]
+    let handled = identity.as_ref().is_some_and(|identity| {
+        if force_termination_allowed(identity.is_current(), true) {
+            let _ = identity.force_termination();
+        } else {
+            tracing::warn!(
+                "leaving managed child alive because its exact identity changed before force escalation"
+            );
+        }
+        true
+    });
+    #[cfg(not(unix))]
+    let handled = false;
+    if !handled {
+        let _ = guard.child().start_kill();
+    }
+    if let Some(tree) = guard.managed.process_tree.as_ref() {
+        let _ = tree.force_termination();
+    }
+    match reap_after_force(guard.child(), CHILD_REAP_GRACE).await {
+        ChildWaitOutcome::Reaped => {
+            guard.finish_reaped()?;
+            wait_error.map_or(Ok(()), |error| {
+                Err(anyhow::anyhow!(
+                    "supervisor child wait failed before bounded reap: {error}"
+                ))
+            })
+        }
+        ChildWaitOutcome::TimedOut | ChildWaitOutcome::WaitFailed => {
+            guard.managed.state = ChildState::Stopping;
+            let ticket = CHILD_REAPER.enqueue_or_wait(&mut guard.child).await;
+            guard.managed.pending_reap = Some(ticket);
+            Ok(())
         }
     }
 }

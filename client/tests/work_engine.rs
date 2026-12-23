@@ -7,21 +7,14 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_push_only, load_config, save_config, SyncCtx};
+use feanorfs_client::SyncCtx;
 use feanorfs_common::{
     WorkDecisionAccept, WorkDecisionKind, WorkProposeInput, WorkSettleInput, WorkStatusInput,
     WorkVerification, WorkVerificationStatus,
 };
 use support::{
-    spawn_test_client_with_server, spawn_test_server, write_workspace_file, TEST_PASSWORD,
+    make_v3, push, spawn_test_client_with_server, spawn_test_server, write_workspace_file,
 };
-
-fn make_v3(client: &support::TestClient) -> feanorfs_client::Config {
-    let mut config = load_config(client.workspace.path()).unwrap();
-    config.format_version = 3;
-    save_config(client.workspace.path(), &config).unwrap();
-    config
-}
 
 fn hex64(byte: u8) -> String {
     std::iter::repeat_n(byte as char, 64).collect()
@@ -33,15 +26,7 @@ async fn full_lifecycle_propose_decide_settle_complete_via_engine_and_reducer() 
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
 
@@ -241,15 +226,7 @@ async fn work_state_is_private_rebuildable_and_schema_versioned() {
     let client = spawn_test_client_with_server(&server).await;
     let config = make_v3(&client);
     write_workspace_file(client.workspace.path(), "seed.txt", b"seed").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        support::WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, client.workspace.path()).await;
     let ctx =
         SyncCtx::from_config(&server.api, &client.db, client.workspace.path(), &config).unwrap();
 

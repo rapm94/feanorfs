@@ -214,6 +214,20 @@ struct Operation {
     cli: Option<&'static str>,
 }
 
+/// Base for operations that some surfaces deliberately do not expose.
+const UNMAPPED: Operation = Operation {
+    name: "",
+    ffi: None,
+    napi: None,
+    facade: None,
+    dts: None,
+    mcp: None,
+    events: None,
+    docs: "",
+    skill: None,
+    cli: None,
+};
+
 /// Core engine operations: always compiled, no `coordination` feature needed.
 const CORE_OPERATIONS: &[Operation] = &[
     Operation {
@@ -222,11 +236,10 @@ const CORE_OPERATIONS: &[Operation] = &[
         napi: Some("fn agent_list"),
         facade: Some("listAgents"),
         dts: Some("listAgents"),
-        mcp: None,
-        events: None,
         docs: "List agents",
         skill: Some("agent status"),
         cli: Some("run_agent_status_list"),
+        ..UNMAPPED
     },
     Operation {
         name: "agent_spawn",
@@ -235,10 +248,9 @@ const CORE_OPERATIONS: &[Operation] = &[
         facade: Some("function spawn"),
         dts: Some("function spawn"),
         mcp: Some("(\"agent\", \"spawn\", \"agent_spawn\")"),
-        events: None,
         docs: "agent spawn <name>",
-        skill: None,
         cli: Some("Spawn {"),
+        ..UNMAPPED
     },
     Operation {
         name: "agent_status",
@@ -282,11 +294,9 @@ const CORE_OPERATIONS: &[Operation] = &[
         napi: Some("fn agent_clean"),
         facade: Some("function clean"),
         dts: Some("function clean"),
-        mcp: None,
-        events: None,
         docs: "agent clean <name>",
-        skill: None,
         cli: Some("Clean {"),
+        ..UNMAPPED
     },
     Operation {
         name: "agent_path",
@@ -294,11 +304,9 @@ const CORE_OPERATIONS: &[Operation] = &[
         napi: Some("fn agent_path"),
         facade: Some("agentPath"),
         dts: Some("agentPath"),
-        mcp: None,
-        events: None,
         docs: "Agent path",
-        skill: None,
         cli: Some("agent_path"),
+        ..UNMAPPED
     },
     Operation {
         name: "agent_send",
@@ -331,10 +339,9 @@ const CORE_OPERATIONS: &[Operation] = &[
         facade: Some("function log"),
         dts: Some("function log"),
         mcp: Some("(\"history\", \"log\", \"workspace_log\")"),
-        events: None,
         docs: "| History |",
-        skill: None,
         cli: Some("pub async fn log"),
+        ..UNMAPPED
     },
     Operation {
         name: "undo",
@@ -343,10 +350,9 @@ const CORE_OPERATIONS: &[Operation] = &[
         facade: Some("function undo"),
         dts: Some("function undo"),
         mcp: Some("(\"history\", \"undo\", \"workspace_undo\")"),
-        events: None,
         docs: "| Undo |",
-        skill: None,
         cli: Some("pub async fn undo"),
+        ..UNMAPPED
     },
     Operation {
         name: "conflicts_keep",
@@ -362,15 +368,11 @@ const CORE_OPERATIONS: &[Operation] = &[
     },
     Operation {
         name: "conflicts_list",
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
         mcp: Some("(\"conflicts\", \"list\", \"conflicts_list\")"),
-        events: None,
         docs: "conflicts",
         skill: Some("conflicts"),
         cli: Some("List,"),
+        ..UNMAPPED
     },
     Operation {
         name: "conflict_materialize",
@@ -394,48 +396,31 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         mcp: Some("(\"integrator\", \"assign\", \"integrator_assign\")"),
         events: Some("\"integrator_assigned\""),
         docs: "| Assign |",
-        skill: None,
         cli: Some("Assign {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "integrator_status",
         mcp: Some("(\"integrator\", \"status\", \"integrator_status\")"),
         events: Some("\"integrator_accepted\""),
         docs: "agent integrator status",
-        skill: None,
         cli: Some("Status {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "integrator_revoke",
         mcp: Some("(\"integrator\", \"revoke\", \"integrator_revoke\")"),
-        events: None,
         docs: "| Revoke |",
-        skill: None,
         cli: Some("Revoke"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "integrator_resume",
         mcp: Some("(\"integrator\", \"resume\", \"integrator_resume\")"),
         events: Some("\"integrator_blocked\""),
         docs: "| Resume |",
-        skill: None,
         cli: Some("Resume"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_propose",
@@ -444,10 +429,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work propose",
         skill: Some("feanorfs agent work propose"),
         cli: Some("Propose {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_decide",
@@ -456,10 +438,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work decide",
         skill: Some("feanorfs agent work decide"),
         cli: Some("Decide {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_amend",
@@ -468,10 +447,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work amend",
         skill: Some("feanorfs agent work amend"),
         cli: Some("Amend {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_yield",
@@ -480,10 +456,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work yield",
         skill: Some("feanorfs agent work yield"),
         cli: Some("Yield {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_settle",
@@ -492,10 +465,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work settle",
         skill: Some("feanorfs agent work settle"),
         cli: Some("Settle {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_complete",
@@ -504,10 +474,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work complete",
         skill: Some("feanorfs agent work complete"),
         cli: Some("Complete {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_block",
@@ -516,10 +483,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work block",
         skill: Some("feanorfs agent work block"),
         cli: Some("Block {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "work_status",
@@ -528,10 +492,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent work status",
         skill: Some("feanorfs agent work status"),
         cli: Some("Status {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_prepare",
@@ -540,10 +501,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution prepare",
         skill: Some("agent resolution prepare"),
         cli: Some("Prepare {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_status",
@@ -552,10 +510,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution status",
         skill: Some("agent resolution status"),
         cli: Some("Status {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_submit",
@@ -564,70 +519,47 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution submit",
         skill: Some("agent resolution submit"),
         cli: Some("Submit {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_apply",
         mcp: Some("(\"resolve\", \"apply\", \"resolution_apply\")"),
-        events: None,
         docs: "agent resolution apply",
         skill: Some("agent resolution apply"),
         cli: Some("Apply {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_materialize",
         mcp: Some("(\"resolve\", \"materialize\", \"resolution_materialize\")"),
-        events: None,
         docs: "agent resolution materialize",
         skill: Some("agent resolution materialize"),
         cli: Some("ResolutionAction::Materialize"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_put",
         mcp: Some("(\"resolve\", \"put\", \"resolution_put\")"),
-        events: None,
         docs: "agent resolution put",
         skill: Some("agent resolution put"),
         cli: Some("ResolutionAction::Put"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_answer",
         mcp: Some("(\"resolve\", \"answer\", \"resolution_answer\")"),
-        events: None,
         docs: "agent resolution answer",
         skill: Some("agent resolution answer"),
         cli: Some("ResolutionAction::Answer"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_defer",
         mcp: Some("(\"resolve\", \"defer\", \"resolution_defer\")"),
-        events: None,
         docs: "agent resolution defer",
         skill: Some("agent resolution defer"),
         cli: Some("ResolutionAction::Defer"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_protocol_status",
@@ -636,10 +568,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution protocol-status",
         skill: Some("agent resolution protocol-status"),
         cli: Some("ResolutionAction::ProtocolStatus"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_assign",
@@ -648,10 +577,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution assign",
         skill: Some("agent resolution assign"),
         cli: Some("ResolutionAction::Assign"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_reply",
@@ -660,10 +586,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution reply",
         skill: Some("agent resolution reply"),
         cli: Some("ResolutionAction::Reply"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_revoke",
@@ -672,10 +595,7 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution revoke",
         skill: Some("agent resolution revoke"),
         cli: Some("ResolutionAction::Revoke"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "resolution_publish_answer",
@@ -684,82 +604,55 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         docs: "agent resolution publish-answer",
         skill: Some("agent resolution publish-answer"),
         cli: Some("ResolutionAction::PublishAnswer"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "coordination_status",
         mcp: Some("tool(\"status\""),
-        events: None,
         docs: "agent next",
         skill: Some("feanorfs agent next"),
         cli: Some("Next {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "guard",
         mcp: Some("(\"work\", \"guard\", \"work_guard\")"),
-        events: None,
         docs: "agent guard",
         skill: Some("feanorfs agent guard"),
         cli: Some("Guard {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "integrator_reply",
         mcp: Some("(\"integrator\", \"reply\", \"integrator_reply\")"),
-        events: None,
         docs: "agent integrator reply",
         skill: Some("agent integrator reply"),
         cli: Some("Reply {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "capabilities",
         mcp: Some("(\"agent\", \"capabilities\", \"agent_capabilities\")"),
-        events: None,
         docs: "agent capabilities",
         skill: Some("feanorfs agent capabilities"),
         cli: Some("Capabilities {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "claim",
         mcp: Some("(\"work\", \"claim\", \"work_claim\")"),
-        events: None,
         docs: "agent claim",
         skill: Some("feanorfs agent claim"),
         cli: Some("Claim {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
     Operation {
         name: "done",
         mcp: Some("(\"work\", \"done\", \"work_done\")"),
-        events: None,
         docs: "agent done",
         skill: Some("feanorfs agent done"),
         cli: Some("Done {"),
-        ffi: None,
-        napi: None,
-        facade: None,
-        dts: None,
+        ..UNMAPPED
     },
 ];
 

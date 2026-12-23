@@ -93,7 +93,7 @@ fn ensure_bounded_text(value: &str, label: &str, maximum: usize) -> Result<()> {
     Ok(())
 }
 
-fn ensure_sorted_unique(list: &[String], label: &str, maximum: usize) -> Result<()> {
+pub(crate) fn ensure_sorted_unique(list: &[String], label: &str, maximum: usize) -> Result<()> {
     ensure!(list.len() <= maximum, "{label} exceeds {maximum} entries");
     for pair in list.windows(2) {
         ensure!(
@@ -209,48 +209,51 @@ pub struct FleetService {
     pub peers: Vec<String>,
 }
 
-fn validate_service_scope(scope: &[String]) -> Result<()> {
-    ensure_sorted_unique(scope, "service scope", FLEET_MAX_SERVICE_SCOPE)?;
+/// Bounded, sorted, unique list of paths that all satisfy `valid`.
+fn validate_path_set(
+    entries: &[String],
+    set: &str,
+    entry_label: &str,
+    valid: fn(&str) -> bool,
+    expected: &str,
+) -> Result<()> {
+    ensure_sorted_unique(entries, set, FLEET_MAX_SERVICE_SCOPE)?;
     let mut total = 0usize;
-    for entry in scope {
-        ensure!(
-            is_valid_scope_entry(entry),
-            "service scope entry {entry:?} is not a canonical path or supported `dir/**` glob"
-        );
+    for entry in entries {
+        ensure!(valid(entry), "{entry_label} {entry:?} is not a {expected}");
         ensure!(
             entry.len() <= FLEET_MAX_SERVICE_PATH_BYTES,
-            "service scope entry {entry:?} exceeds {FLEET_MAX_SERVICE_PATH_BYTES} bytes"
+            "{entry_label} {entry:?} exceeds {FLEET_MAX_SERVICE_PATH_BYTES} bytes"
         );
         total = total.saturating_add(entry.len());
     }
     ensure!(
         total <= FLEET_MAX_SERVICE_SCOPE_BYTES,
-        "service scope exceeds {FLEET_MAX_SERVICE_SCOPE_BYTES} aggregate bytes"
+        "{set} exceeds {FLEET_MAX_SERVICE_SCOPE_BYTES} aggregate bytes"
     );
     Ok(())
+}
+
+fn validate_service_scope(scope: &[String]) -> Result<()> {
+    validate_path_set(
+        scope,
+        "service scope",
+        "service scope entry",
+        is_valid_scope_entry,
+        "canonical path or supported `dir/**` glob",
+    )
 }
 
 /// Validates a set of canonical workspace-relative paths carried by a
 /// presence heartbeat or flow-signal profile.
 fn validate_presence_paths(paths: &[String]) -> Result<()> {
-    ensure_sorted_unique(paths, "presence paths", FLEET_MAX_SERVICE_SCOPE)?;
-    let mut total = 0usize;
-    for entry in paths {
-        ensure!(
-            is_safe_rel_path(entry),
-            "presence path {entry:?} is not a canonical workspace-relative path"
-        );
-        ensure!(
-            entry.len() <= FLEET_MAX_SERVICE_PATH_BYTES,
-            "presence path {entry:?} exceeds {FLEET_MAX_SERVICE_PATH_BYTES} bytes"
-        );
-        total = total.saturating_add(entry.len());
-    }
-    ensure!(
-        total <= FLEET_MAX_SERVICE_SCOPE_BYTES,
-        "presence paths exceed {FLEET_MAX_SERVICE_SCOPE_BYTES} aggregate bytes"
-    );
-    Ok(())
+    validate_path_set(
+        paths,
+        "presence paths",
+        "presence path",
+        is_safe_rel_path,
+        "canonical workspace-relative path",
+    )
 }
 
 fn validate_service(service: &FleetService) -> Result<()> {

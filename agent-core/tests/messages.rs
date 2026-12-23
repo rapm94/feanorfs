@@ -12,11 +12,12 @@ use feanorfs_agent_core::{
     LOCAL_HUB_URL,
 };
 use feanorfs_common::{
-    generate_password, parse_agent_message, AgentInboxQuery, AgentMessageInput, AgentMessageKind,
-    FileState, AGENT_MESSAGE_MAX_BODY_BYTES,
+    generate_password, parse_agent_message, AgentInboxQuery, AgentInboxResult, AgentMessageInput,
+    AgentMessageKind, AgentSendResult, FileState, AGENT_MESSAGE_MAX_BODY_BYTES,
 };
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 
 struct TestWorkspace {
@@ -75,13 +76,8 @@ impl TestWorkspace {
 
     fn send(&self, to: &str, kind: AgentMessageKind, body: &str) -> AgentMessageInput {
         AgentMessageInput {
-            to: to.to_string(),
-            kind,
-            body: body.to_string(),
-            about_snapshot: None,
-            reply_to: None,
             from: None,
-            about_workspace: None,
+            ..message("", to, kind, body)
         }
     }
 
@@ -93,24 +89,69 @@ impl TestWorkspace {
     }
 }
 
+/// Unwraps `work`, naming the calling test line when it fails.
+#[track_caller]
+fn unwrap_at_caller<T>(work: impl Future<Output = anyhow::Result<T>>) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        work.await
+            .unwrap_or_else(|error| panic!("{caller}: {error:?}"))
+    }
+}
+
+fn message(from: &str, to: &str, kind: AgentMessageKind, body: &str) -> AgentMessageInput {
+    AgentMessageInput {
+        to: to.to_string(),
+        kind,
+        body: body.to_string(),
+        about_snapshot: None,
+        reply_to: None,
+        from: Some(from.to_string()),
+        about_workspace: None,
+    }
+}
+
+#[track_caller]
+fn send<'a>(
+    ctx: &'a SyncCtx<'a>,
+    from: &str,
+    to: &str,
+    kind: AgentMessageKind,
+    body: &str,
+) -> impl Future<Output = AgentSendResult> + 'a {
+    unwrap_at_caller(send_message(ctx, message(from, to, kind, body)))
+}
+
+#[track_caller]
+fn read_inbox<'a>(
+    ctx: &'a SyncCtx<'a>,
+    recipient: &str,
+    after: Option<String>,
+    limit: usize,
+) -> impl Future<Output = AgentInboxResult> + 'a {
+    let recipient = recipient.to_string();
+    unwrap_at_caller(inbox(
+        ctx,
+        AgentInboxQuery {
+            recipient,
+            after,
+            limit,
+        },
+    ))
+}
+
 #[tokio::test]
 async fn send_appends_message_only_snapshot_reusing_head_root() {
     let ws = setup("send-root").await;
     let ctx = ws.ctx();
-    let result = send_message(
+    let result = send(
         &ctx,
-        AgentMessageInput {
-            to: "mac-test".to_string(),
-            kind: AgentMessageKind::Request,
-            body: "Run iOS simulator tests".to_string(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("linux-dev".to_string()),
-            about_workspace: None,
-        },
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "Run iOS simulator tests",
     )
-    .await
-    .unwrap();
+    .await;
 
     let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
     assert_eq!(result.message_id, head);
@@ -142,30 +183,25 @@ async fn send_appends_message_only_snapshot_reusing_head_root() {
 async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
     let ws = setup("conditional-terminal-race").await;
     let ctx = ws.ctx();
-    let request = send_message(
+    let request = send(
         &ctx,
-        AgentMessageInput {
-            to: "worker".into(),
-            kind: AgentMessageKind::Request,
-            body: "run checks".into(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("requester".into()),
-            about_workspace: None,
-        },
+        "requester",
+        "worker",
+        AgentMessageKind::Request,
+        "run checks",
     )
-    .await
-    .unwrap();
+    .await;
     let terminal = send_message(
         &ctx,
         AgentMessageInput {
-            to: "requester".into(),
-            kind: AgentMessageKind::Result,
-            body: "checks passed".into(),
             about_snapshot: Some(request.about_snapshot.clone()),
             reply_to: Some(request.message_id.clone()),
-            from: Some("worker".into()),
-            about_workspace: None,
+            ..message(
+                "worker",
+                "requester",
+                AgentMessageKind::Result,
+                "checks passed",
+            )
         },
     )
     .await
@@ -175,13 +211,14 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
         &ctx,
         &request.message_id,
         AgentMessageInput {
-            to: "requester".into(),
-            kind: AgentMessageKind::Blocked,
-            body: "runner blocked".into(),
             about_snapshot: Some(request.about_snapshot.clone()),
             reply_to: Some(request.message_id.clone()),
-            from: Some("worker".into()),
-            about_workspace: None,
+            ..message(
+                "worker",
+                "requester",
+                AgentMessageKind::Blocked,
+                "runner blocked",
+            )
         },
     )
     .await
@@ -195,17 +232,9 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
         ctx.api.get_head(ctx.workspace_id()).await.unwrap(),
         Some(terminal.message_id.clone())
     );
-    let replies = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "requester".into(),
-            after: Some(request.message_id.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap()
-    .messages;
+    let replies = read_inbox(&ctx, "requester", Some(request.message_id.clone()), 50)
+        .await
+        .messages;
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].message_id, terminal.message_id);
     assert_eq!(replies[0].kind, AgentMessageKind::Result);
@@ -215,42 +244,31 @@ async fn stale_conditional_fallback_cannot_follow_a_legitimate_terminal() {
 async fn conditional_fallback_can_retry_after_unrelated_head_advancement() {
     let ws = setup("conditional-unrelated-race").await;
     let ctx = ws.ctx();
-    let request = send_message(
+    let request = send(
         &ctx,
-        AgentMessageInput {
-            to: "worker".into(),
-            kind: AgentMessageKind::Request,
-            body: "run checks".into(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("requester".into()),
-            about_workspace: None,
-        },
+        "requester",
+        "worker",
+        AgentMessageKind::Request,
+        "run checks",
     )
-    .await
-    .unwrap();
-    let unrelated = send_message(
+    .await;
+    let unrelated = send(
         &ctx,
-        AgentMessageInput {
-            to: "observer".into(),
-            kind: AgentMessageKind::Status,
-            body: "unrelated progress".into(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("other-worker".into()),
-            about_workspace: None,
-        },
+        "other-worker",
+        "observer",
+        AgentMessageKind::Status,
+        "unrelated progress",
     )
-    .await
-    .unwrap();
+    .await;
     let fallback = AgentMessageInput {
-        to: "requester".into(),
-        kind: AgentMessageKind::Blocked,
-        body: "runner blocked".into(),
         about_snapshot: Some(request.about_snapshot.clone()),
         reply_to: Some(request.message_id.clone()),
-        from: Some("worker".into()),
-        about_workspace: None,
+        ..message(
+            "worker",
+            "requester",
+            AgentMessageKind::Blocked,
+            "runner blocked",
+        )
     };
 
     assert_eq!(
@@ -265,17 +283,9 @@ async fn conditional_fallback_can_retry_after_unrelated_head_advancement() {
     let HeadConditionalSendResult::Sent(sent) = sent else {
         panic!("fallback should publish against the reread head");
     };
-    let replies = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "requester".into(),
-            after: Some(request.message_id.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap()
-    .messages;
+    let replies = read_inbox(&ctx, "requester", Some(request.message_id.clone()), 50)
+        .await
+        .messages;
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].message_id, sent.message_id);
     assert_eq!(replies[0].kind, AgentMessageKind::Blocked);
@@ -322,32 +332,14 @@ async fn inbox_delivers_direct_and_broadcast_messages_only() {
         .await
         .unwrap();
 
-    let mac = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let mac = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(mac.messages.len(), 2);
     assert!(mac
         .messages
         .iter()
         .all(|m| m.to == "mac-test" || m.to == "*"));
 
-    let other = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "linux-dev".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let other = read_inbox(&ctx, "linux-dev", None, 50).await;
     assert_eq!(other.messages.len(), 1);
     assert_eq!(other.messages[0].to, "*");
 }
@@ -370,16 +362,7 @@ async fn inbox_cursor_reads_graph_delta() {
     .await
     .unwrap();
 
-    let delta = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(after_first.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let delta = read_inbox(&ctx, "mac-test", Some(after_first.clone()), 50).await;
     assert_eq!(delta.messages.len(), 1);
     assert_eq!(delta.messages[0].body, "second");
     assert_eq!(
@@ -388,29 +371,11 @@ async fn inbox_cursor_reads_graph_delta() {
     );
     assert!(!delta.cursor_reset);
 
-    let again = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(delta.cursor.clone()),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let again = read_inbox(&ctx, "mac-test", Some(delta.cursor.clone()), 50).await;
     assert!(again.messages.is_empty());
     assert!(!again.cursor_reset);
 
-    let recent = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let recent = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(recent.messages.len(), 2);
     assert_eq!(recent.messages[0].body, "second");
     assert_eq!(recent.messages[1].body, "first");
@@ -466,18 +431,9 @@ async fn inbox_graph_delta_excludes_cursor_ancestry_reached_through_agent_land()
     .unwrap()
     .message_id;
 
-    let land = land_agent(
-        &ws.root,
-        &ws.db,
-        &ws.api,
-        &ws.config.workspace_id,
-        "worker",
-        ws.config.encryption_password.as_deref(),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let land = land_agent(&ws.root, &ws.db, &ws.api, "worker", false, false)
+        .await
+        .unwrap();
     assert!(!land.landed.is_empty());
     let landed_snapshot_id = land.snapshot_id.as_deref().unwrap();
 
@@ -488,16 +444,7 @@ async fn inbox_graph_delta_excludes_cursor_ancestry_reached_through_agent_land()
     assert_eq!(landed.parents.len(), 2);
     assert_eq!(landed.parents[1], cursor);
 
-    let delta = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some(cursor),
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let delta = read_inbox(&ctx, "mac-test", Some(cursor), 50).await;
     assert!(!delta.cursor_reset);
     assert!(
         delta.messages.iter().all(|message| {
@@ -516,16 +463,13 @@ async fn inbox_unreachable_cursor_resets_to_bounded_recent_view() {
         .await
         .unwrap();
 
-    let result = inbox(
+    let result = read_inbox(
         &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into()),
-            limit: 50,
-        },
+        "mac-test",
+        Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into()),
+        50,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(result.cursor_reset);
     assert_eq!(result.messages.len(), 1);
     assert_eq!(result.messages[0].body, "only");
@@ -540,16 +484,7 @@ async fn inbox_limit_is_bounded_and_clamped() {
             .await
             .unwrap();
     }
-    let two = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 2,
-        },
-    )
-    .await
-    .unwrap();
+    let two = read_inbox(&ctx, "mac-test", None, 2).await;
     assert_eq!(two.messages.len(), 2);
     assert!(
         two.cursor_reset,
@@ -588,16 +523,7 @@ async fn concurrent_sends_preserve_both_signals() {
     left.unwrap();
     right.unwrap();
 
-    let result = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let result = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(result.messages.len(), 2);
     let bodies: Vec<&str> = result.messages.iter().map(|m| m.body.as_str()).collect();
     assert!(bodies.contains(&"from left"));
@@ -641,16 +567,7 @@ async fn concurrent_send_and_file_publication_preserve_both() {
         flat.contains_key("a.txt"),
         "newest file tree must survive the send race"
     );
-    let inbox_result = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let inbox_result = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(inbox_result.messages.len(), 1);
     assert_eq!(inbox_result.messages[0].body, "race");
 }
@@ -684,16 +601,7 @@ async fn concurrent_send_and_agent_land_preserve_both() {
             &ctx,
             ws.send("mac-test", AgentMessageKind::Request, "race land")
         ),
-        land_agent(
-            &ws.root,
-            &ws.db,
-            &ws.api,
-            &ws.config.workspace_id,
-            "worker",
-            ws.config.encryption_password.as_deref(),
-            false,
-            false,
-        ),
+        land_agent(&ws.root, &ws.db, &ws.api, "worker", false, false),
     );
     let sent = send.unwrap();
     let landed = land.unwrap();
@@ -708,17 +616,7 @@ async fn concurrent_send_and_agent_land_preserve_both() {
             .contains_key("landed.txt"),
         "agent-land tree must survive the signal race"
     );
-    let messages = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap()
-    .messages;
+    let messages = read_inbox(&ctx, "mac-test", None, 50).await.messages;
     assert!(
         messages
             .iter()
@@ -745,16 +643,7 @@ async fn malformed_and_unknown_messages_do_not_block_inbox() {
     parent = ws.append_snapshot(&parent, valid, "bad\nsender").await;
     ws.append_snapshot(&parent, valid, "linux-dev").await;
 
-    let result = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let result = read_inbox(&ctx, "mac-test", None, 50).await;
     assert_eq!(result.messages.len(), 1);
     assert_eq!(result.messages[0].body, "valid");
     assert_eq!(result.messages[0].from, "linux-dev");
@@ -807,30 +696,19 @@ async fn send_validates_names_ids_and_bounds_before_publication() {
 async fn reply_to_validates_against_a_reachable_signal() {
     let ws = setup("reply-to").await;
     let ctx = ws.ctx();
-    let first = send_message(
+    let first = send(
         &ctx,
-        AgentMessageInput {
-            to: "mac-test".into(),
-            kind: AgentMessageKind::Request,
-            body: "run tests".into(),
-            about_snapshot: None,
-            reply_to: None,
-            from: Some("linux-dev".into()),
-            about_workspace: None,
-        },
+        "linux-dev",
+        "mac-test",
+        AgentMessageKind::Request,
+        "run tests",
     )
-    .await
-    .unwrap();
+    .await;
     let second = send_message(
         &ctx,
         AgentMessageInput {
-            to: "linux-dev".into(),
-            kind: AgentMessageKind::Result,
-            body: "passed".into(),
-            about_snapshot: None,
             reply_to: Some(first.message_id.clone()),
-            from: Some("mac-test".into()),
-            about_workspace: None,
+            ..message("mac-test", "linux-dev", AgentMessageKind::Result, "passed")
         },
     )
     .await
@@ -857,16 +735,7 @@ async fn empty_workspace_has_no_signals_and_cannot_send() {
         .unwrap();
     let ctx = SyncCtx::from_config(&api, &db, workspace.path(), &cfg).unwrap();
 
-    let empty = inbox(
-        &ctx,
-        AgentInboxQuery {
-            recipient: "mac-test".into(),
-            after: None,
-            limit: 50,
-        },
-    )
-    .await
-    .unwrap();
+    let empty = read_inbox(&ctx, "mac-test", None, 50).await;
     assert!(empty.messages.is_empty());
     assert!(empty.cursor.is_empty());
     assert!(!empty.cursor_reset);

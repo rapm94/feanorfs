@@ -46,12 +46,7 @@ pub(crate) async fn cleanup_materialization_directories(
         match fs::symlink_metadata(&current).await {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
+            Err(error) if crate::fs_util::is_absent(&error) => {
                 continue;
             }
             Err(error) => return Err(error.into()),

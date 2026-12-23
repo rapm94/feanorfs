@@ -437,7 +437,8 @@ pub fn classify_continuous_error(error: &anyhow::Error) -> ContinuousErrorClass 
 }
 
 /// Bounded, control-character-safe error detail for status output.
-fn bounded_detail(error: &anyhow::Error) -> String {
+#[doc(hidden)]
+pub fn bounded_detail(error: &anyhow::Error) -> String {
     let mut out = String::new();
     for character in format!("{error:#}").chars().take(1024) {
         if character.is_control() {
@@ -455,29 +456,14 @@ fn bounded_detail(error: &anyhow::Error) -> String {
 
 /// Lands an agent whose exact runner execution session is held by the caller.
 /// Uses `clean=false` and `propose=false` — automatic outbound reconciliation
-/// never removes the agent and never writes `.proposed` merge artifacts.
+/// never removes the agent and never writes `.proposed` merge artifacts. With
+/// a scope, only paths it covers are published; everything else stays local
+/// and unlanded.
 pub async fn land_agent_guarded(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
-    session: &RunnerExecutionSession<'_>,
-) -> Result<AgentLandResult> {
-    land_agent_guarded_scoped(base, db, api, _workspace_id, name, _password, session, None).await
-}
-
-/// Scope-guarded variant of [`land_agent_guarded`]: only paths covered by the
-/// accepted scope are published; everything else stays local and unlanded.
-#[allow(clippy::too_many_arguments)]
-pub async fn land_agent_guarded_scoped(
-    base: &Path,
-    db: &ClientDb,
-    api: &ApiClient,
-    _workspace_id: &str,
-    name: &str,
-    _password: Option<&str>,
     session: &RunnerExecutionSession<'_>,
     scope: Option<&feanorfs_common::WorkScope>,
 ) -> Result<AgentLandResult> {
@@ -489,41 +475,21 @@ pub async fn land_agent_guarded_scoped(
 }
 
 /// Lands an agent whose interactive continuous ownership is held by the
-/// caller (the `ContinuousOwnerLock` proves exclusivity).
+/// caller (the `ContinuousOwnerLock` proves exclusivity). With a scope, only
+/// paths it covers are published.
 pub async fn land_agent_continuous(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     owner: &ContinuousOwnerLock,
+    scope: Option<&feanorfs_common::WorkScope>,
 ) -> Result<AgentLandResult> {
     owner.ensure_matches(base, name)?;
     let guard = super::runner::RunnerOperationGuard::acquire_continuous_async(base, name).await?;
     let config = crate::local::load_config(base)?;
     let ctx = SyncCtx::from_config(api, db, base, &config)?;
-    super::land::land_agent_with_ctx(&ctx, name, false, false, &guard, None).await
-}
-
-/// Scope-guarded variant of [`land_agent_continuous`] for the interactive
-/// controller: only paths covered by the accepted scope are published.
-#[allow(clippy::too_many_arguments)]
-pub async fn land_agent_continuous_scoped(
-    base: &Path,
-    db: &ClientDb,
-    api: &ApiClient,
-    _workspace_id: &str,
-    name: &str,
-    _password: Option<&str>,
-    owner: &ContinuousOwnerLock,
-    scope: &feanorfs_common::WorkScope,
-) -> Result<AgentLandResult> {
-    owner.ensure_matches(base, name)?;
-    let guard = super::runner::RunnerOperationGuard::acquire_continuous_async(base, name).await?;
-    let config = crate::local::load_config(base)?;
-    let ctx = SyncCtx::from_config(api, db, base, &config)?;
-    super::land::land_agent_with_ctx(&ctx, name, false, false, &guard, Some(scope)).await
+    super::land::land_agent_with_ctx(&ctx, name, false, false, &guard, scope).await
 }
 
 /// Refreshes an agent whose interactive continuous ownership is held by the
@@ -532,9 +498,7 @@ pub async fn refresh_agent_continuous(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     owner: &ContinuousOwnerLock,
 ) -> Result<AgentRefreshResult> {
     owner.ensure_matches(base, name)?;
@@ -630,39 +594,13 @@ pub fn live_reconciliation_health(base: &Path) -> Result<LiveReconciliationHealt
 
 /// Lands an agent whose exact configured-runner ownership is carried by the
 /// caller's revalidated identity token. Uses `clean=false`, `propose=false`.
+/// With a scope, only paths it covers are published; everything else stays
+/// local and unlanded.
 pub async fn land_agent_runner_owned(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
-    ownership: &super::runner::RunnerOwnership,
-) -> Result<AgentLandResult> {
-    land_agent_runner_owned_scoped(
-        base,
-        db,
-        api,
-        _workspace_id,
-        name,
-        _password,
-        ownership,
-        None,
-    )
-    .await
-}
-
-/// Scope-guarded variant of [`land_agent_runner_owned`]: only paths covered
-/// by the accepted scope are published; everything else stays local and
-/// unlanded.
-#[allow(clippy::too_many_arguments)]
-pub async fn land_agent_runner_owned_scoped(
-    base: &Path,
-    db: &ClientDb,
-    api: &ApiClient,
-    _workspace_id: &str,
-    name: &str,
-    _password: Option<&str>,
     ownership: &super::runner::RunnerOwnership,
     scope: Option<&feanorfs_common::WorkScope>,
 ) -> Result<AgentLandResult> {
@@ -679,9 +617,7 @@ pub async fn refresh_agent_runner_owned(
     base: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    _workspace_id: &str,
     name: &str,
-    _password: Option<&str>,
     ownership: &super::runner::RunnerOwnership,
 ) -> Result<AgentRefreshResult> {
     ownership.verify(base, name)?;

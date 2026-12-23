@@ -16,7 +16,7 @@ pub use client::is_retryable_transport_error;
 #[cfg(test)]
 pub(crate) use client::{busy_retry_delay, check_server_version, connection_dropped};
 pub use transport::{api_failure_kind, hash_mismatch_error};
-pub(crate) use transport::{request_error_status, request_status_error};
+pub(crate) use transport::{ensure_authorized, request_error_status, request_status_error};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};

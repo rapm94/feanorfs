@@ -4,7 +4,7 @@ use crate::workspace_path::CanonicalWorkspacePath;
 use anyhow::{Context, Result};
 use feanorfs_common::tray_contract::{RecentWorkspaceEntry, RecentWorkspacesResult};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -46,15 +46,7 @@ fn open_store_lock_shared(path: &Path) -> Result<File> {
 
 fn try_open_store_lock_shared(path: &Path) -> Result<Option<File>> {
     let lock_path = path.with_extension("lock");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let lock = options
-        .open(&lock_path)
+    let lock = crate::fs_util::open_private_persistent(&lock_path)
         .with_context(|| format!("open recent-workspace lock {}", lock_path.display()))?;
     match fs2::FileExt::try_lock_shared(&lock) {
         Ok(()) => Ok(Some(lock)),
@@ -69,15 +61,7 @@ fn try_open_store_lock_shared(path: &Path) -> Result<Option<File>> {
 
 fn open_store_lock_with(path: &Path, shared: bool) -> Result<File> {
     let lock_path = path.with_extension("lock");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let lock = options
-        .open(&lock_path)
+    let lock = crate::fs_util::open_private_persistent(&lock_path)
         .with_context(|| format!("open recent-workspace lock {}", lock_path.display()))?;
     if shared {
         fs2::FileExt::lock_shared(&lock)
@@ -114,15 +98,7 @@ fn load_store(path: &Path) -> Result<RecentStore> {
 /// `MAX_RECENT_STATE_BYTES`.
 fn save_store(path: &Path, store: &RecentStore) -> Result<()> {
     let content = serde_json::to_string_pretty(store)?;
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = crate::fs_util::open_private(path)?;
     file.write_all(content.as_bytes())?;
     file.commit()?;
     Ok(())
@@ -529,7 +505,7 @@ mod tests {
         let path = directory.path().join("recent.json");
         let first_reader = open_store_lock_shared(&path).unwrap();
         let lock_path = path.with_extension("lock");
-        let second_reader = OpenOptions::new()
+        let second_reader = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&lock_path)
@@ -537,7 +513,7 @@ mod tests {
 
         assert!(fs2::FileExt::try_lock_shared(&second_reader).is_ok());
 
-        let writer = OpenOptions::new()
+        let writer = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&lock_path)

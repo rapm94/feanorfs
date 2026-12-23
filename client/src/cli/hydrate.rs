@@ -1,7 +1,5 @@
 use clap::Subcommand;
-use feanorfs_client::ApiClient;
-use feanorfs_client::ClientDb;
-use feanorfs_client::{commands, load_config, predictive};
+use feanorfs_client::{commands, predictive};
 use std::io::Write as _;
 use std::path::Path;
 
@@ -28,17 +26,8 @@ pub async fn run(current_dir: &Path, action: HydrateAction, json: bool) -> anyho
     }
 }
 
-async fn open(
-    current_dir: &Path,
-) -> anyhow::Result<(feanorfs_client::Config, ClientDb, ApiClient)> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
-    Ok((config, db, api))
-}
-
 async fn run_hydrate(current_dir: &Path, json: bool, path: Option<String>) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let result = commands::do_hydrate(
         &api,
         &db,
@@ -74,7 +63,7 @@ async fn run_hydrate(current_dir: &Path, json: bool, path: Option<String>) -> an
 }
 
 async fn run_cat(current_dir: &Path, json: bool, path: String) -> anyhow::Result<()> {
-    let (config, db, api) = open(current_dir).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let result = commands::do_cat(
         &api,
         &db,

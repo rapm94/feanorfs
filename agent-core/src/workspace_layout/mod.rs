@@ -18,12 +18,13 @@ pub(crate) use identity::{
 pub use migration::ensure_workspace_state;
 #[allow(unused_imports)]
 pub(crate) use migration::{ensure_workspace_state_in, unique_child};
+#[allow(unused_imports)]
+pub(crate) use paths::{
+    bounded_slots, find_workspace_state_in, legacy_workspace_state_path, private_dir,
+    retention_age, state_directory_exists, workspace_state_path_in, write_private,
+    MAX_WORKSPACE_STATE_SLOTS,
+};
 pub use paths::{
     find_workspace_state, global_state_root, maintain_workspace_state,
     workspace_has_preferred_state, workspace_is_configured, workspace_state_path,
-};
-#[allow(unused_imports)]
-pub(crate) use paths::{
-    find_workspace_state_in, legacy_workspace_state_path, private_dir, retention_age,
-    workspace_state_path_in, write_private, MAX_WORKSPACE_STATE_SLOTS,
 };

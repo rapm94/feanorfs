@@ -29,6 +29,36 @@ async fn open_auth(data: &tempfile::TempDir, token: &str) -> (Arc<LocalHub>, Api
     (hub, api)
 }
 
+/// Sends one anonymous `METHOD /path?query` request, optionally carrying a
+/// migration token.
+async fn request(
+    hub: &LocalHub,
+    target: &str,
+    body: Vec<u8>,
+    migration: Option<&str>,
+) -> axum::response::Response {
+    let (method, uri) = target.split_once(' ').unwrap();
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let method = Method::from_bytes(method.as_bytes()).unwrap();
+    hub.request(method, path, query, body, (None, migration))
+        .await
+        .expect("local hub request")
+}
+
+async fn begin_migration(hub: &LocalHub, token: Option<&str>) -> axum::response::Response {
+    let target = "POST /api/workspace/migration?workspace_id=ws";
+    request(hub, target, vec![], token).await
+}
+
+fn swap_body(expected: Option<&str>, new: &str) -> Vec<u8> {
+    serde_json::to_vec(&SwapHeadRequest {
+        workspace_id: "ws".into(),
+        expected: expected.map(Into::into),
+        new: new.into(),
+    })
+    .unwrap()
+}
+
 #[tokio::test]
 async fn auth_correct_token_allows_access() {
     let d = tempfile::tempdir().expect("dir");
@@ -93,17 +123,7 @@ async fn auth_cache_isolates_different_tokens() {
 async fn begin_migration_requires_header_token() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = begin_migration(&hub, None).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -111,17 +131,7 @@ async fn begin_migration_requires_header_token() {
 async fn begin_migration_rejects_invalid_token_format() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, Some("not-a-hash")),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = begin_migration(&hub, Some("not-a-hash")).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -130,29 +140,9 @@ async fn begin_migration_idempotent_same_token() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let token = mk_hash(b"mig");
-    let r1 = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, Some(&token)),
-            None,
-        )
-        .await
-        .expect("req");
+    let r1 = begin_migration(&hub, Some(&token)).await;
     assert_eq!(r1.status(), http::StatusCode::OK);
-    let r2 = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, Some(&token)),
-            None,
-        )
-        .await
-        .expect("req");
+    let r2 = begin_migration(&hub, Some(&token)).await;
     assert_eq!(r2.status(), http::StatusCode::OK);
 }
 
@@ -162,27 +152,8 @@ async fn begin_migration_blocks_conflicting_token() {
     let (hub, _) = open_anon(&d).await;
     let tok1 = mk_hash(b"tok1");
     let tok2 = mk_hash(b"tok2");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
-        vec![],
-        (None, Some(&tok1)),
-        None,
-    )
-    .await
-    .expect("req");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, Some(&tok2)),
-            None,
-        )
-        .await
-        .expect("req");
+    begin_migration(&hub, Some(&tok1)).await;
+    let r = begin_migration(&hub, Some(&tok2)).await;
     assert_eq!(r.status(), http::StatusCode::LOCKED);
 }
 
@@ -191,28 +162,18 @@ async fn fence_blocks_upload() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let token = mk_hash(b"fence");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
-        vec![],
-        (None, Some(&token)),
+    begin_migration(&hub, Some(&token)).await;
+    let h = mk_hash(b"data");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={h}&size=4&mtime=1&mode=0"
+        ),
+        b"data".to_vec(),
         None,
     )
-    .await
-    .expect("fence");
-    let h = mk_hash(b"data");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={h}&size=4&mtime=1&mode=0"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    .await;
     assert_eq!(r.status(), http::StatusCode::LOCKED);
 }
 
@@ -221,39 +182,26 @@ async fn fence_blocks_manifest() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let token = mk_hash(b"fence2");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
-        vec![],
-        (None, Some(&token)),
-        None,
-    )
-    .await
-    .expect("fence");
+    begin_migration(&hub, Some(&token)).await;
     let sid = mk_hash(b"snap");
     let h = mk_hash(b"data");
-    hub.request(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=ok.txt&hash={h}&size=4&mtime=1&mode=0"),
+    request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={h}&size=4&mtime=1&mode=0"
+        ),
         b"data".to_vec(),
-        (None, Some(&token)),
+        Some(&token),
+    )
+    .await;
+    let r = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={sid}"),
+        format!("{h}\n").into_bytes(),
         None,
     )
-    .await
-    .expect("upload");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={sid}"),
-            format!("{h}\n").into_bytes(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    .await;
     assert_eq!(r.status(), http::StatusCode::LOCKED);
 }
 
@@ -262,34 +210,10 @@ async fn fence_blocks_swap() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let token = mk_hash(b"fence3");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
-        vec![],
-        (None, Some(&token)),
-        None,
-    )
-    .await
-    .expect("fence");
+    begin_migration(&hub, Some(&token)).await;
     let sid = mk_hash(b"snap");
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: None,
-        new: sid,
-    })
-    .unwrap();
-    let r = hub
-        .request(
-            Method::PUT,
-            "/api/head",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("req");
+    let body = swap_body(None, &sid);
+    let r = request(&hub, "PUT /api/head", body, None).await;
     assert_eq!(r.status(), http::StatusCode::LOCKED);
 }
 
@@ -298,39 +222,16 @@ async fn fence_allows_read_only() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let token = mk_hash(b"fence4");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+    begin_migration(&hub, Some(&token)).await;
+    let r = request(&hub, "GET /api/head?workspace_id=ws", vec![], None).await;
+    assert_eq!(r.status(), http::StatusCode::OK);
+    let r = request(
+        &hub,
+        "GET /api/workspace/format?workspace_id=ws",
         vec![],
-        (None, Some(&token)),
         None,
     )
-    .await
-    .expect("fence");
-    let r = hub
-        .request(
-            Method::GET,
-            "/api/head",
-            "workspace_id=ws",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
-    assert_eq!(r.status(), http::StatusCode::OK);
-    let r = hub
-        .request(
-            Method::GET,
-            "/api/workspace/format",
-            "workspace_id=ws",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    .await;
     assert_eq!(r.status(), http::StatusCode::OK);
 }
 
@@ -350,32 +251,19 @@ async fn v3_workspace_rejects_legacy_sync() {
         .await
         .expect("man");
     api.swap_head("ws", None, &sid).await.expect("head");
-    hub.request(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+    request(
+        &hub,
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
-        (None, None),
         None,
     )
-    .await
-    .expect("stamp");
+    .await;
     let body = serde_json::to_vec(&feanorfs_common::SyncRequest {
         workspace_id: "ws".into(),
         files: vec![],
     })
     .unwrap();
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/sync/peek",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("req");
+    let r = request(&hub, "POST /api/sync/peek", body, None).await;
     assert_eq!(r.status(), http::StatusCode::UPGRADE_REQUIRED);
 }
 
@@ -384,19 +272,16 @@ async fn upload_rejects_unsafe_path_for_objects() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let h = mk_hash(b"data");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!(
-                "workspace_id=ws&path=../etc/passwd&hash={h}&size=4&mtime=1&mode=0&object=true"
-            ),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=../etc/passwd\
+             &hash={h}&size=4&mtime=1&mode=0&object=true"
+        ),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -405,19 +290,16 @@ async fn upload_rejects_deleted_object() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let h = mk_hash(b"data");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!(
-                "workspace_id=ws&path=ok.txt&hash={h}&size=0&mtime=1&deleted=true&object=true"
-            ),
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={h}&size=0&mtime=1&deleted=true&object=true"
+        ),
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -426,17 +308,16 @@ async fn upload_rejects_hash_mismatch() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let wrong = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={wrong}&size=4&mtime=1&mode=0"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={wrong}&size=4&mtime=1&mode=0"
+        ),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -445,27 +326,17 @@ async fn upload_hash_mismatch_leaves_no_blob() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let wrong = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    hub.request(
-        Method::POST,
-        "/api/upload",
-        &format!("workspace_id=ws&path=ok.txt&hash={wrong}&size=4&mtime=1&mode=0"),
+    request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={wrong}&size=4&mtime=1&mode=0"
+        ),
         b"data".to_vec(),
-        (None, None),
         None,
     )
-    .await
-    .expect("req");
-    let r = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{wrong}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    .await;
+    let r = request(&hub, &format!("GET /api/download/{wrong}"), vec![], None).await;
     assert_eq!(r.status(), http::StatusCode::NOT_FOUND);
 }
 
@@ -474,17 +345,13 @@ async fn upload_rejects_missing_numeric_params() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let h = mk_hash(b"data");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={h}"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!("POST /api/upload?workspace_id=ws&path=ok.txt&hash={h}"),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -493,17 +360,16 @@ async fn upload_computes_hash_for_empty_body() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let empty_hash = hash_bytes(b"");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=empty.txt&hash={empty_hash}&size=0&mtime=1&mode=0&object=true"),
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=empty.txt\
+             &hash={empty_hash}&size=0&mtime=1&mode=0&object=true"
+        ),
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::OK);
 }
 
@@ -511,17 +377,7 @@ async fn upload_computes_hash_for_empty_body() {
 async fn download_invalid_hash_returns_400() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::GET,
-            "/api/download/not-hex",
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(&hub, "GET /api/download/not-hex", vec![], None).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -530,17 +386,7 @@ async fn download_missing_blob_returns_404() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let hash = mk_hash(b"x");
-    let r = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{hash}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(&hub, &format!("GET /api/download/{hash}"), vec![], None).await;
     assert_eq!(r.status(), http::StatusCode::NOT_FOUND);
 }
 
@@ -548,10 +394,7 @@ async fn download_missing_blob_returns_404() {
 async fn get_head_missing_workspace_id_returns_400() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(Method::GET, "/api/head", "", vec![], (None, None), None)
-        .await
-        .expect("req");
+    let r = request(&hub, "GET /api/head", vec![], None).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -559,23 +402,8 @@ async fn get_head_missing_workspace_id_returns_400() {
 async fn head_cas_rejects_invalid_ids() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: None,
-        new: "bad".into(),
-    })
-    .unwrap();
-    let r = hub
-        .request(
-            Method::PUT,
-            "/api/head",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("req");
+    let body = swap_body(None, "bad");
+    let r = request(&hub, "PUT /api/head", body, None).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -584,23 +412,8 @@ async fn head_cas_requires_manifest() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let sid = mk_hash(b"snap");
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: None,
-        new: sid,
-    })
-    .unwrap();
-    let r = hub
-        .request(
-            Method::PUT,
-            "/api/head",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("req");
+    let body = swap_body(None, &sid);
+    let r = request(&hub, "PUT /api/head", body, None).await;
     assert_eq!(r.status(), http::StatusCode::PRECONDITION_FAILED);
 }
 
@@ -621,23 +434,8 @@ async fn missing_manifest_precedes_stale_expected_head() {
 
     let missing = mk_hash(b"missing");
     let stale = mk_hash(b"stale");
-    let body = serde_json::to_vec(&SwapHeadRequest {
-        workspace_id: "ws".into(),
-        expected: Some(stale),
-        new: missing,
-    })
-    .unwrap();
-    let response = hub
-        .request(
-            Method::PUT,
-            "/api/head",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("stale head request");
+    let body = swap_body(Some(&stale), &missing);
+    let response = request(&hub, "PUT /api/head", body, None).await;
     assert_eq!(response.status(), http::StatusCode::PRECONDITION_FAILED);
 }
 
@@ -673,17 +471,13 @@ async fn head_cas_success_and_conflict_json() {
 async fn manifest_rejects_invalid_snapshot_id() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            "workspace_id=ws&snapshot_id=bad",
-            b"hash\n".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        "POST /api/manifest?workspace_id=ws&snapshot_id=bad",
+        b"hash\n".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -692,17 +486,13 @@ async fn manifest_rejects_invalid_line_hash() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let sid = mk_hash(b"snap");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={sid}"),
-            format!("{sid}\nnot-a-hash\n").into_bytes(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={sid}"),
+        format!("{sid}\nnot-a-hash\n").into_bytes(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -712,17 +502,13 @@ async fn manifest_rejects_missing_blob() {
     let (hub, _) = open_anon(&d).await;
     let sid = mk_hash(b"snap");
     let missing = mk_hash(b"missing");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={sid}"),
-            format!("{sid}\n{missing}\n").into_bytes(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={sid}"),
+        format!("{sid}\n{missing}\n").into_bytes(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::PRECONDITION_FAILED);
 }
 
@@ -731,17 +517,13 @@ async fn manifest_rejects_empty_body() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let sid = mk_hash(b"snap");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={sid}"),
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={sid}"),
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -761,30 +543,22 @@ async fn manifest_is_canonical_and_immutable() {
         .await
         .expect("initial manifest");
 
-    let retry = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={root}"),
-            format!("{root}\n{child}\n{child}\n").into_bytes(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("same manifest retry");
+    let retry = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={root}"),
+        format!("{root}\n{child}\n{child}\n").into_bytes(),
+        None,
+    )
+    .await;
     assert_eq!(retry.status(), http::StatusCode::OK);
 
-    let shrink = hub
-        .request(
-            Method::POST,
-            "/api/manifest",
-            &format!("workspace_id=ws&snapshot_id={root}"),
-            format!("{root}\n").into_bytes(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("shrunk manifest retry");
+    let shrink = request(
+        &hub,
+        &format!("POST /api/manifest?workspace_id=ws&snapshot_id={root}"),
+        format!("{root}\n").into_bytes(),
+        None,
+    )
+    .await;
     assert_eq!(shrink.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -792,17 +566,13 @@ async fn manifest_is_canonical_and_immutable() {
 async fn format_stamp_rejects_non_3() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/format",
-            "workspace_id=ws&format_version=2",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        "POST /api/workspace/format?workspace_id=ws&format_version=2",
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -810,17 +580,13 @@ async fn format_stamp_rejects_non_3() {
 async fn format_stamp_requires_manifested_head() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/format",
-            "workspace_id=ws&format_version=3",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -855,55 +621,23 @@ async fn format_stamp_clears_files_and_fence_atomically() {
     .await
     .expect("flat");
     let token = mk_hash(b"fence");
-    hub.request(
-        Method::POST,
-        "/api/workspace/migration",
-        "workspace_id=ws",
+    begin_migration(&hub, Some(&token)).await;
+    request(
+        &hub,
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
-        (None, Some(&token)),
-        None,
+        Some(&token),
     )
-    .await
-    .expect("fence");
-    hub.request(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
-        vec![],
-        (None, Some(&token)),
-        None,
-    )
-    .await
-    .expect("stamp");
+    .await;
     let body = serde_json::to_vec(&feanorfs_common::SyncRequest {
         workspace_id: "ws".into(),
         files: vec![],
     })
     .unwrap();
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/sync/peek",
-            "",
-            body,
-            (None, None),
-            Some("application/json"),
-        )
-        .await
-        .expect("req");
+    let r = request(&hub, "POST /api/sync/peek", body, None).await;
     assert_eq!(r.status(), http::StatusCode::UPGRADE_REQUIRED);
     let new_tok = mk_hash(b"after");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/workspace/migration",
-            "workspace_id=ws",
-            vec![],
-            (None, Some(&new_tok)),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = begin_migration(&hub, Some(&new_tok)).await;
     assert_eq!(r.status(), http::StatusCode::OK);
 }
 
@@ -932,17 +666,7 @@ async fn workspace_list_excludes_manifest_only() {
 async fn get_format_missing_workspace_id_returns_400() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
-    let r = hub
-        .request(
-            Method::GET,
-            "/api/workspace/format",
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(&hub, "GET /api/workspace/format", vec![], None).await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
 }
 
@@ -951,17 +675,13 @@ async fn body_over_100mb_returns_413() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let big = vec![0u8; 101 * 1024 * 1024];
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            "workspace_id=ws&path=x&hash=aaaa&size=0&mtime=0&mode=0",
-            big,
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        "POST /api/upload?workspace_id=ws&path=x&hash=aaaa&size=0&mtime=0&mode=0",
+        big,
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
 }
 
@@ -1011,41 +731,33 @@ async fn v3_flat_upload_rejected_before_blob_write() {
         .await
         .expect("man");
     api.swap_head("ws", None, &sid).await.expect("head");
-    hub.request(
-        Method::POST,
-        "/api/workspace/format",
-        "workspace_id=ws&format_version=3",
+    request(
+        &hub,
+        "POST /api/workspace/format?workspace_id=ws&format_version=3",
         vec![],
-        (None, None),
         None,
     )
-    .await
-    .expect("stamp");
+    .await;
 
     let flat_hash = mk_hash(b"flat");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={flat_hash}&size=4&mtime=1&mode=0"),
-            b"flat".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={flat_hash}&size=4&mtime=1&mode=0"
+        ),
+        b"flat".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::UPGRADE_REQUIRED);
-    let dl = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{flat_hash}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("dl");
+    let dl = request(
+        &hub,
+        &format!("GET /api/download/{flat_hash}"),
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(dl.status(), http::StatusCode::NOT_FOUND);
 }
 
@@ -1054,29 +766,15 @@ async fn malformed_upload_params_leave_no_blob() {
     let d = tempfile::tempdir().expect("dir");
     let (hub, _) = open_anon(&d).await;
     let h = mk_hash(b"data");
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={h}"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        &format!("POST /api/upload?workspace_id=ws&path=ok.txt&hash={h}"),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::BAD_REQUEST);
-    let dl = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{h}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("dl");
+    let dl = request(&hub, &format!("GET /api/download/{h}"), vec![], None).await;
     assert_eq!(dl.status(), http::StatusCode::NOT_FOUND);
 }
 
@@ -1096,17 +794,13 @@ async fn new_workspace_format_defaults_to_2() {
         .await
         .expect("man");
 
-    let r = hub
-        .request(
-            Method::GET,
-            "/api/workspace/format",
-            "workspace_id=ws",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("req");
+    let r = request(
+        &hub,
+        "GET /api/workspace/format?workspace_id=ws",
+        vec![],
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::OK);
     let body = axum::body::to_bytes(r.into_body(), 1024 * 1024)
         .await
@@ -1121,54 +815,32 @@ async fn reupload_keeps_referenced_blob() {
     let (hub, _) = open_anon(&d).await;
     let h = mk_hash(b"data");
 
-    let r = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={h}&size=4&mtime=1&mode=0"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("upload");
+    let r = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={h}&size=4&mtime=1&mode=0"
+        ),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r.status(), http::StatusCode::OK);
-    let dl = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{h}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("dl");
+    let dl = request(&hub, &format!("GET /api/download/{h}"), vec![], None).await;
     assert_eq!(dl.status(), http::StatusCode::OK);
 
-    let r2 = hub
-        .request(
-            Method::POST,
-            "/api/upload",
-            &format!("workspace_id=ws&path=ok.txt&hash={h}&size=4&mtime=2&mode=0"),
-            b"data".to_vec(),
-            (None, None),
-            None,
-        )
-        .await
-        .expect("re-upload");
+    let r2 = request(
+        &hub,
+        &format!(
+            "POST /api/upload?workspace_id=ws&path=ok.txt\
+             &hash={h}&size=4&mtime=2&mode=0"
+        ),
+        b"data".to_vec(),
+        None,
+    )
+    .await;
     assert_eq!(r2.status(), http::StatusCode::OK);
-    let dl2 = hub
-        .request(
-            Method::GET,
-            &format!("/api/download/{h}"),
-            "",
-            vec![],
-            (None, None),
-            None,
-        )
-        .await
-        .expect("dl");
+    let dl2 = request(&hub, &format!("GET /api/download/{h}"), vec![], None).await;
     assert_eq!(dl2.status(), http::StatusCode::OK);
 }
 

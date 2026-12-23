@@ -3,8 +3,8 @@ use clap::Subcommand;
 use feanorfs_client::{
     build_conflict_show,
     conflict_artifacts::{is_binary_content, resolve_artifact, ArtifactRole},
-    conflicts, invalidate_agent_cache, invalidate_worker_status, load_config, ClientDb,
-    ConflictKeepResult, ConflictRecord, ConflictResolution, ResolveKeep, SyncCtx,
+    conflicts, invalidate_agent_cache, invalidate_worker_status, ClientDb, ConflictKeepResult,
+    ConflictRecord, ConflictResolution, ResolveKeep, SyncCtx,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,9 +100,7 @@ fn parse_keep_flags(
 }
 
 pub async fn run(current_dir: &Path, action: ConflictsAction, json: bool) -> anyhow::Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let ctx = SyncCtx::from_config(&api, &db, current_dir, &config)?;
     match action {
         ConflictsAction::List => {

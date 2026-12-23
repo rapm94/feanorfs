@@ -1,11 +1,9 @@
 use super::util::{output_json, terminal_line};
-use feanorfs_client::{load_config, SyncCtx};
+use feanorfs_client::SyncCtx;
 use std::path::Path;
 
 pub async fn log(current_dir: &Path, limit: usize, json: bool) -> anyhow::Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let ctx = SyncCtx::from_config(&api, &db, current_dir, &config)?;
     let result = feanorfs_agent_core::history::log(&ctx, limit).await?;
     if json {
@@ -50,9 +48,7 @@ pub async fn log(current_dir: &Path, limit: usize, json: bool) -> anyhow::Result
 }
 
 pub async fn undo(current_dir: &Path, snapshot_id: &str, json: bool) -> anyhow::Result<()> {
-    let config = load_config(current_dir)?;
-    let db = crate::open_client_db(current_dir).await?;
-    let api = crate::open_api_client(current_dir, &config).await?;
+    let (config, db, api) = crate::open_workspace(current_dir).await?;
     let ctx = SyncCtx::from_config(&api, &db, current_dir, &config)?;
     let result = feanorfs_agent_core::history::undo(&ctx, snapshot_id).await?;
     if json {

@@ -8,15 +8,19 @@
 //! policy values and its own frame-count vs byte/idle semantics; this module
 //! only parameterizes the shared machinery.
 
-use axum::extract::ws::{Message, WebSocket};
-use axum::http::HeaderMap;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use futures_util::{SinkExt as _, StreamExt as _};
 use std::collections::{hash_map::Entry, HashMap};
-use std::net::Ipv6Addr;
+use std::future::Future;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
 /// True when `value` is exactly `expected_len` lowercase ASCII hex digits.
 ///
@@ -101,6 +105,72 @@ impl Drop for SourcePermit {
                 entry.remove();
             }
         }
+    }
+}
+
+/// One relay socket holding its global and per-source permits until dropped.
+pub(crate) struct AdmittedSocket {
+    pub socket: WebSocket,
+    _permit: OwnedSemaphorePermit,
+    _source: SourcePermit,
+}
+
+/// Bounds one relay endpoint's live sockets, globally and per source address,
+/// and the frame size every admitted socket may use.
+#[derive(Clone)]
+pub(crate) struct RelayAdmission {
+    pub(super) connections: Arc<Semaphore>,
+    sources: SourceLimiter,
+    max_per_source: usize,
+    max_frame_bytes: usize,
+}
+
+impl RelayAdmission {
+    pub(crate) fn new(
+        max_connections: usize,
+        max_per_source: usize,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            connections: Arc::new(Semaphore::new(max_connections)),
+            sources: SourceLimiter::default(),
+            max_per_source,
+            max_frame_bytes,
+        }
+    }
+
+    /// Upgrades the request and runs `serve` on the admitted socket, or
+    /// refuses it before the upgrade when either bound is reached.
+    pub(crate) fn upgrade<F>(
+        &self,
+        connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+        headers: &HeaderMap,
+        upgrade: WebSocketUpgrade,
+        serve: impl FnOnce(AdmittedSocket) -> F + Send + 'static,
+    ) -> Response
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let source = relay_source(connect.map(|Extension(ConnectInfo(addr))| addr), headers);
+        let Some(source_permit) = self.sources.try_acquire(source, self.max_per_source) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        upgrade
+            .max_frame_size(self.max_frame_bytes)
+            .max_message_size(self.max_frame_bytes)
+            .write_buffer_size(self.max_frame_bytes)
+            .max_write_buffer_size(self.max_frame_bytes * 4)
+            .on_upgrade(move |socket| {
+                serve(AdmittedSocket {
+                    socket,
+                    _permit: permit,
+                    _source: source_permit,
+                })
+            })
+            .into_response()
     }
 }
 

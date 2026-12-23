@@ -2,13 +2,12 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{
-    check_agent, do_pull_only, do_push_only, do_status, do_sync, land_agent, spawn_agent,
-};
+use feanorfs_client::{check_agent, do_pull_only, do_push_only, do_sync, land_agent, spawn_agent};
 
 use support::{
-    agent_path, read_workspace_file, spawn_test_client, spawn_test_client_with_server,
-    spawn_test_server, state_path, write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
+    agent_path, pause_sync_at, pull, push, read_workspace_file, resume_sync, spawn,
+    spawn_test_client, spawn_test_client_with_server, spawn_test_server, state_path, status, sync,
+    try_sync, wait_for_paused_sync, write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
 };
 
 #[tokio::test]
@@ -59,15 +58,7 @@ async fn push_uploads_new_file_to_server() {
 
     write_workspace_file(base, "hello.txt", b"hello world").await;
 
-    let result = do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let result = push(&server.api, &client.db, base).await;
 
     assert_eq!(result.uploads, 1);
     assert_eq!(result.deletes, 0);
@@ -80,27 +71,10 @@ async fn pull_downloads_file_pushed_by_another_client() {
 
     let uploader = spawn_test_client().await;
     write_workspace_file(uploader.workspace.path(), "shared.txt", b"shared payload").await;
-    let pushed = do_push_only(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let pushed = push(&server.api, &uploader.db, uploader.workspace.path()).await;
     assert_eq!(pushed.uploads, 1);
     let downloader = spawn_test_client().await;
-    let result = do_pull_only(
-        &server.api,
-        &downloader.db,
-        downloader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let result = pull(&server.api, &downloader.db, downloader.workspace.path()).await;
 
     assert_eq!(result.downloads, 1);
     assert_eq!(
@@ -118,15 +92,7 @@ async fn format_v3_pull_with_local_only_file_does_not_publish_it() {
     uploader_config.format_version = 3;
     feanorfs_client::save_config(uploader.workspace.path(), &uploader_config).unwrap();
     write_workspace_file(uploader.workspace.path(), "remote-only.txt", b"remote").await;
-    do_push_only(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &uploader.db, uploader.workspace.path()).await;
     let head_before = server.api.get_head(WORKSPACE_ID).await.unwrap();
 
     let downloader = spawn_test_client_with_server(&server).await;
@@ -135,16 +101,7 @@ async fn format_v3_pull_with_local_only_file_does_not_publish_it() {
     feanorfs_client::save_config(downloader.workspace.path(), &downloader_config).unwrap();
     write_workspace_file(downloader.workspace.path(), "local-only.txt", b"local").await;
 
-    let pulled = do_pull_only(
-        &server.api,
-        &downloader.db,
-        downloader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let pulled = pull(&server.api, &downloader.db, downloader.workspace.path()).await;
 
     assert_eq!(pulled.downloads, 1);
     assert_eq!(
@@ -168,44 +125,17 @@ async fn pull_does_not_advance_base_for_pending_local_edit() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "directional.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
 
     write_workspace_file(base, "directional.txt", b"local edit after pull").await;
-    let pulled = do_pull_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let pulled = pull(&server.api, &client.db, base).await;
     assert_eq!(pulled.downloads, 0);
     assert_eq!(
         read_workspace_file(base, "directional.txt").await,
         b"local edit after pull"
     );
 
-    let synced = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced = sync(&server.api, &client.db, base).await;
     assert_eq!(synced.uploads, 1);
     assert_eq!(synced.downloads, 0);
     assert_eq!(
@@ -221,29 +151,11 @@ async fn agreed_delete_snapshot_absence_and_remote_recreation_downloads() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "recreated.txt", b"original").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     tokio::fs::remove_file(base.join("recreated.txt"))
         .await
         .unwrap();
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
 
     let ctx = feanorfs_client::SyncCtx::new(
         &server.api,
@@ -265,26 +177,9 @@ async fn agreed_delete_snapshot_absence_and_remote_recreation_downloads() {
         b"remote recreation",
     )
     .await;
-    do_push_only(
-        &server.api,
-        &recreator.db,
-        recreator.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &recreator.db, recreator.workspace.path()).await;
 
-    let synced = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced = sync(&server.api, &client.db, base).await;
     assert_eq!(synced.downloads, 1);
     assert_eq!(
         read_workspace_file(base, "recreated.txt").await,
@@ -300,66 +195,32 @@ async fn push_leaves_remote_only_edit_pending() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "remote-edit.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
+    sync(&server.api, &client.db, base).await;
+    sync(
         &server.api,
         &remote_editor.db,
         remote_editor.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
     )
-    .await
-    .unwrap();
+    .await;
     write_workspace_file(
         remote_editor.workspace.path(),
         "remote-edit.txt",
         b"remote edit",
     )
     .await;
-    do_sync(
+    sync(
         &server.api,
         &remote_editor.db,
         remote_editor.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
     )
-    .await
-    .unwrap();
+    .await;
 
-    let pushed = do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let pushed = push(&server.api, &client.db, base).await;
     assert_eq!(pushed.uploads, 0);
     assert!(pushed.remote_updates_available);
     assert_eq!(read_workspace_file(base, "remote-edit.txt").await, b"base");
 
-    let synced = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced = sync(&server.api, &client.db, base).await;
     assert_eq!(synced.downloads, 1);
     assert_eq!(
         read_workspace_file(base, "remote-edit.txt").await,
@@ -374,26 +235,9 @@ async fn sync_is_idempotent_after_upload() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "note.txt", b"sync me").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, base).await;
 
-    let result = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let result = sync(&server.api, &client.db, base).await;
 
     assert_eq!(result.uploads, 0);
     assert_eq!(result.downloads, 0);
@@ -411,31 +255,13 @@ async fn bulk_touch_sync_advances_local_ref_once_and_idle_writes_zero_objects() 
     for index in 0..20 {
         write_workspace_file(base, &format!("bulk/{index}.txt"), b"before").await;
     }
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     let first_ref = std::fs::read_to_string(state_path(base).join("refs/workspace")).unwrap();
     for index in 0..20 {
         write_workspace_file(base, &format!("bulk/{index}.txt"), b"after").await;
     }
 
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     let second_ref = std::fs::read_to_string(state_path(base).join("refs/workspace")).unwrap();
     assert_ne!(second_ref, first_ref);
     let ctx = SyncCtx::new(
@@ -455,16 +281,7 @@ async fn bulk_touch_sync_advances_local_ref_once_and_idle_writes_zero_objects() 
         .unwrap()
         .count();
 
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     assert_eq!(
         std::fs::read_to_string(state_path(base).join("refs/workspace")).unwrap(),
         second_ref
@@ -483,34 +300,14 @@ async fn agent_greenfield_spawn_land_new_file() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
 
-    let copied = spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "green",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let copied = spawn(&server.api, &main.db, base, "green").await;
     assert_eq!(copied, 0);
 
     write_workspace_file(&agent_path(base, "green"), "task.txt", b"new work").await;
 
-    let land = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "green",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let land = land_agent(base, &main.db, &server.api, "green", false, false)
+        .await
+        .unwrap();
 
     assert!(
         land.landed.iter().any(|p| p.path == "task.txt"),
@@ -533,41 +330,14 @@ async fn agent_spawn_no_sync_is_local_and_uses_last_synced_base() {
 
     let base = main.workspace.path();
     write_workspace_file(base, "base.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
     let last_synced = tokio::fs::read_to_string(state_path(base).join("refs/last-synced"))
         .await
         .unwrap();
 
     write_workspace_file(remote.workspace.path(), "remote.txt", b"remote advance").await;
-    do_sync(
-        &server.api,
-        &remote.db,
-        remote.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
     let remote_head = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
     assert_ne!(last_synced, remote_head);
 
@@ -600,16 +370,9 @@ async fn agent_spawn_no_sync_is_local_and_uses_last_synced_base() {
         "the agent base must remain the local last-synced snapshot"
     );
 
-    let check = check_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "no-sync-local",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let check = check_agent(base, &main.db, &server.api, "no-sync-local")
+        .await
+        .unwrap();
     assert!(
         check.our_changes.is_empty(),
         "an untouched no-sync agent must not look locally edited"
@@ -629,16 +392,7 @@ async fn agent_spawn_no_sync_missing_local_object_never_calls_api() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "base.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
     let last_synced = tokio::fs::read_to_string(state_path(base).join("refs/last-synced"))
         .await
@@ -690,16 +444,7 @@ async fn agent_spawn_no_sync_rejects_mode_only_divergence() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     let file = write_workspace_file(base, "mode.txt", b"same bytes").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
     let mut permissions = std::fs::metadata(&file).unwrap().permissions();
     permissions.set_mode(permissions.mode() | 0o111);
@@ -726,16 +471,7 @@ async fn agent_spawn_no_sync_rejects_last_only_missing_path() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "missing.txt", b"last agreed").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
     tokio::fs::remove_file(base.join("missing.txt"))
         .await
@@ -765,41 +501,14 @@ async fn agent_spawn_replace_resets_equal_metadata_runtime_cache() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "task.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "replace-cache",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "replace-cache").await;
     let agent = agent_path(base, "replace-cache");
     let agent_file = write_workspace_file(&agent, "task.txt", b"next").await;
-    let seeded = check_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "replace-cache",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let seeded = check_agent(base, &main.db, &server.api, "replace-cache")
+        .await
+        .unwrap();
     assert!(seeded
         .our_changes
         .iter()
@@ -833,16 +542,9 @@ async fn agent_spawn_replace_resets_equal_metadata_runtime_cache() {
         .unwrap()
         .set_modified(cached_mtime)
         .unwrap();
-    let checked = check_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "replace-cache",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let checked = check_agent(base, &main.db, &server.api, "replace-cache")
+        .await
+        .unwrap();
     let edit = checked
         .our_changes
         .iter()
@@ -858,28 +560,8 @@ async fn agent_spawn_replace_rotates_stale_state_when_worktree_is_missing() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "task.txt", b"original").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "stale-root",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "stale-root").await;
 
     let state = state_path(base).join("agents/stale-root/state");
     let old_base_ref = tokio::fs::read(state.join("base-snapshot")).await.unwrap();
@@ -930,28 +612,8 @@ async fn agent_land_retry_converges_after_content_reached_server() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "retry.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "retry",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "retry").await;
 
     let agent_base = agent_path(base, "retry");
     let content = b"agent result";
@@ -988,33 +650,15 @@ async fn agent_land_retry_converges_after_content_reached_server() {
         .await
         .unwrap();
 
-    let first_retry = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "retry",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let first_retry = land_agent(base, &main.db, &server.api, "retry", false, false)
+        .await
+        .unwrap();
     assert!(first_retry.conflicts.is_empty());
     assert_eq!(read_workspace_file(base, "retry.txt").await, content);
 
-    let second_retry = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "retry",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let second_retry = land_agent(base, &main.db, &server.api, "retry", false, false)
+        .await
+        .unwrap();
     assert!(second_retry.conflicts.is_empty());
     assert!(
         second_retry.landed.is_empty(),
@@ -1034,28 +678,8 @@ async fn agent_land_converges_after_each_commit_boundary_failure() {
         let base = main.workspace.path();
         let name = format!("crash-{index}");
         write_workspace_file(base, "recover.txt", b"base").await;
-        do_sync(
-            &server.api,
-            &main.db,
-            base,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-        .unwrap();
-        spawn_agent(
-            base,
-            &main.db,
-            &server.api,
-            WORKSPACE_ID,
-            &name,
-            Some(TEST_PASSWORD),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        sync(&server.api, &main.db, base).await;
+        spawn(&server.api, &main.db, base, &name).await;
         write_workspace_file(&agent_path(base, &name), "recover.txt", b"agent result").await;
         tokio::fs::write(
             state_path(base).join(format!("test-land-failpoint-{name}")),
@@ -1064,34 +688,18 @@ async fn agent_land_converges_after_each_commit_boundary_failure() {
         .await
         .unwrap();
 
-        let error = land_agent(
-            base,
-            &main.db,
-            &server.api,
-            WORKSPACE_ID,
-            &name,
-            Some(TEST_PASSWORD),
-            false,
-            false,
-        )
-        .await
-        .unwrap_err();
+        let error = land_agent(base, &main.db, &server.api, &name, false, false)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("injected agent land failure"));
 
         if point == "after-cas" {
             write_workspace_file(base, "recover.txt", b"post-commit user edit").await;
-            let recovered = land_agent(
-                base,
-                &main.db,
-                &server.api,
-                WORKSPACE_ID,
-                &name,
-                Some(TEST_PASSWORD),
-                false,
-                false,
-            )
-            .await
-            .expect("committed-land recovery should divert rather than overwrite the later edit");
+            let recovered = land_agent(base, &main.db, &server.api, &name, false, false)
+                .await
+                .expect(
+                    "committed-land recovery should divert rather than overwrite the later edit",
+                );
             assert!(recovered.conflicts.is_empty());
             assert!(recovered
                 .landed
@@ -1116,18 +724,9 @@ async fn agent_land_converges_after_each_commit_boundary_failure() {
             continue;
         }
 
-        let result = land_agent(
-            base,
-            &main.db,
-            &server.api,
-            WORKSPACE_ID,
-            &name,
-            Some(TEST_PASSWORD),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        let result = land_agent(base, &main.db, &server.api, &name, false, false)
+            .await
+            .unwrap();
         assert!(result.conflicts.is_empty());
         assert_eq!(
             read_workspace_file(base, "recover.txt").await,
@@ -1170,50 +769,10 @@ async fn concurrent_disjoint_agent_lands_recompute_after_head_race() {
     let first = spawn_test_client_with_server(&server).await;
     let second = spawn_test_client_with_server(&server).await;
     write_workspace_file(first.workspace.path(), "base.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        first.workspace.path(),
-        &first.db,
-        &server.api,
-        WORKSPACE_ID,
-        "first",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        second.workspace.path(),
-        &second.db,
-        &server.api,
-        WORKSPACE_ID,
-        "second",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
+    spawn(&server.api, &first.db, first.workspace.path(), "first").await;
+    spawn(&server.api, &second.db, second.workspace.path(), "second").await;
     write_workspace_file(
         &agent_path(first.workspace.path(), "first"),
         "first.txt",
@@ -1232,21 +791,17 @@ async fn concurrent_disjoint_agent_lands_recompute_after_head_race() {
             first.workspace.path(),
             &first.db,
             &server.api,
-            WORKSPACE_ID,
             "first",
-            Some(TEST_PASSWORD),
             false,
-            false,
+            false
         ),
         land_agent(
             second.workspace.path(),
             &second.db,
             &server.api,
-            WORKSPACE_ID,
             "second",
-            Some(TEST_PASSWORD),
             false,
-            false,
+            false
         )
     );
     first_result.unwrap();
@@ -1275,49 +830,18 @@ async fn agent_refresh_replace_retains_pre_operation_snapshot_parent() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "replace.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "replace",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "replace").await;
     let agent = agent_path(base, "replace");
     write_workspace_file(&agent, "replace.txt", b"agent draft").await;
     write_workspace_file(base, "replace.txt", b"current head").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
     feanorfs_client::refresh_agent_with_options(
         base,
         &main.db,
         &server.api,
-        WORKSPACE_ID,
         "replace",
-        Some(TEST_PASSWORD),
         feanorfs_client::RefreshOptions { replace: true },
     )
     .await
@@ -1356,16 +880,7 @@ async fn clock_skew_uses_hash_direction_and_warns_for_one_path_rollback() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "clock.txt", b"agreed").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     let ctx = feanorfs_client::SyncCtx::new(
         &server.api,
         &client.db,
@@ -1399,28 +914,12 @@ async fn clock_skew_uses_hash_direction_and_warns_for_one_path_rollback() {
         .await
         .unwrap();
 
-    let status = do_status(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status.download_required.len(), 1);
-    assert_eq!(status.download_required[0].path, "clock.txt");
-    assert!(status.server_rollback_warning.is_some());
+    let before = status(&server.api, &client.db, base).await;
+    assert_eq!(before.download_required.len(), 1);
+    assert_eq!(before.download_required[0].path, "clock.txt");
+    assert!(before.server_rollback_warning.is_some());
 
-    let pushed = do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let pushed = push(&server.api, &client.db, base).await;
     assert_eq!(
         pushed.uploads, 1,
         "push must restore the regressed server path"
@@ -1431,30 +930,13 @@ async fn clock_skew_uses_hash_direction_and_warns_for_one_path_rollback() {
     );
     assert_eq!(read_workspace_file(base, "clock.txt").await, b"agreed");
 
-    let status_after_push = do_status(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let status_after_push = status(&server.api, &client.db, base).await;
     assert!(
         status_after_push.server_rollback_warning.is_none(),
         "rollback warning must clear after push restores agreed bytes"
     );
 
-    let synced = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced = sync(&server.api, &client.db, base).await;
     assert_eq!(
         synced.downloads, 0,
         "full sync after rollback restore must be idle"
@@ -1471,16 +953,7 @@ async fn local_edit_with_skewed_clock_uploads_based_on_hash_not_mtime() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "skew.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
 
     let new_content = b"true local edit under clock skew";
     write_workspace_file(base, "skew.txt", new_content).await;
@@ -1494,16 +967,7 @@ async fn local_edit_with_skewed_clock_uploads_based_on_hash_not_mtime() {
         .set_modified(past)
         .unwrap();
 
-    let synced = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced = sync(&server.api, &client.db, base).await;
     assert_eq!(
         synced.uploads, 1,
         "local edit must upload even when mtime is lower than server"
@@ -1511,16 +975,7 @@ async fn local_edit_with_skewed_clock_uploads_based_on_hash_not_mtime() {
     assert_eq!(synced.downloads, 0);
     assert_eq!(read_workspace_file(base, "skew.txt").await, new_content);
 
-    let synced2 = do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    let synced2 = sync(&server.api, &client.db, base).await;
     assert_eq!(synced2.uploads, 0);
     assert_eq!(synced2.downloads, 0);
 }
@@ -1537,62 +992,24 @@ async fn in_flight_sync_never_adopts_and_overwrites_a_newer_head() {
     }
 
     write_workspace_file(client_b.workspace.path(), "remote.txt", b"remote").await;
-    do_sync(
-        &server.api,
-        &client_b.db,
-        client_b.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, client_b.workspace.path()).await;
     write_workspace_file(client_a.workspace.path(), "local.txt", b"local").await;
 
     let client_a_path = client_a.workspace.path().to_path_buf();
     let client_a_state = state_path(&client_a_path);
-    tokio::fs::write(client_a_state.join("test-sync-pause"), b"after-negotiate")
-        .await
-        .unwrap();
+    pause_sync_at(&client_a_state, "after-negotiate").await;
     let server_url = server.url.clone();
     let sync_a = tokio::spawn(async move {
         let api = feanorfs_client::ApiClient::new(&server_url, None);
-        do_sync(
-            &api,
-            &client_a.db,
-            client_a.workspace.path(),
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
+        try_sync(&api, &client_a.db, client_a.workspace.path()).await
     });
 
-    let reached = client_a_state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "sync did not reach the deterministic post-negotiation pause"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for_paused_sync(&client_a_state).await;
 
     write_workspace_file(client_b.workspace.path(), "late.txt", b"late").await;
-    do_sync(
-        &server.api,
-        &client_b.db,
-        client_b.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client_b.db, client_b.workspace.path()).await;
     let newer_head = server.api.get_head(WORKSPACE_ID).await.unwrap();
-    tokio::fs::remove_file(client_a_state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    resume_sync(&client_a_state).await;
 
     let error = sync_a
         .await
@@ -1605,16 +1022,7 @@ async fn in_flight_sync_never_adopts_and_overwrites_a_newer_head() {
     let mut config = feanorfs_client::load_config(verifier.workspace.path()).unwrap();
     config.format_version = 3;
     feanorfs_client::save_config(verifier.workspace.path(), &config).unwrap();
-    do_pull_only(
-        &server.api,
-        &verifier.db,
-        verifier.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    pull(&server.api, &verifier.db, verifier.workspace.path()).await;
     assert_eq!(
         read_workspace_file(verifier.workspace.path(), "remote.txt").await,
         b"remote"
@@ -1635,15 +1043,7 @@ async fn gitignored_file_is_synced() {
     write_workspace_file(base, ".gitignore", b"secret.env\n").await;
     write_workspace_file(base, "secret.env", b"SUPER_SECRET=1").await;
 
-    let result = do_push_only(
-        &server.api,
-        &uploader.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let result = push(&server.api, &uploader.db, base).await;
 
     assert_eq!(
         result.uploads, 2,
@@ -1651,16 +1051,7 @@ async fn gitignored_file_is_synced() {
     );
 
     let downloader = spawn_test_client().await;
-    do_pull_only(
-        &server.api,
-        &downloader.db,
-        downloader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    pull(&server.api, &downloader.db, downloader.workspace.path()).await;
     assert_eq!(
         read_workspace_file(downloader.workspace.path(), "secret.env").await,
         b"SUPER_SECRET=1",
@@ -1677,52 +1068,15 @@ async fn agent_land_applies_clean_changes() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "land.txt", b"base").await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
+    sync(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "land1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "land1").await;
     write_workspace_file(&agent_path(base, "land1"), "land.txt", b"landed").await;
 
-    let result = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "land1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let result = land_agent(base, &main.db, &server.api, "land1", false, false)
+        .await
+        .unwrap();
 
     assert!(!result.landed.is_empty());
     assert_eq!(read_workspace_file(base, "land.txt").await, b"landed");
@@ -1738,28 +1092,8 @@ async fn configured_runner_rejects_land_cleanup_before_any_mutation() {
     feanorfs_client::save_config(base, &config).unwrap();
 
     write_workspace_file(base, "guarded.txt", b"main-before").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "guarded-clean",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "guarded-clean").await;
     let agent = agent_path(base, "guarded-clean");
     write_workspace_file(&agent, "guarded.txt", b"agent-change").await;
 
@@ -1779,18 +1113,9 @@ async fn configured_runner_rejects_land_cleanup_before_any_mutation() {
     )
     .unwrap();
 
-    let error = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "guarded-clean",
-        Some(TEST_PASSWORD),
-        true,
-        false,
-    )
-    .await
-    .unwrap_err();
+    let error = land_agent(base, &main.db, &server.api, "guarded-clean", true, false)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("remove the runner"));
     assert_eq!(
         server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap(),
@@ -1811,27 +1136,10 @@ async fn empty_file_roundtrips() {
     let base = client.workspace.path();
 
     write_workspace_file(base, "empty.txt", b"").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, base).await;
 
     let other = spawn_test_client().await;
-    do_pull_only(
-        &server.api,
-        &other.db,
-        other.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    pull(&server.api, &other.db, other.workspace.path()).await;
 
     assert_eq!(
         read_workspace_file(other.workspace.path(), "empty.txt").await,
@@ -1853,26 +1161,8 @@ async fn executable_intent_roundtrips_across_clients() {
     permissions.set_mode(0o755);
     std::fs::set_permissions(&path, permissions).unwrap();
 
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
+    sync(&server.api, &second.db, second.workspace.path()).await;
 
     let mode = std::fs::metadata(second.workspace.path().join("run.sh"))
         .unwrap()
@@ -1891,15 +1181,7 @@ async fn wrong_encryption_key_fails_decrypt() {
     uploader_config.format_version = 3;
     feanorfs_client::save_config(uploader.workspace.path(), &uploader_config).unwrap();
     write_workspace_file(uploader.workspace.path(), "secret.txt", b"data").await;
-    do_push_only(
-        &server.api,
-        &uploader.db,
-        uploader.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &uploader.db, uploader.workspace.path()).await;
 
     let wrong = spawn_test_client_with_server(&server).await;
     let mut cfg = load_config(wrong.workspace.path()).unwrap();
@@ -1932,15 +1214,7 @@ async fn migrate_sets_format_v3_and_roundtrips_snapshot_state() {
     let client = spawn_test_client_with_server(&server).await;
     let base = client.workspace.path();
     write_workspace_file(base, "mig.txt", b"migrate me").await;
-    do_push_only(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &client.db, base).await;
 
     migrate_workspace(base, false).await.unwrap();
     let cfg = load_config(base).unwrap();
@@ -2021,15 +1295,7 @@ async fn migrate_rekeys_before_committing_format_v3() {
     let server = spawn_test_server().await;
     let source = spawn_test_client_with_server(&server).await;
     write_workspace_file(source.workspace.path(), "secret.txt", b"rekeyed data").await;
-    do_push_only(
-        &server.api,
-        &source.db,
-        source.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &source.db, source.workspace.path()).await;
     migrate_workspace(source.workspace.path(), true)
         .await
         .unwrap();
@@ -2058,15 +1324,7 @@ async fn migrate_rekeys_an_existing_format_v3_workspace() {
     let server = spawn_test_server().await;
     let source = spawn_test_client_with_server(&server).await;
     write_workspace_file(source.workspace.path(), "v3-secret.txt", b"stronger key").await;
-    do_push_only(
-        &server.api,
-        &source.db,
-        source.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &source.db, source.workspace.path()).await;
 
     migrate_workspace(source.workspace.path(), false)
         .await
@@ -2119,15 +1377,7 @@ async fn plain_migrate_preserves_interrupted_v3_rekey_journal() {
     let source = spawn_test_client_with_server(&server).await;
     let base = source.workspace.path();
     write_workspace_file(base, "resume-v3.txt", b"preserve rekey recovery").await;
-    do_push_only(
-        &server.api,
-        &source.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &source.db, base).await;
     migrate_workspace(base, false).await.unwrap();
     let state = state_path(base);
     tokio::fs::write(state.join("migration-failpoint"), b"after_reseal_upload")
@@ -2193,15 +1443,7 @@ async fn check_rekey_resume_after_publication(edit_during_interruption: bool) {
         let source = spawn_test_client_with_server(&server).await;
         let base = source.workspace.path();
         write_workspace_file(base, "published.txt", b"one durable candidate").await;
-        do_push_only(
-            &server.api,
-            &source.db,
-            base,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-        )
-        .await
-        .unwrap();
+        push(&server.api, &source.db, base).await;
         if format_v3 {
             migrate_workspace(base, false).await.unwrap();
         }
@@ -2294,15 +1536,7 @@ async fn stamped_rekey_resume_does_not_reacquire_released_fence() {
         let source = spawn_test_client_with_server(&server).await;
         let base = source.workspace.path();
         write_workspace_file(base, "stamp.txt", b"keep cutover resumable").await;
-        do_push_only(
-            &server.api,
-            &source.db,
-            base,
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-        )
-        .await
-        .unwrap();
+        push(&server.api, &source.db, base).await;
         if format_v3 {
             migrate_workspace(base, false).await.unwrap();
         }
@@ -2346,15 +1580,7 @@ async fn migrate_rekey_resumes_from_durable_journal() {
     let server = spawn_test_server().await;
     let source = spawn_test_client_with_server(&server).await;
     write_workspace_file(source.workspace.path(), "resume.txt", b"survives retry").await;
-    do_push_only(
-        &server.api,
-        &source.db,
-        source.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    push(&server.api, &source.db, source.workspace.path()).await;
     tokio::fs::write(
         state_path(source.workspace.path()).join("migration-failpoint"),
         b"after_reseal_upload",
@@ -2395,52 +1621,15 @@ async fn agent_revert_to_original_does_not_land() {
     let content = b"same bytes";
 
     write_workspace_file(base, "revert.txt", content).await;
-    do_push_only(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    push(&server.api, &main.db, base).await;
+    sync(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "rv",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "rv").await;
     write_workspace_file(&agent_path(base, "rv"), "revert.txt", content).await;
 
-    let result = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "rv",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let result = land_agent(base, &main.db, &server.api, "rv", false, false)
+        .await
+        .unwrap();
     assert!(result.landed.is_empty());
     assert_eq!(result.message, "Nothing to land.");
 }
@@ -2454,44 +1643,15 @@ async fn agent_land_advances_snapshot_base() {
     let base = main.workspace.path();
 
     write_workspace_file(base, "doc.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
 
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "snap",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &main.db, base, "snap").await;
 
     let pre_land_head = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
     write_workspace_file(&agent_path(base, "snap"), "doc.txt", b"agent-v1").await;
-    let first_land = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "snap",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let first_land = land_agent(base, &main.db, &server.api, "snap", false, false)
+        .await
+        .unwrap();
 
     let ctx = feanorfs_agent_core::SyncCtx::new(
         &server.api,
@@ -2507,59 +1667,28 @@ async fn agent_land_advances_snapshot_base() {
         .unwrap();
     assert_eq!(landed_snapshot.parents, vec![pre_land_head]);
 
-    let status = feanorfs_client::do_status(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let status = status(&server.api, &main.db, base).await;
     assert!(status.upload_required.is_empty());
     assert!(status.download_required.is_empty());
     assert!(status.delete_local.is_empty());
 
-    let check = check_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "snap",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let check = check_agent(base, &main.db, &server.api, "snap")
+        .await
+        .unwrap();
     assert!(
         check.our_changes.is_empty() && check.conflicts.is_empty(),
         "snapshot base must advance to agent-v1 after land"
     );
 
     write_workspace_file(&agent_path(base, "snap"), "doc.txt", b"agent-v2").await;
-    let land2 = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "snap",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let land2 = land_agent(base, &main.db, &server.api, "snap", false, false)
+        .await
+        .unwrap();
     assert!(!land2.landed.is_empty());
 
-    let check2 = check_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "snap",
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let check2 = check_agent(base, &main.db, &server.api, "snap")
+        .await
+        .unwrap();
     assert!(check2.our_changes.is_empty() && check2.conflicts.is_empty());
     assert_eq!(read_workspace_file(base, "doc.txt").await, b"agent-v2");
 }
@@ -2615,16 +1744,7 @@ async fn fresh_format_v3_workspace_syncs_without_flat_metadata() {
     first_config.format_version = 3;
     feanorfs_client::save_config(first.workspace.path(), &first_config).unwrap();
     write_workspace_file(first.workspace.path(), "v3.txt", b"snapshot transport").await;
-    do_sync(
-        &server.api,
-        &first.db,
-        first.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &first.db, first.workspace.path()).await;
     assert_eq!(
         server.api.get_workspaces().await.unwrap(),
         vec![WORKSPACE_ID]
@@ -2642,16 +1762,7 @@ async fn fresh_format_v3_workspace_syncs_without_flat_metadata() {
     let mut second_config = feanorfs_client::load_config(second.workspace.path()).unwrap();
     second_config.format_version = 3;
     feanorfs_client::save_config(second.workspace.path(), &second_config).unwrap();
-    do_pull_only(
-        &server.api,
-        &second.db,
-        second.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    pull(&server.api, &second.db, second.workspace.path()).await;
     assert_eq!(
         read_workspace_file(second.workspace.path(), "v3.txt").await,
         b"snapshot transport"
@@ -2668,32 +1779,14 @@ async fn v3_status_warns_when_hub_head_is_strict_ancestor_of_last_synced() {
 
     // First sync: establish S1
     write_workspace_file(client.workspace.path(), "file1.txt", b"content1").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
 
     let s1 = server.api.get_head(WORKSPACE_ID).await.unwrap();
     assert!(s1.is_some());
 
     // Second sync: establish S2 (newer than S1)
     write_workspace_file(client.workspace.path(), "file2.txt", b"content2").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, client.workspace.path()).await;
 
     let s2 = server.api.get_head(WORKSPACE_ID).await.unwrap();
     assert!(s2.is_some());
@@ -2709,16 +1802,12 @@ async fn v3_status_warns_when_hub_head_is_strict_ancestor_of_last_synced() {
     feanorfs_client::save_config(status_client.workspace.path(), &status_config).unwrap();
 
     // Do an initial sync to establish last-synced = S2
-    do_sync(
+    sync(
         &server.api,
         &status_client.db,
         status_client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
     )
-    .await
-    .unwrap();
+    .await;
 
     // Roll the hub head back to S1 after this client recorded last-synced = S2.
     server
@@ -2732,15 +1821,12 @@ async fn v3_status_warns_when_hub_head_is_strict_ancestor_of_last_synced() {
     );
 
     // Now with hub head rolled back to S1 and last-synced = S2, status should warn
-    let result = do_status(
+    let result = status(
         &server.api,
         &status_client.db,
         status_client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         result.server_rollback_warning.is_some(),
         "expected rollback warning when hub head is older than last-synced"
@@ -2760,15 +1846,12 @@ async fn v3_status_warns_when_hub_head_is_strict_ancestor_of_last_synced() {
         .await
         .unwrap();
 
-    let result_no_warning = do_status(
+    let result_no_warning = status(
         &server.api,
         &status_client.db,
         status_client.workspace.path(),
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         result_no_warning.server_rollback_warning.is_none(),
         "no warning after hub head is restored to newer snapshot"
@@ -2797,18 +1880,8 @@ async fn edits_during_a_pass_wait_for_the_next_pass(remote_change: bool) {
         config.format_version = 3;
         feanorfs_client::save_config(workspace, &config).unwrap();
     }
-    let sync = async |side: &support::TestClient| {
-        do_sync(
-            &server.api,
-            &side.db,
-            side.workspace.path(),
-            WORKSPACE_ID,
-            Some(TEST_PASSWORD),
-            false,
-        )
-        .await
-        .unwrap()
-    };
+    let sync =
+        async |side: &support::TestClient| sync(&server.api, &side.db, side.workspace.path()).await;
     let root = client.workspace.path().to_path_buf();
     for path in ["edited.txt", "untouched.txt", "deleted.txt", "remote.txt"] {
         write_workspace_file(&root, path, b"old").await;
@@ -2822,23 +1895,15 @@ async fn edits_during_a_pass_wait_for_the_next_pass(remote_change: bool) {
     write_workspace_file(&root, "edited.txt", b"edited before the pass").await;
 
     let state = state_path(&root);
-    tokio::fs::write(state.join("test-sync-pause"), b"after-negotiate")
-        .await
-        .unwrap();
+    pause_sync_at(&state, "after-negotiate").await;
     let during_pass = async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !state.join("test-sync-pause-reached").exists() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        wait_for_paused_sync(&state).await;
         write_workspace_file(&root, "untouched.txt", b"edited during the pass").await;
         write_workspace_file(&root, "created.txt", b"created during the pass").await;
         tokio::fs::remove_file(root.join("deleted.txt"))
             .await
             .unwrap();
-        tokio::fs::remove_file(state.join("test-sync-pause"))
-            .await
-            .unwrap();
+        resume_sync(&state).await;
     };
     let (first, ()) = tokio::join!(sync(&client), during_pass);
     assert_eq!(first.uploads, 1, "only the pre-pass edit is uploaded");
@@ -2889,67 +1954,28 @@ async fn folder_edits_during_a_land_pass_are_never_lost() {
             feanorfs_client::save_config(workspace, &config).unwrap();
         }
         let sync = async |side: &support::TestClient| {
-            do_sync(
-                &server.api,
-                &side.db,
-                side.workspace.path(),
-                WORKSPACE_ID,
-                Some(TEST_PASSWORD),
-                false,
-            )
-            .await
-            .unwrap()
+            sync(&server.api, &side.db, side.workspace.path()).await
         };
         let root = client.workspace.path().to_path_buf();
         for path in ["agent.txt", "human.txt"] {
             write_workspace_file(&root, path, b"old").await;
         }
         sync(&client).await;
-        spawn_agent(
-            &root,
-            &client.db,
-            &server.api,
-            WORKSPACE_ID,
-            "a1",
-            Some(TEST_PASSWORD),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        spawn(&server.api, &client.db, &root, "a1").await;
         write_workspace_file(&agent_path(&root, "a1"), "agent.txt", b"agent version").await;
-        let land = || {
-            land_agent(
-                &root,
-                &client.db,
-                &server.api,
-                WORKSPACE_ID,
-                "a1",
-                Some(TEST_PASSWORD),
-                false,
-                false,
-            )
-        };
+        let land = || land_agent(&root, &client.db, &server.api, "a1", false, false);
 
         let state = state_path(&root);
-        tokio::fs::write(state.join("test-sync-pause"), b"after-negotiate")
-            .await
-            .unwrap();
+        pause_sync_at(&state, "after-negotiate").await;
         let edited = if edit_the_agents_file {
             "agent.txt"
         } else {
             "human.txt"
         };
         let during_pass = async {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !state.join("test-sync-pause-reached").exists() {
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            wait_for_paused_sync(&state).await;
             write_workspace_file(&root, edited, b"human edit").await;
-            tokio::fs::remove_file(state.join("test-sync-pause"))
-                .await
-                .unwrap();
+            resume_sync(&state).await;
         };
         let (first, ()) = tokio::join!(land(), during_pass);
         let error = first.expect_err("a folder that changed during the pass is not a land base");

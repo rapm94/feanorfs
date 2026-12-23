@@ -280,7 +280,7 @@ pub(crate) async fn materialize_to(
         tokio::fs::create_dir_all(parent).await?;
     }
     let (temporary_path, mut temporary) = create_temp(destination).await?;
-    let mut guard = TempGuard(Some(temporary_path.clone()));
+    let mut guard = crate::fs_util::TempFileGuard::new(temporary_path.clone());
     let mut plaintext_hasher = blake3::Hasher::new();
     let mut total = 0_u64;
     for (index, chunk) in manifest.chunks.iter().enumerate() {
@@ -304,7 +304,7 @@ pub(crate) async fn materialize_to(
     temporary.sync_all().await?;
     drop(temporary);
     tokio::fs::rename(&temporary_path, destination).await?;
-    guard.0 = None;
+    guard.disarm();
     Ok(MaterializedFile {
         plaintext_hash: manifest.plaintext_hash,
         size: total,
@@ -558,13 +558,13 @@ async fn atomic_write_destination(destination: &Path, bytes: &[u8]) -> Result<()
         tokio::fs::create_dir_all(parent).await?;
     }
     let (temporary_path, mut temporary) = create_temp(destination).await?;
-    let mut guard = TempGuard(Some(temporary_path.clone()));
+    let mut guard = crate::fs_util::TempFileGuard::new(temporary_path.clone());
     temporary.write_all(bytes).await?;
     temporary.flush().await?;
     temporary.sync_all().await?;
     drop(temporary);
     tokio::fs::rename(&temporary_path, destination).await?;
-    guard.0 = None;
+    guard.disarm();
     Ok(())
 }
 
@@ -589,16 +589,6 @@ async fn create_temp(destination: &Path) -> Result<(PathBuf, tokio::fs::File)> {
         }
     }
     bail!("could not allocate a temporary large-file download")
-}
-
-struct TempGuard(Option<PathBuf>);
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]

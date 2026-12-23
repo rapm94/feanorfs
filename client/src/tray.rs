@@ -264,15 +264,7 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = crate::fs_util::open_private(path)?;
     file.write_all(bytes)?;
     file.commit()?;
     Ok(())
@@ -343,20 +335,18 @@ async fn load_agents_summary(
     current_dir: &Path,
     db: &ClientDb,
     api: &ApiClient,
-    workspace_id: &str,
-    password: Option<&str>,
 ) -> Result<TrayAgentsSummary> {
     if let Some(cached) = cached_agents(current_dir) {
         return Ok(cached);
     }
 
-    let names = list_agents(current_dir, db).await?;
+    let names = list_agents(current_dir).await?;
     let mut entries = Vec::new();
     let mut working = 0u32;
     let mut need_attention = 0u32;
 
     for name in &names {
-        match check_agent(current_dir, db, api, workspace_id, name, password).await {
+        match check_agent(current_dir, db, api, name).await {
             Ok(check) => {
                 let conflict_count = check.conflicts.len() as u32;
                 let change_count = check.our_changes.len() as u32;
@@ -490,8 +480,7 @@ pub async fn do_tray_status_with(current_dir: &Path, fresh: bool) -> Result<Tray
 
     let (pending_conflict_count, pending_conflicts) = conflict_entries(&db).await?;
 
-    let agents =
-        load_agents_summary(current_dir, &db, &api, &config.workspace_id, password).await?;
+    let agents = load_agents_summary(current_dir, &db, &api).await?;
 
     Ok(TrayStatusResult {
         reported_at_ms: status.reported_at_ms,

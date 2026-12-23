@@ -12,9 +12,8 @@
 use anyhow::{ensure, Context as _, Result};
 #[cfg(feature = "coordination")]
 use feanorfs_common::{
-    evaluate_scope_overlap, parse_work_profile, WorkIntentProfile, WorkOverlap,
-    WorkOverlapAcceptance, WorkProfile, WorkProposalStatus, WorkStatusResult, WorkTaskState,
-    WorkTaskStatus,
+    evaluate_scope_overlap, parse_work_profile, WorkIntentProfile, WorkProfile, WorkProposalStatus,
+    WorkStatusResult, WorkTaskState, WorkTaskStatus,
 };
 use feanorfs_common::{is_valid_hash, is_valid_task_id, validate_work_scope, WorkScope};
 use serde::{Deserialize, Serialize};
@@ -22,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::diff::compute_agent_diff;
 use crate::ctx::SyncCtx;
 #[cfg(feature = "coordination")]
-use crate::work::WorkStateFile;
+use crate::work::{overlap_claim_matches, WorkStateFile};
 
 /// One bounded, versioned accepted-work identity bound into the runner
 /// pre-spawn checkpoint and the child invocation.
@@ -227,14 +226,6 @@ fn find_proposal<'a>(
 #[cfg(feature = "coordination")]
 fn causal_base_of(proposal: &WorkProposalStatus) -> Option<&str> {
     proposal.causal_refs.first().map(String::as_str)
-}
-
-#[cfg(feature = "coordination")]
-fn overlap_claim_matches(claim: &WorkOverlapAcceptance, derived: &WorkOverlap) -> bool {
-    claim.kind == derived.kind
-        && claim.path_a == derived.path_a
-        && claim.path_b == derived.path_b
-        && claim.concern == derived.concern
 }
 
 #[cfg(feature = "coordination")]
@@ -513,8 +504,8 @@ mod tests {
     use super::*;
     use crate::work::WorkStateFile;
     use feanorfs_common::{
-        encode_work_profile, AgentMessage, AgentMessageKind, WorkIntentProfile, WorkProposalStatus,
-        WorkTaskStatus, WorkVerification,
+        encode_work_profile, AgentMessage, AgentMessageKind, WorkIntentProfile,
+        WorkOverlapAcceptance, WorkProposalStatus, WorkTaskStatus, WorkVerification,
     };
 
     fn hex(ch: char) -> String {

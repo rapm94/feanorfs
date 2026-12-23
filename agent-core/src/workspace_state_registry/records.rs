@@ -2,12 +2,12 @@
 //!
 //! Also owns the bounded slot inspection helpers.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-use crate::workspace_layout::current_workspace_identity;
+use crate::workspace_layout::{current_workspace_identity, state_directory_exists};
 
 use super::{
     read_bounded, read_bounded_json, write_bounded_json, MAX_RECORD_BYTES, PROVENANCE_FILE,
@@ -99,18 +99,6 @@ pub(super) fn read_location(slot: &Path) -> Result<Option<String>> {
 pub(super) fn folder_matches_recorded_identity(path: &str, identity: &str) -> Result<bool> {
     Ok(current_workspace_identity(Path::new(path))?
         .is_some_and(|current| current.matches(Some(identity))))
-}
-
-pub(super) fn state_directory_exists(state: &Path) -> Result<bool> {
-    match fs::symlink_metadata(state) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
-        Ok(_) => bail!(
-            "workspace state is not a regular directory: {}",
-            state.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).context("inspect workspace state"),
-    }
 }
 
 pub(super) fn state_location_matches(state: &Path, canonical_path: &str) -> Result<bool> {

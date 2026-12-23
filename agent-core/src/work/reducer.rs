@@ -195,32 +195,30 @@ pub struct WorkStore {
     inner: DurableJson<WorkStateFile>,
 }
 
+fn ensure_schema(state: &WorkStateFile) -> Result<()> {
+    ensure!(
+        state.schema_version == WORK_STATE_SCHEMA_VERSION,
+        "unsupported work reducer state schema {} (expected {WORK_STATE_SCHEMA_VERSION}); \
+         do not infer work state from signal history alone",
+        state.schema_version
+    );
+    Ok(())
+}
+
 impl WorkStore {
     /// Opens (creating when absent) the orchestrator work store for a
     /// workspace. Corrupt or unsupported-schema state fails closed.
     pub fn open(base: &Path) -> Result<Self> {
         let dir = crate::workspace_layout::ensure_workspace_state(base)?.join("orchestrator");
         let inner = DurableJson::open(&dir, WORK_STATE_FILE, WorkStateFile::fresh())?;
-        inner.with_read(|state| {
-            ensure!(
-                state.schema_version == WORK_STATE_SCHEMA_VERSION,
-                "unsupported work reducer state schema {} (expected {WORK_STATE_SCHEMA_VERSION}); \
-                 do not infer work state from signal history alone",
-                state.schema_version
-            );
-            Ok(())
-        })?;
-        Ok(Self { inner })
+        let store = Self { inner };
+        store.load()?;
+        Ok(store)
     }
 
     pub fn load(&self) -> Result<WorkStateFile> {
         self.inner.with_read(|state| {
-            ensure!(
-                state.schema_version == WORK_STATE_SCHEMA_VERSION,
-                "unsupported work reducer state schema {} (expected {WORK_STATE_SCHEMA_VERSION}); \
-                 do not infer work state from signal history alone",
-                state.schema_version
-            );
+            ensure_schema(state)?;
             Ok(state.clone())
         })
     }
@@ -230,11 +228,7 @@ impl WorkStore {
         f: impl FnOnce(&mut WorkStateFile) -> Result<()>,
     ) -> Result<WorkStateFile> {
         self.inner.with_write(|state| {
-            ensure!(
-                state.schema_version == WORK_STATE_SCHEMA_VERSION,
-                "unsupported work reducer state schema {}",
-                state.schema_version
-            );
+            ensure_schema(state)?;
             f(state)?;
             state.schema_version = WORK_STATE_SCHEMA_VERSION;
             Ok(())
@@ -636,7 +630,7 @@ pub(super) fn is_under_or_equal(child: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(super) fn overlap_claim_matches(claim: &WorkOverlapAcceptance, derived: &WorkOverlap) -> bool {
+pub(crate) fn overlap_claim_matches(claim: &WorkOverlapAcceptance, derived: &WorkOverlap) -> bool {
     claim.kind == derived.kind
         && claim.path_a == derived.path_a
         && claim.path_b == derived.path_b
@@ -1515,19 +1509,14 @@ pub(super) async fn publish_profile(
     ctx: &SyncCtx<'_>,
     profile: &WorkProfile,
     kind: AgentMessageKind,
-    to: Option<&str>,
-    about_snapshot: Option<String>,
-    from: Option<&str>,
+    (from, to, about_snapshot): (Option<String>, Option<String>, Option<String>),
 ) -> Result<WorkSendResult> {
     let body = encode_work_profile(profile)?;
-    let sender = from
-        .map(str::to_string)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "human".to_string());
+    let sender = resolve_sender(from.as_deref());
     let send = send_message(
         ctx,
         AgentMessageInput {
-            to: to.unwrap_or("*").to_string(),
+            to: to.unwrap_or_else(|| "*".to_string()),
             kind,
             body,
             about_snapshot,

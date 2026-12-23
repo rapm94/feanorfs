@@ -212,6 +212,12 @@ impl AppState {
         }
     }
 
+    /// Starts a new task generation; results from older ones are ignored.
+    pub(crate) fn next_generation(&mut self) -> u64 {
+        self.task_generation = self.task_generation.saturating_add(1);
+        self.task_generation
+    }
+
     pub(crate) fn stop_watch(&mut self) {
         if let Some(mut child) = self.watch_child.take() {
             graceful_stop_child(&mut child);

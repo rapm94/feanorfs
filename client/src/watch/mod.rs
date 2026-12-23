@@ -21,11 +21,14 @@ use feanorfs_agent_core::local::IgnoreRules;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[doc(hidden)]
+pub use multiplex::{
+    changed_peer_paths, summarize_peer_paths, WatchAllStatus, WatchAllWorkspaceStatus,
+    MAX_PEER_EVENT_DETAIL_BYTES, WATCH_ALL_STATUS_FILE,
+};
 pub use multiplex::{run_multiplexed_watch, MULTIPLEX_REFRESH_INTERVAL};
 #[cfg(test)]
 pub(crate) use multiplex::{run_multiplexed_watch_with, WorkspaceRetryDelay, WorkspaceWatchRunner};
-#[doc(hidden)]
-pub use multiplex::{WatchAllStatus, WatchAllWorkspaceStatus, WATCH_ALL_STATUS_FILE};
 #[cfg(test)]
 pub(crate) use pruned::coalesce_watch_burst;
 pub(crate) use pruned::{

@@ -135,7 +135,6 @@ impl LocalHub {
         query: &str,
         body: Vec<u8>,
         credentials: (Option<&str>, Option<&str>),
-        _content_type: Option<&str>,
     ) -> anyhow::Result<Response<Body>> {
         if let Some(expected) = &self.auth_token {
             let provided = credentials.0.unwrap_or("");
@@ -328,14 +327,6 @@ impl LocalHub {
             Ok(route_response) => route_response,
             Err((status, message)) => response(status, Body::from(message)),
         }
-    }
-
-    pub async fn read_body(response: Response<Body>) -> anyhow::Result<(StatusCode, Vec<u8>)> {
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
-            .await
-            .context("read response body")?;
-        Ok((status, bytes.to_vec()))
     }
 
     pub async fn read_body_bounded(

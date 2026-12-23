@@ -50,7 +50,7 @@ fn null_required_strings_fail_cleanly_instead_of_crashing() {
 
 #[test]
 fn returned_strings_free_by_registered_allocation_even_after_mutation() {
-    let pointer = ok_string("secret");
+    let pointer = return_string("secret");
     assert!(!pointer.is_null());
     unsafe {
         pointer.cast_mut().write(b'x' as c_char);
@@ -117,7 +117,7 @@ fn panic_inside_export_is_contained() {
     assert_eq!(last_err(), "internal panic");
 
     // Non-panicking closures still work after a contained panic.
-    let ok = catch_ptr(|| ok_string("still works"));
+    let ok = catch_ptr(|| return_string("still works"));
     assert!(!ok.is_null());
     unsafe { ffs_string_free(ok) };
 }
@@ -149,7 +149,7 @@ fn concurrent_last_error_is_thread_local() {
 fn free_null_pointer_is_a_noop() {
     // NULL is always an acceptable `ffs_string_free` argument; it must not
     // panic, dereference, or consume an outstanding allocation.
-    let pointer = ok_string("keep");
+    let pointer = return_string("keep");
     assert!(!pointer.is_null());
     unsafe { ffs_string_free(ptr::null()) };
     assert!(RETURNED_STRINGS
@@ -165,7 +165,7 @@ fn interior_nul_output_fails_closed() {
     // escapes control characters, so a literal NUL can only reach the ABI
     // allocator through a raw payload; it must fail closed with NULL plus
     // a thread-local diagnostic instead of returning a truncated string.
-    let pointer = ok_string(vec![b'a', 0, b'b']);
+    let pointer = return_string(vec![b'a', 0, b'b']);
     assert!(pointer.is_null());
     assert!(!last_err().is_empty());
 }

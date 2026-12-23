@@ -2,10 +2,11 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_sync, land_agent, spawn_agent};
+use feanorfs_client::{do_sync, land_agent};
 
 use support::{
-    agent_path, read_workspace_file, spawn_test_client_with_server, spawn_test_server, state_path,
+    agent_path, pause_sync_at, read_workspace_file, resume_sync, spawn,
+    spawn_test_client_with_server, spawn_test_server, state_path, sync, wait_for_paused_sync,
     write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
 };
 
@@ -15,30 +16,12 @@ async fn undo_materializes_file_directory_transitions_in_both_directions() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "node", b"file").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
     let file_snapshot = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
 
     tokio::fs::remove_file(base.join("node")).await.unwrap();
     write_workspace_file(base, "node/child.txt", b"child").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
     let directory_snapshot = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
     let ctx = feanorfs_client::SyncCtx::new(
         &server.api,
@@ -68,32 +51,14 @@ async fn undo_rejects_missing_target_blob_before_head_swap() {
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "undo.txt", b"before").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
     let target = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
     let target_blob = feanorfs_common::hash_bytes(
         &feanorfs_common::pack_bytes(b"before", TEST_PASSWORD, "undo.txt").unwrap(),
     );
 
     write_workspace_file(base, "undo.txt", b"after").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
     let head_before = server.api.get_head(WORKSPACE_ID).await.unwrap();
     tokio::fs::remove_file(server.data_dir().join("blobs").join(target_blob))
         .await
@@ -123,35 +88,15 @@ async fn undo_does_not_overwrite_an_edit_made_after_head_commit() {
     let client = spawn_test_client_with_server(&server).await;
     let base = client.workspace.path();
     write_workspace_file(base, "undo-race.txt", b"before").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     let first_head = server.api.get_head(WORKSPACE_ID).await.unwrap().unwrap();
     write_workspace_file(base, "undo-race.txt", b"after").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
     let head_before_undo = server.api.get_head(WORKSPACE_ID).await.unwrap();
 
     let base_path = base.to_path_buf();
     let state = state_path(&base_path);
-    tokio::fs::write(state.join("test-sync-pause"), b"undo-after-cas")
-        .await
-        .unwrap();
+    pause_sync_at(&state, "undo-after-cas").await;
     let url = server.url.clone();
     let task_base = base_path.clone();
     let task_state = state.clone();
@@ -169,16 +114,9 @@ async fn undo_does_not_overwrite_an_edit_made_after_head_commit() {
         );
         feanorfs_agent_core::history::undo(&ctx, &selector).await
     });
-    let reached = state.join("test-sync-pause-reached");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reached.exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for_paused_sync(&state).await;
     write_workspace_file(&base_path, "undo-race.txt", b"post-cas user edit").await;
-    tokio::fs::remove_file(state.join("test-sync-pause"))
-        .await
-        .unwrap();
+    resume_sync(&state).await;
     let error = undo
         .await
         .unwrap()
@@ -201,41 +139,12 @@ async fn history_log_and_undo_restore_pre_land_state_without_rewriting_history()
     let main = spawn_test_client_with_server(&server).await;
     let base = main.workspace.path();
     write_workspace_file(base, "history.txt", b"before").await;
-    do_sync(
-        &server.api,
-        &main.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    spawn_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "history",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "history").await;
     write_workspace_file(&agent_path(base, "history"), "history.txt", b"after").await;
-    let landed = land_agent(
-        base,
-        &main.db,
-        &server.api,
-        WORKSPACE_ID,
-        "history",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    let landed = land_agent(base, &main.db, &server.api, "history", false, false)
+        .await
+        .unwrap();
     let landed_id = landed.snapshot_id.unwrap();
     let ctx = feanorfs_client::SyncCtx::new(
         &server.api,

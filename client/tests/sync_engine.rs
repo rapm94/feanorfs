@@ -2,11 +2,8 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::do_sync;
-
 use support::{
-    agent_path, spawn_test_client_with_server, spawn_test_server, write_workspace_file,
-    TEST_PASSWORD, WORKSPACE_ID,
+    agent_path, spawn, spawn_test_client_with_server, spawn_test_server, sync, write_workspace_file,
 };
 
 #[tokio::test]
@@ -31,36 +28,16 @@ async fn tray_status_and_pause() {
 
 #[tokio::test]
 async fn tray_status_lists_working_agent() {
-    use feanorfs_client::{do_tray_status_with, spawn_agent};
+    use feanorfs_client::do_tray_status_with;
 
     let server = spawn_test_server().await;
     let client = spawn_test_client_with_server(&server).await;
     let base = client.workspace.path();
 
     write_workspace_file(base, "task.txt", b"base").await;
-    do_sync(
-        &server.api,
-        &client.db,
-        base,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &client.db, base).await;
 
-    spawn_agent(
-        base,
-        &client.db,
-        &server.api,
-        WORKSPACE_ID,
-        "ci1",
-        Some(TEST_PASSWORD),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    spawn(&server.api, &client.db, base, "ci1").await;
 
     write_workspace_file(&agent_path(base, "ci1"), "task.txt", b"agent edit").await;
 

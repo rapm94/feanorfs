@@ -376,18 +376,6 @@ impl RunnerStore {
         Ok(status_from_state(&self.load()?))
     }
 
-    /// Returns the exact persisted process identity for an active spawned
-    /// request. Launching requests and idle runners have no process metadata.
-    pub fn active_process_metadata(&self) -> Result<Option<RunnerProcessMetadata>> {
-        let state = self.load()?;
-        Ok(state.runtime.active.and_then(|active| {
-            Some(RunnerProcessMetadata {
-                pid: active.pid?,
-                process_start_id: active.process_start_id?,
-            })
-        }))
-    }
-
     // State-machine unit tests exercise persistence transitions directly;
     // production callers can reach them only through RunnerExecutionSession.
     #[cfg(test)]

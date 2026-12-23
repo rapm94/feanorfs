@@ -118,12 +118,85 @@ pub(crate) fn set_flag(root: &Path, key: &str, flag: &str, v: bool) -> Result<()
     save_journal(root, &j)
 }
 
-pub(crate) fn reset_store(key: &str, journal: &mut MigrationJournal) {
+fn reset_store(key: &str, journal: &mut MigrationJournal) {
     let e = journal.stores.entry(key.to_string()).or_default();
     e.phase = StorePhase::Discovered;
     e.db_archived = false;
     e.wal_archived = false;
     e.shm_archived = false;
+}
+
+/// Phase a store resumes from, or `None` once its database is gone. An
+/// interrupted archive is finished when the store already reached one of the
+/// `archivable` phases.
+pub(crate) fn resume_phase(
+    root: &Path,
+    db_path: &Path,
+    key: &str,
+    journal: &mut MigrationJournal,
+    fault: Fault,
+    archivable: &[StorePhase],
+) -> Result<Option<StorePhase>> {
+    let phase = journal
+        .stores
+        .get(key)
+        .map_or(StorePhase::Discovered, |store| store.phase);
+    if db_path.exists() {
+        if phase == StorePhase::Archived {
+            reset_store(key, journal);
+            return Ok(Some(StorePhase::Discovered));
+        }
+        return Ok(Some(phase));
+    }
+    if archivable.contains(&phase) {
+        fault.inject("before_archive")?;
+        archive_cache_db(db_path, key, root, fault)?;
+    }
+    Ok(None)
+}
+
+/// Durably records that a store reached `phase`.
+pub(crate) fn advance(
+    root: &Path,
+    key: &str,
+    journal: &mut MigrationJournal,
+    phase: StorePhase,
+) -> Result<StorePhase> {
+    journal.stores.entry(key.to_string()).or_default().phase = phase;
+    save_journal(root, journal)?;
+    Ok(phase)
+}
+
+/// Durably records the fingerprints of a database and its sidecars.
+pub(crate) fn record_fingerprints(
+    root: &Path,
+    db_path: &Path,
+    key: &str,
+    journal: &mut MigrationJournal,
+) -> Result<()> {
+    let store = journal.stores.entry(key.to_string()).or_default();
+    store.db_fingerprint = fingerprint_component(db_path)?;
+    store.wal_fingerprint = fingerprint_component_if_exists(&sidecar(db_path, "-wal"))?;
+    store.shm_fingerprint = fingerprint_component_if_exists(&sidecar(db_path, "-shm"))?;
+    save_journal(root, journal)
+}
+
+pub(crate) fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()))
+}
+
+/// Opens a legacy database with its write-ahead log folded in.
+pub(crate) async fn open_checkpointed(db_path: &Path) -> Result<sqlx::SqlitePool> {
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .with_context(|| format!("connect {}", db_path.display()))?;
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await?;
+    Ok(pool)
 }
 
 pub(crate) fn archive_cache_db(db_path: &Path, key: &str, root: &Path, fault: Fault) -> Result<()> {
@@ -134,8 +207,8 @@ pub(crate) fn archive_cache_db(db_path: &Path, key: &str, root: &Path, fault: Fa
         set_flag(root, key, "db", true)?;
     }
     for (sfx, flag) in &[("-wal", "wal"), ("-shm", "shm")] {
-        let src = PathBuf::from(format!("{}{sfx}", db_path.to_string_lossy()));
-        let dst = PathBuf::from(format!("{}{sfx}", archive_base.to_string_lossy()));
+        let src = sidecar(db_path, sfx);
+        let dst = sidecar(&archive_base, sfx);
         if src.exists() && !get_flag(root, key, flag)? {
             fault.inject("mid_sidecar")?;
             archive_file(&src, &dst)?;
@@ -165,7 +238,7 @@ pub(crate) fn fingerprint_component(path: &Path) -> Result<String> {
     Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string())
 }
 
-pub(crate) fn fingerprint_component_if_exists(path: &Path) -> Result<String> {
+fn fingerprint_component_if_exists(path: &Path) -> Result<String> {
     if path.exists() {
         fingerprint_component(path)
     } else {

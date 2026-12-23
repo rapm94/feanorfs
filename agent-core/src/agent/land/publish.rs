@@ -71,8 +71,13 @@ pub(super) async fn publish_land(
     let mut committed_snapshot = None;
     let agent_read_root = crate::workspace_read::WorkspaceReadRoot::open(input.agent_path)?;
     for _ in 0..8 {
-        for change in diff.our_changes.iter().filter(|change| !change.deleted) {
-            if crate::large_file::uses_chunk_transport(change.size) {
+        let landed = diff.our_changes.iter().map(|change| (&change.path, change));
+        let contested = diff.conflicts.iter().filter_map(|(conflict, _)| {
+            let ours = conflict.ours.as_ref()?;
+            Some((&conflict.path, ours))
+        });
+        for (path, state) in landed.chain(contested).filter(|(_, state)| !state.deleted) {
+            if crate::large_file::uses_chunk_transport(state.size) {
                 let agent_ctx = SyncCtx::from_config_with_state_dir(
                     input.ctx.api,
                     &agent_runtime.db,
@@ -80,45 +85,14 @@ pub(super) async fn publish_land(
                     &agent_config,
                     agent_runtime.state_dir.clone(),
                 )?;
-                crate::large_file::upload(&agent_ctx, &change.path, &change.hash).await?;
+                crate::large_file::upload(&agent_ctx, path, &state.hash).await?;
             } else {
                 let bytes =
-                    crate::sync_pass::read_upload_source(&agent_read_root, &change.path, change)
-                        .await?;
-                let (hash, encrypted) = seal(&bytes, input.ctx.password_str(), &change.path)?;
-                if hash != change.hash {
+                    crate::sync_pass::read_upload_source(&agent_read_root, path, state).await?;
+                let (hash, encrypted) = seal(&bytes, input.ctx.password_str(), path)?;
+                if hash != state.hash {
                     return Err(super::super::continuous::retryable_volatility_failure(
-                        format!("agent file changed while preparing land: {}", change.path),
-                    ));
-                }
-                input
-                    .ctx
-                    .api
-                    .upload_object(input.ctx.workspace_id(), &hash, encrypted)
-                    .await?;
-            }
-        }
-        for (conflict, _) in &diff.conflicts {
-            let Some(ours) = conflict.ours.as_ref().filter(|state| !state.deleted) else {
-                continue;
-            };
-            if crate::large_file::uses_chunk_transport(ours.size) {
-                let agent_ctx = SyncCtx::from_config_with_state_dir(
-                    input.ctx.api,
-                    &agent_runtime.db,
-                    input.agent_path,
-                    &agent_config,
-                    agent_runtime.state_dir.clone(),
-                )?;
-                crate::large_file::upload(&agent_ctx, &conflict.path, &ours.hash).await?;
-            } else {
-                let bytes =
-                    crate::sync_pass::read_upload_source(&agent_read_root, &conflict.path, ours)
-                        .await?;
-                let (hash, encrypted) = seal(&bytes, input.ctx.password_str(), &conflict.path)?;
-                if hash != ours.hash {
-                    return Err(super::super::continuous::retryable_volatility_failure(
-                        format!("agent file changed while preparing land: {}", conflict.path),
+                        format!("agent file changed while preparing land: {path}"),
                     ));
                 }
                 input

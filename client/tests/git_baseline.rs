@@ -6,12 +6,11 @@ feanorfs_test_support::isolate_test_process!();
 
 mod support;
 
-use feanorfs_client::{do_status, do_sync, load_config, save_config};
+use feanorfs_client::{load_config, save_config};
 use feanorfs_common::git_baseline::GitBaseline;
 use std::path::Path;
 use support::{
-    spawn_test_client_with_server, spawn_test_server, write_workspace_file, TEST_PASSWORD,
-    WORKSPACE_ID,
+    spawn_test_client_with_server, spawn_test_server, status, sync, write_workspace_file,
 };
 
 fn make_v3(workspace: &Path) {
@@ -44,36 +43,10 @@ async fn status_warns_when_clones_share_work_on_different_git_commits() {
     fake_clone(mac_dir, "feature", 'b');
 
     write_workspace_file(linux_dir, "src/lib.rs", b"wip").await;
-    do_sync(
-        &server.api,
-        &linux.db,
-        linux_dir,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
-    do_sync(
-        &server.api,
-        &mac.db,
-        mac_dir,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-        false,
-    )
-    .await
-    .unwrap();
+    sync(&server.api, &linux.db, linux_dir).await;
+    sync(&server.api, &mac.db, mac_dir).await;
 
-    let mac_status = do_status(
-        &server.api,
-        &mac.db,
-        mac_dir,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let mac_status = status(&server.api, &mac.db, mac_dir).await;
     let mismatch = mac_status
         .git_baseline_mismatch
         .expect("different commits must be reported");
@@ -83,15 +56,7 @@ async fn status_warns_when_clones_share_work_on_different_git_commits() {
     );
     assert_eq!(mismatch.local.branch.as_deref(), Some("feature"));
 
-    let linux_status = do_status(
-        &server.api,
-        &linux.db,
-        linux_dir,
-        WORKSPACE_ID,
-        Some(TEST_PASSWORD),
-    )
-    .await
-    .unwrap();
+    let linux_status = status(&server.api, &linux.db, linux_dir).await;
     assert!(linux_status.git_baseline_mismatch.is_none());
     assert!(
         !mac_dir.join(".git/objects").exists(),

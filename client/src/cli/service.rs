@@ -612,7 +612,7 @@ fn install_tray_service(spec: &TrayServiceSpec) -> anyhow::Result<BackgroundStat
         spec.record_installed_programs()?;
     }
     if install_required || status != BackgroundStatus::Running {
-        let output = schtasks(&["/Run", "/TN", FULL_TASK_NAME])?;
+        let output = super::supervisor::schtasks(&["/Run", "/TN", FULL_TASK_NAME])?;
         if !output.status.success() {
             anyhow::bail!(
                 "start FeanorFS tray: {}",
@@ -648,14 +648,6 @@ fn windows_task_status(
             Some(false) => BackgroundStatus::Stopped,
         },
     )
-}
-
-#[cfg(target_os = "windows")]
-fn schtasks(args: &[&str]) -> anyhow::Result<std::process::Output> {
-    std::process::Command::new("schtasks.exe")
-        .args(args)
-        .output()
-        .context("run Windows Task Scheduler")
 }
 
 #[cfg(test)]

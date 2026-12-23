@@ -190,15 +190,7 @@ async fn run_cycle(
     }
     if let Some(outcome) = refresh_before_launch(
         session,
-        refresh_agent_guarded(
-            workspace_root,
-            db,
-            api,
-            &workspace_config.workspace_id,
-            &runner_config.agent,
-            workspace_config.encryption_password.as_deref(),
-            session,
-        ),
+        refresh_agent_guarded(workspace_root, db, api, &runner_config.agent, session),
     )
     .await?
     {

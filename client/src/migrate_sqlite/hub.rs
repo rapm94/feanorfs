@@ -4,15 +4,15 @@
 use anyhow::{bail, Context, Result};
 use sqlx::Row;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use feanorfs_agent_core::{
     LocalHub, MigrationHubFence, MigrationHubFile, MigrationHubManifest, MigrationHubState,
 };
 
 use super::journal::{
-    self, archive_cache_db, fingerprint_component, fingerprint_component_if_exists, reset_store,
-    save_journal, Fault, MigrationJournal, StorePhase,
+    self, advance, archive_cache_db, fingerprint_component, open_checkpointed, record_fingerprints,
+    resume_phase, Fault, MigrationJournal, StorePhase,
 };
 
 pub(crate) async fn migrate_hub_store(
@@ -22,26 +22,10 @@ pub(crate) async fn migrate_hub_store(
     journal: &mut MigrationJournal,
     fault: Fault,
 ) -> Result<()> {
-    let mut phase = journal
-        .stores
-        .get(key)
-        .map(|s| s.phase)
-        .unwrap_or(StorePhase::Discovered);
-    if phase == StorePhase::Archived {
-        if db_path.exists() {
-            reset_store(key, journal);
-            phase = StorePhase::Discovered;
-        } else {
-            return Ok(());
-        }
-    }
-    if !db_path.exists() {
-        if phase == StorePhase::Verified {
-            fault.inject("before_archive")?;
-            archive_cache_db(db_path, key, root, fault)?;
-        }
+    let archivable = [StorePhase::Verified];
+    let Some(mut phase) = resume_phase(root, db_path, key, journal, fault, &archivable)? else {
         return Ok(());
-    }
+    };
     let stored = journal.stores.get(key).cloned().unwrap_or_default();
     if !stored.db_fingerprint.is_empty() && fingerprint_component(db_path)? != stored.db_fingerprint
     {
@@ -50,30 +34,8 @@ pub(crate) async fn migrate_hub_store(
     let hub_dir = db_path.parent().context("hub parent")?;
 
     if phase == StorePhase::Discovered {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .context("connect hub")?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
-            .await?;
-        let dto = read_hub_dto(&pool).await?;
-        pool.close().await;
-        {
-            let e = journal.stores.entry(key.to_string()).or_default();
-            e.db_fingerprint = fingerprint_component(db_path)?;
-            e.wal_fingerprint = fingerprint_component_if_exists(&PathBuf::from(format!(
-                "{}-wal",
-                db_path.to_string_lossy()
-            )))?;
-            e.shm_fingerprint = fingerprint_component_if_exists(&PathBuf::from(format!(
-                "{}-shm",
-                db_path.to_string_lossy()
-            )))?;
-        }
-        save_journal(root, journal)?;
+        let dto = load_hub_dto(db_path).await?;
+        record_fingerprints(root, db_path, key, journal)?;
         let target = LocalHub::open_for_migration(hub_dir.to_path_buf()).await?;
         let existing = target.migration_db().export_for_migration()?;
         if existing.workspaces.is_empty() || existing == dto {
@@ -82,12 +44,7 @@ pub(crate) async fn migrate_hub_store(
                 target.migration_db().replace_from_migration(&dto)?;
                 fault.inject("after_target_write")?;
             }
-            {
-                let e = journal.stores.entry(key.to_string()).or_default();
-                e.phase = StorePhase::Imported;
-            }
-            save_journal(root, journal)?;
-            phase = StorePhase::Imported;
+            phase = advance(root, key, journal, StorePhase::Imported)?;
         } else {
             bail!("divergent hub state for {key}");
         }
@@ -95,32 +52,24 @@ pub(crate) async fn migrate_hub_store(
     if phase == StorePhase::Imported {
         let verify = LocalHub::open_for_migration(hub_dir.to_path_buf()).await?;
         let exported = verify.migration_db().export_for_migration()?;
-        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .context("connect hub")?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
-            .await?;
-        let dto = read_hub_dto(&pool).await?;
-        pool.close().await;
+        let dto = load_hub_dto(db_path).await?;
         if exported != dto {
             bail!("hub verify failed for {key}");
         }
-        {
-            let e = journal.stores.entry(key.to_string()).or_default();
-            e.phase = StorePhase::Verified;
-        }
-        save_journal(root, journal)?;
-        phase = StorePhase::Verified;
+        phase = advance(root, key, journal, StorePhase::Verified)?;
     }
     if phase == StorePhase::Verified {
         fault.inject("before_archive")?;
         archive_cache_db(db_path, key, root, fault)?;
     }
     Ok(())
+}
+
+async fn load_hub_dto(db_path: &Path) -> Result<MigrationHubState> {
+    let pool = open_checkpointed(db_path).await?;
+    let dto = read_hub_dto(&pool).await?;
+    pool.close().await;
+    Ok(dto)
 }
 
 pub(crate) async fn read_hub_dto(pool: &sqlx::SqlitePool) -> Result<MigrationHubState> {

@@ -85,7 +85,35 @@ pub(super) fn ensure_state_path_lease(root: &Path, state: &Path) -> Result<()> {
     crate::workspace_state_registry::ensure_shared_state_lease(root, slot)
 }
 
-pub(super) fn state_directory_exists(state: &Path) -> Result<bool> {
+/// Directories of one state registry; fails past the bounded slot count.
+pub(crate) fn bounded_slots(
+    entries: fs::ReadDir,
+    registry: &'static str,
+) -> impl Iterator<Item = Result<PathBuf>> {
+    let mut scanned = 0usize;
+    entries.filter_map(move |entry| {
+        let directory = entry
+            .with_context(|| format!("read {registry} entry"))
+            .and_then(|entry| {
+                let kind = entry
+                    .file_type()
+                    .with_context(|| format!("inspect {registry} entry"))?;
+                Ok(kind.is_dir().then(|| entry.path()))
+            })
+            .transpose()?;
+        if directory.is_ok() {
+            scanned = scanned.saturating_add(1);
+            if scanned > MAX_WORKSPACE_STATE_SLOTS {
+                return Some(Err(anyhow::anyhow!(
+                    "{registry} exceeds bounded slot count"
+                )));
+            }
+        }
+        Some(directory)
+    })
+}
+
+pub(crate) fn state_directory_exists(state: &Path) -> Result<bool> {
     match fs::symlink_metadata(state) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => bail!(
@@ -211,21 +239,8 @@ pub(super) fn resolve_workspace_state_in(
         Err(error) => return Err(error).context("search global workspace registry"),
     };
     let mut matches = Vec::new();
-    let mut scanned = 0usize;
-    for entry in entries {
-        let entry = entry.context("read global workspace registry entry")?;
-        if !entry
-            .file_type()
-            .context("inspect global workspace registry entry")?
-            .is_dir()
-        {
-            continue;
-        }
-        scanned = scanned.saturating_add(1);
-        if scanned > MAX_WORKSPACE_STATE_SLOTS {
-            bail!("global workspace registry exceeds bounded slot count");
-        }
-        let candidate = entry.path();
+    for slot in bounded_slots(entries, "global workspace registry") {
+        let candidate = slot?;
         if crate::workspace_state_registry::slot_tombstoned(&candidate)? {
             // Retired state is inert: resolution can never resurrect it.
             continue;
@@ -435,15 +450,7 @@ pub(super) fn write_private_if_changed(path: &Path, bytes: &[u8]) -> Result<()> 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("private state file has no parent")?;
     private_dir(parent)?;
-    #[cfg(unix)]
-    let mut file = {
-        let mut options = atomic_write_file::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
-        options.open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = atomic_write_file::AtomicWriteFile::open(path)?;
+    let mut file = crate::fs_util::open_private(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     file.commit()?;

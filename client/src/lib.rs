@@ -149,6 +149,20 @@ pub async fn open_api_client(
     Ok(api)
 }
 
+/// Opens one configured workspace: its config, runtime database, and hub client.
+pub async fn open_workspace(
+    workspace_root: &Path,
+) -> Result<(
+    crate::local::Config,
+    feanorfs_agent_core::ClientDb,
+    feanorfs_agent_core::ApiClient,
+)> {
+    let config = crate::local::load_config(workspace_root)?;
+    let db = open_client_db(workspace_root).await?;
+    let api = open_api_client(workspace_root, &config).await?;
+    Ok((config, db, api))
+}
+
 /// Open the configured relay transport directly after running mandatory local
 /// metadata migration. Diagnostics use this to prove the tunnel itself rather
 /// than succeeding through a direct LAN endpoint.
