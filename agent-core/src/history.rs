@@ -67,6 +67,29 @@ struct LogCollector<'a, 'b> {
     changed_path_bytes: usize,
 }
 
+impl LogCollector<'_, '_> {
+    async fn changed_paths(
+        &self,
+        snapshot: &feanorfs_common::Snapshot,
+        id: &str,
+    ) -> Result<Vec<String>> {
+        if snapshot.parents.is_empty() {
+            let mut paths: Vec<_> = self.snapshots.load_files(id).await?.into_keys().collect();
+            paths.sort();
+            return Ok(paths);
+        }
+        // Union the diffs across all parents so merge/undo snapshots
+        // report second-parent deltas too.
+        let mut paths = std::collections::BTreeSet::new();
+        for parent in &snapshot.parents {
+            for change in self.snapshots.diff_snapshots(parent, id).await?.changes {
+                paths.insert(change.path);
+            }
+        }
+        Ok(paths.into_iter().collect())
+    }
+}
+
 impl traversal::TraversalVisitor for LogCollector<'_, '_> {
     async fn visit(
         &mut self,
@@ -77,20 +100,13 @@ impl traversal::TraversalVisitor for LogCollector<'_, '_> {
         if self.entries.len() >= self.entry_limit {
             return Ok(traversal::VisitControl::Stop);
         }
-        let changed_paths = if snapshot.parents.is_empty() {
-            let mut paths: Vec<_> = self.snapshots.load_files(id).await?.into_keys().collect();
-            paths.sort();
-            paths
-        } else {
-            // Union the diffs across all parents so merge/undo snapshots
-            // report second-parent deltas too.
-            let mut paths = std::collections::BTreeSet::new();
-            for parent in &snapshot.parents {
-                for change in self.snapshots.diff_snapshots(parent, id).await?.changes {
-                    paths.insert(change.path);
-                }
+        let changed_paths = match self.changed_paths(snapshot, id).await {
+            Ok(paths) => paths,
+            Err(error) if crate::objects::is_pruned(&error) => {
+                tracing::warn!("Files of older snapshots are no longer kept on the hub");
+                return Ok(traversal::VisitControl::Stop);
             }
-            paths.into_iter().collect()
+            Err(error) => return Err(error),
         };
         self.changed_path_count = self
             .changed_path_count

@@ -611,6 +611,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         let limits = walk.limits;
         let mut found = Reachable::new(limits);
         let mut snapshots = Vec::new();
+        let mut accepted: Vec<(String, Vec<String>)> = Vec::new();
         let mut seen = HashSet::new();
         let mut pending = VecDeque::from([id.to_string()]);
         let mut trimmed = false;
@@ -622,10 +623,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             let at_floor = walk.floor.contains(&snapshot_id);
             if walk.reuse_accepted && !required && !at_floor {
                 if let Some(closure) = self.accepted_closure(&snapshot_id).await? {
-                    found.hashes.extend(closure);
-                    if found.hashes.len() > limits.entries {
-                        return Ok(None);
-                    }
+                    accepted.push((snapshot_id, closure));
                     continue;
                 }
             }
@@ -648,6 +646,22 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             }
             snapshots.push((snapshot_id, snapshot.root));
         }
+
+        // A closure that lists an ancestor has its history or left it out on
+        // purpose. The ancestor's own, older closure (an idle agent's base)
+        // would add back what the hub may have deleted since.
+        for (snapshot_id, closure) in &accepted {
+            let covered = accepted.iter().any(|(other, listed)| {
+                other != snapshot_id && listed.binary_search(snapshot_id).is_ok()
+            });
+            if !covered {
+                found.hashes.extend(closure.iter().cloned());
+            }
+        }
+        if found.hashes.len() > limits.entries {
+            return Ok(None);
+        }
+        snapshots.retain(|(snapshot_id, _)| !found.hashes.contains(snapshot_id));
 
         let reused = !found.hashes.is_empty();
         let mut snapshots = snapshots.into_iter();
@@ -786,7 +800,9 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
                     let Some(path) = found.child_path(&prefix, &entry.name)? else {
                         return Ok(false);
                     };
-                    if !found.insert(&leg)? {
+                    // Hidden conflict legs have no recorded size and count as
+                    // empty; conflicts are few and short-lived.
+                    if !found.insert(&leg)? || !found.charge_bytes(size.unwrap_or(0)) {
                         return Ok(false);
                     }
                     if !expand_chunked_files {
@@ -842,7 +858,22 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     /// Acceptance proves only that older history was missing, so the parents
     /// become the durable history floor and later walks stop there.
     pub(crate) async fn publish_reachability(&self, id: &str) -> Result<Vec<String>> {
-        let hashes = self.snapshot_reachability(id, true).await?;
+        let mut hashes = self.snapshot_reachability(id, true).await?;
+        let state = self.ctx.state_dir()?;
+        if history_trim_is_due(&state, &hashes) {
+            let dropped = match self.trim_history(id, &hashes, MAX_HISTORY_BYTES).await {
+                Ok((trimmed, dropped)) => {
+                    hashes = trimmed;
+                    dropped
+                }
+                Err(error) => {
+                    tracing::warn!("Older file versions were not trimmed: {error:#}");
+                    None
+                }
+            };
+            let stamp = dropped.unwrap_or_default();
+            atomic_write_visible(&state, HISTORY_TRIM_STAMP, stamp.as_bytes()).await?;
+        }
         let error = match self.publish_manifest(id, &hashes).await {
             Ok(()) => return Ok(hashes),
             Err(error) => error,
@@ -852,7 +883,6 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         {
             return Err(error);
         }
-        let state = self.ctx.state_dir()?;
         let parents = self.get_snapshot(id).await?.parents;
         let mut floor = read_history_floor(&state).await?;
         if parents.iter().all(|parent| floor.contains(parent)) {
@@ -884,6 +914,79 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             parents.len()
         );
         Ok(shallow)
+    }
+
+    /// Leaves the trees of the oldest snapshots out of the closure `hashes` of
+    /// `id` once file versions that are in neither `id` nor a local ref (such
+    /// as an agent base) exceed `budget` bytes. Returns the smaller closure and
+    /// the root of the newest snapshot left out.
+    ///
+    /// Snapshot ids stay listed, so history and signals stay walkable. The
+    /// result is a subset of `hashes`, so the hub can never lack part of it.
+    /// The hub still keeps what it accepted before for its own retention
+    /// window, which is what makes a recent large deletion undoable.
+    pub(super) async fn trim_history(
+        &self,
+        id: &str,
+        hashes: &[String],
+        budget: u64,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        let known = hashes.iter().map(String::as_str).collect::<HashSet<_>>();
+        let mut whole = crate::object_gc::referenced_snapshots(&self.ctx.state_dir()?).await?;
+        whole.insert(id.to_string());
+        let mut found = Reachable::new(REACHABILITY_LIMITS);
+        let mut snapshots = Vec::new();
+        let mut pending = VecDeque::from([id.to_string()]);
+        while let Some(snapshot_id) = pending.pop_front() {
+            if !known.contains(snapshot_id.as_str()) || found.hashes.contains(&snapshot_id) {
+                continue;
+            }
+            found.insert(&snapshot_id)?;
+            let snapshot = self.get_snapshot(&snapshot_id).await?;
+            pending.extend(snapshot.parents);
+            snapshots.push((
+                whole.contains(&snapshot_id),
+                snapshot.created_at_ms,
+                snapshot.root,
+            ));
+        }
+        let head_root = snapshots.first().map(|(_, _, root)| root.clone());
+        snapshots
+            .sort_by_key(|(whole, created_at_ms, _)| std::cmp::Reverse((*whole, *created_at_ms)));
+
+        let mut dropped = None;
+        for (whole, _, root) in snapshots {
+            if !known.contains(root.as_str()) {
+                continue;
+            }
+            found.begin(REACHABILITY_LIMITS.entries);
+            found.byte_limit = if whole { u64::MAX } else { budget };
+            let kept = match self.add_tree(&mut found, &root, true).await {
+                Ok(true) => true,
+                Ok(false) => {
+                    ensure!(
+                        found.bytes > found.byte_limit,
+                        "history exceeds the reachability walk limits"
+                    );
+                    false
+                }
+                // Another computer trimmed this tree and the hub deleted it.
+                Err(error) if is_pruned(&error) && head_root.as_ref() != Some(&root) => false,
+                Err(error) => return Err(error),
+            };
+            if !kept {
+                found.roll_back();
+            }
+            if whole {
+                found.bytes = 0;
+            } else if !kept {
+                dropped = Some(root);
+                break;
+            }
+        }
+        let mut hashes = found.hashes.into_iter().collect::<Vec<_>>();
+        hashes.sort_unstable();
+        Ok((hashes, dropped))
     }
 
     pub(crate) async fn publish_manifest(&self, id: &str, hashes: &[String]) -> Result<()> {
@@ -1100,6 +1203,8 @@ struct Reachable {
     added: Vec<String>,
     limits: ReachabilityLimits,
     entry_limit: usize,
+    byte_limit: u64,
+    bytes: u64,
     work_items: usize,
     path_bytes: usize,
 }
@@ -1111,6 +1216,8 @@ impl Reachable {
             added: Vec::new(),
             limits,
             entry_limit: limits.entries,
+            byte_limit: u64::MAX,
+            bytes: 0,
             work_items: 0,
             path_bytes: 0,
         }
@@ -1146,6 +1253,11 @@ impl Reachable {
         Ok(true)
     }
 
+    fn charge_bytes(&mut self, size: u64) -> bool {
+        self.bytes = self.bytes.saturating_add(size);
+        self.bytes <= self.byte_limit
+    }
+
     fn charge_work(&mut self, items: usize) -> bool {
         self.work_items = self.work_items.saturating_add(items);
         self.work_items <= self.limits.work_items
@@ -1179,9 +1291,34 @@ fn parse_accepted_closure(id: &str, bytes: &[u8]) -> Option<Vec<String>> {
     canonical_manifest_hashes(id, list).ok()
 }
 
+/// File versions no longer in the folder that a published closure keeps beyond
+/// the hub's own retention window. Every version is stored whole, so without
+/// this bound a hub grows by every build output or log a folder ever held.
+const MAX_HISTORY_BYTES: u64 = 1024 * 1024 * 1024;
+/// Trimming reads every retained tree, so it runs at most daily. The file names
+/// the newest root the last trim left out.
+pub(super) const HISTORY_TRIM_STAMP: &str = "history-trim.stamp";
+const HISTORY_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// True once a day, and whenever `hashes` lists what the last trim left out
+/// again, for example after extending a closure accepted before that trim.
+pub(super) fn history_trim_is_due(state: &std::path::Path, hashes: &[String]) -> bool {
+    let stamp = state.join(HISTORY_TRIM_STAMP);
+    let recent = std::fs::metadata(&stamp)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| {
+            modified
+                .elapsed()
+                .map_or(true, |age| age < HISTORY_TRIM_INTERVAL)
+        });
+    !recent
+        || std::fs::read_to_string(&stamp)
+            .is_ok_and(|dropped| hashes.binary_search(&dropped).is_ok())
+}
+
 /// Ancestors whose objects the hub no longer stores (404) and that are absent
 /// from the local cache: history pruned under an older manifest policy.
-fn is_pruned(error: &anyhow::Error) -> bool {
+pub(crate) fn is_pruned(error: &anyhow::Error) -> bool {
     crate::api::request_error_status(error) == Some(http::StatusCode::NOT_FOUND)
 }
 

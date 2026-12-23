@@ -182,7 +182,7 @@ fn present<T>(result: std::io::Result<T>) -> Result<Option<T>> {
     }
 }
 
-async fn referenced_snapshots(state: &Path) -> Result<HashSet<String>> {
+pub(crate) async fn referenced_snapshots(state: &Path) -> Result<HashSet<String>> {
     let mut refs = HashSet::new();
     for path in [state.join("refs/workspace"), state.join("refs/last-synced")] {
         if let Ok(id) = fs::read_to_string(path).await {

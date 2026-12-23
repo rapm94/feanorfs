@@ -847,7 +847,11 @@ feanorfs undo snapshot_id
 
 `log` prints the short ID, age, author, changed-path count, and message. Add `--json` for full IDs and structured paths. Recognized agent signals render concisely (`signal <from> -> <to> <kind> about <short-id>: <body>`) instead of raw protocol JSON; the `--json` history shape is unchanged. `undo` accepts a reachable full ID or an unambiguous prefix with at least eight characters, then records the restored tree as a new snapshot.
 
-A workspace keeps its whole history until it passes 250,000 stored objects, or about 16 million folder entries on a computer publishing for the first time after joining or updating. Past that point syncing and signals continue, but the files of the oldest snapshots are no longer protected from the hub's cleanup, and those snapshots can stop being available to `log` and `undo`.
+The files in the current folder are always kept. Versions that are no longer in the folder are kept up to 1 GiB per workspace. Above that, a syncing computer stops protecting the files of the oldest snapshots, once a day. The hub deletes such a version when every snapshot that protected it is more than 30 days old and at least 50 newer ones exist, so a recent large deletion can still be undone. A file still used as the starting point of an agent workspace on the syncing computer is kept as well.
+
+After that, `log` ends at the first snapshot whose files are gone, and `undo` cannot restore it. Syncing and signals always continue. The oldest snapshots are treated the same way past 250,000 stored objects, or about 16 million folder entries on a computer publishing for the first time after joining or updating.
+
+Update every computer that syncs the folder: an older release protects its whole history again each time it syncs.
 
 ### Global flags
 

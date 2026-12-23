@@ -1,4 +1,7 @@
-use super::store::{ReachabilityLimits, ReachabilityWalk, REACHABILITY_LIMITS};
+use super::store::{
+    history_trim_is_due, ReachabilityLimits, ReachabilityWalk, HISTORY_TRIM_STAMP,
+    REACHABILITY_LIMITS,
+};
 use super::*;
 use crate::api::ApiClient;
 use crate::ctx::SyncCtx;
@@ -1193,4 +1196,168 @@ async fn grep_tree_respects_budgets_and_secrets() {
             max_bytes_scanned: 16 * 1024 * 1024,
         }
     );
+}
+
+/// Ten commits of the wide folder, each published with its whole history.
+/// Every file version counts four bytes, and each older snapshot adds one that
+/// newer ones lack (the newest of them two).
+async fn ten_wide_commits(
+    ctx: &SyncCtx<'_>,
+    objects: &ObjectStore<'_, '_>,
+) -> Vec<(String, String)> {
+    let mut commits: Vec<(String, String)> = Vec::new();
+    for edit in 1..=10 {
+        let parents = commits.last().map(|(id, _)| id.clone());
+        let commit = wide_commit(ctx, objects, edit, parents.into_iter().collect()).await;
+        publish(objects, &commit.0).await;
+        commits.push(commit);
+    }
+    commits
+}
+
+#[tokio::test]
+async fn trimming_keeps_the_newest_versions_that_fit_and_every_local_ref() {
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let commits = ten_wide_commits(&ctx, &objects).await;
+    let head = &commits[9].0;
+    let full = full_walk(&objects, head).await;
+
+    let (same, dropped) = objects.trim_history(head, &full, 1_000).await.unwrap();
+    assert_eq!((same, dropped), (full.clone(), None));
+
+    let (kept, dropped) = objects.trim_history(head, &full, 12).await.unwrap();
+    assert_eq!(dropped.as_ref(), Some(&commits[6].1));
+    for (index, (id, root)) in commits.iter().enumerate() {
+        assert!(kept.contains(id), "history must stay walkable");
+        assert_eq!(kept.contains(root), index >= 7, "snapshot {index}");
+    }
+    assert!(kept.iter().all(|hash| full.contains(hash)));
+    assert_tree_closed(&objects, &kept).await;
+
+    // An idle agent still needs its whole base to land.
+    let agent = ctx.state_dir().unwrap().join("agents/idle/state");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("base-snapshot"), &commits[0].0).unwrap();
+    let (kept, _) = objects.trim_history(head, &full, 0).await.unwrap();
+    assert!(kept.contains(&commits[0].1) && kept.contains(&commits[9].1));
+    assert!(!kept.contains(&commits[4].1));
+    assert_tree_closed(&objects, &kept).await;
+
+    // Another computer trimmed earlier and the hub deleted what it left out.
+    harness.forget(&ctx, &commits[0].1);
+    harness.forget(&ctx, &commits[5].1);
+    let (kept, dropped) = objects.trim_history(head, &full, 1_000).await.unwrap();
+    assert_eq!(dropped.as_ref(), Some(&commits[5].1));
+    for (index, (_, root)) in commits.iter().enumerate() {
+        assert_eq!(kept.contains(root), index >= 6, "snapshot {index}");
+    }
+    harness.forget(&ctx, &commits[9].1);
+    assert!(objects.trim_history(head, &full, 1_000).await.is_err());
+}
+
+/// `agent land` lists the agent's base first, and its closure predates the trim.
+#[tokio::test]
+async fn an_older_accepted_closure_does_not_bring_trimmed_history_back() {
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let commits = ten_wide_commits(&ctx, &objects).await;
+    let head = &commits[9].0;
+    let full = full_walk(&objects, head).await;
+    let (kept, _) = objects.trim_history(head, &full, 12).await.unwrap();
+    objects.cache_manifest(head, &kept, true).await.unwrap();
+
+    let parents = vec![commits[4].0.clone(), head.clone()];
+    let (landed, landed_root) = wide_commit(&ctx, &objects, 11, parents).await;
+    let hashes = objects.snapshot_reachability(&landed, true).await.unwrap();
+    assert!(hashes.contains(&landed_root) && hashes.contains(&commits[7].1));
+    for (_, root) in &commits[..7] {
+        assert!(!hashes.contains(root));
+    }
+}
+
+#[tokio::test]
+async fn publishing_trims_history_over_the_limit_once_a_day() {
+    const FILE_BYTES: u64 = 60 * 1024 * 1024;
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let stamp = ctx.state_dir().unwrap().join(HISTORY_TRIM_STAMP);
+    let mut commits: Vec<(String, String)> = Vec::new();
+    let mut accepted = Vec::new();
+    for version in 0..24 {
+        if version == 23 {
+            // Older than a day.
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let hash = file_blob(&ctx, format!("build {version}").as_bytes()).await;
+        let file = FileState {
+            path: "app.bin".into(),
+            hash,
+            size: FILE_BYTES,
+            mtime: 0,
+            deleted: false,
+            mode: 0,
+        };
+        let files = HashMap::from([(file.path.clone(), file)]);
+        let bundle = feanorfs_common::flat_to_tree_with_conflicts(&files, &[]).unwrap();
+        let root = objects.put_bundle(&bundle).await.unwrap();
+        let id = objects
+            .put_snapshot(&Snapshot {
+                root: root.clone(),
+                parents: commits
+                    .last()
+                    .map(|(id, _)| id.clone())
+                    .into_iter()
+                    .collect(),
+                author: "test".into(),
+                created_at_ms: version,
+                message: None,
+            })
+            .await
+            .unwrap();
+        accepted = publish(&objects, &id).await;
+        commits.push((id, root));
+        assert!(!history_trim_is_due(&ctx.state_dir().unwrap(), &accepted));
+    }
+    // 17 older versions of 60 MiB fit in 1 GiB.
+    for (index, (id, root)) in commits.iter().enumerate() {
+        assert!(accepted.contains(id));
+        assert_eq!(accepted.contains(root), index >= 6, "version {index}");
+    }
+
+    // A closure from before the trim is trimmed again at once.
+    assert_eq!(std::fs::read_to_string(&stamp).unwrap(), commits[5].1);
+    let mut stale = accepted.clone();
+    stale.push(commits[5].1.clone());
+    stale.sort_unstable();
+    assert!(history_trim_is_due(&ctx.state_dir().unwrap(), &stale));
+}
+
+#[tokio::test]
+async fn log_ends_where_the_hub_no_longer_keeps_files() {
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let commits = ten_wide_commits(&ctx, &objects).await;
+    ctx.api
+        .swap_head(ctx.workspace_id(), None, &commits[9].0)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::history::log(&ctx, 20).await.unwrap().entries.len(),
+        10
+    );
+
+    harness.forget(&ctx, &commits[6].1);
+    let entries = crate::history::log(&ctx, 20).await.unwrap().entries;
+    let listed = entries.iter().map(|entry| &entry.snapshot_id);
+    assert!(listed.eq([&commits[9].0, &commits[8].0]));
 }

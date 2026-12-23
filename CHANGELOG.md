@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Older file versions are kept up to 1 GiB per workspace. Beyond that, the hub
+  deletes the oldest ones once they are over 30 days old and at least 50 newer
+  snapshots exist. Files in the current folder are always kept. Update every
+  computer that syncs the folder: an older release keeps protecting its whole
+  history.
+
 ### Fixed
 
 - `agent run` stops sooner after SIGTERM or Ctrl+C while other machines keep
   publishing. It lands the last edits once instead of chasing up to four newer
   versions first. Changes that did not land stay in the agent's worktree.
+- `log` ends where the hub no longer keeps a snapshot's files instead of failing.
 
 ## [0.12.1](https://github.com/rapm94/feanorfs/compare/v0.12.0...v0.12.1) - 2026-09-03
 
