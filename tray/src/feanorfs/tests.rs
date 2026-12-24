@@ -323,8 +323,6 @@ fn pairing_ready_event_is_strictly_validated() {
 #[cfg(unix)]
 #[test]
 fn canceling_pairing_stops_the_child_without_an_error() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let root = std::env::temp_dir().join(format!(
         "feanorfs-tray-pair-test-{}-{}",
         std::process::id(),
@@ -335,12 +333,10 @@ fn canceling_pairing_stops_the_child_without_an_error() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let script = root.join("fake-feanorfs");
-    std::fs::write(
+    write_executable_script(
             &script,
-            b"#!/bin/sh\nprintf '%s\\n' '{\"event\":\"ready\",\"code\":\"fnp1-2345-6789-ABCD-EFGH\",\"expires_in_seconds\":300}'\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
-        )
-        .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"ready\",\"code\":\"fnp1-2345-6789-ABCD-EFGH\",\"expires_in_seconds\":300}'\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+        );
 
     let (cancel, cancel_rx) = mpsc::channel();
     let mut saw_ready = false;
@@ -491,9 +487,16 @@ fn fake_cli_dir(name: &str) -> PathBuf {
 
 #[cfg(unix)]
 fn write_executable_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A child writes the file. A handle opened here could be copied into a
+    // process another test is starting, and Linux refuses to run a file that
+    // is still open for writing (ETXTBSY).
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[cfg(unix)]
@@ -667,25 +670,10 @@ fn secret_stdin_rejects_line_breaks_without_spawning() {
     let root = fake_cli_dir("bad-secret");
     let script = root.join("fake-feanorfs");
     write_executable_script(&script, "#!/bin/sh\ncat\n");
-    // Linux containers can answer exec of a freshly written file with
-    // ETXTBSY; that is transport noise around the setup, not the
-    // contract under test. Only the invalid-secret rejection must hold.
-    let mut attempts = 0;
-    let error = loop {
-        match CapturedCommand::new(script.as_os_str().to_owned())
-            .secret_stdin(Zeroizing::new("line\nbreak".to_string()))
-            .capture()
-        {
-            Err(error @ CapturedError::InvalidSecret) => break error,
-            Err(CapturedError::Spawn(message))
-                if message.contains("Text file busy") && attempts < 5 =>
-            {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            other => panic!("invalid secret must be rejected without spawning: {other:?}"),
-        }
-    };
+    let error = CapturedCommand::new(script.as_os_str().to_owned())
+        .secret_stdin(Zeroizing::new("line\nbreak".to_string()))
+        .capture()
+        .expect_err("invalid secret must be rejected without spawning");
     assert_eq!(error, CapturedError::InvalidSecret);
     std::fs::remove_dir_all(root).unwrap();
 }
