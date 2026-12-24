@@ -8,6 +8,7 @@ feanorfs_test_support::isolate_test_process!();
 
 pub mod agent;
 pub mod api;
+pub mod build_share;
 #[cfg(feature = "coordination")]
 pub mod claim;
 pub mod conflict_artifacts;
@@ -73,6 +74,7 @@ pub use agent::{
     ScopeChangeRequestKey, ACCEPTED_WORK_SCHEMA_VERSION,
 };
 pub use api::{ApiClient, MIN_SUPPORTED_SERVER_VERSION};
+pub use build_share::{share_build_folders, BuildShareResult};
 #[cfg(feature = "coordination")]
 pub use claim::{bounded_wait, claim_scope, coordinate_pass, finish_work};
 pub use conflict_artifacts::{resolve_artifact, ArtifactRole};

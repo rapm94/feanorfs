@@ -303,6 +303,25 @@ pub fn create_lock_acquire_exclusive(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Like [`create_lock_acquire_exclusive`], but returns `None` instead of
+/// waiting for the current holder.
+pub fn create_lock_try_exclusive(lock_path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .context("open/create state lock file")?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("acquire exclusive state lock"),
+    }
+}
+
 pub fn read_file_required(path: &Path) -> Result<String> {
     if !path.exists() {
         bail!(

@@ -47,8 +47,8 @@ Machine-generated build output is handled by `DEFAULT_IGNORES` or explicit
 | Legacy `.feanorfs/` and `.feanorfsignore` | Imported once into global state, removed from the project, and never transported |
 | `.feanorfs-tmp-*` | Crash-safe sibling write staging; stale files are cleaned automatically |
 | Symlinks | Reported by `status` as sorted, deduplicated skipped paths; links are never followed |
-| Valid `CACHEDIR.TAG` directories | Regeneratable cache trees declared by their owning tools; contents remain untouched on disk |
-| Linked Git worktrees | Nested directories whose `.git` file points at `<repo>/.git/worktrees/<name>` (`git worktree add`, agent tools such as `.claude/worktrees/`); duplicate checkouts, untouched on disk |
+| Valid `CACHEDIR.TAG` directories | Regeneratable cache trees declared by their owning tools; contents stay on disk |
+| Linked Git worktrees | Nested directories whose `.git` file points at `<repo>/.git/worktrees/<name>` (`git worktree add`, agent tools such as `.claude/worktrees/`); duplicate checkouts that stay on disk |
 
 ## Default ignores (`DEFAULT_IGNORES`)
 
@@ -94,6 +94,8 @@ Use `feanorfs ignore <pattern>` for a project-specific artifact directory not in
 Agent tools create one `git worktree` checkout per task inside the project. Each is a full duplicate of the repository, and dozens of them can push a workspace past the 250,000-entry tree and local-state limits. FeanorFS skips any nested directory whose `.git` is a regular file starting with `gitdir:` and naming a path whose parent directory is `worktrees`. The check is structural, so it covers every tool and location without growing `DEFAULT_IGNORES`.
 
 Submodules also use a `.git` file but point at `.git/modules/`; they stay synced. A workspace root that is itself a linked worktree is exempt, as with root `CACHEDIR.TAG`. Uncommitted edits inside a skipped worktree are not mirrored; use `feanorfs agent spawn` for isolated agent work that syncs. Worktree paths tracked before this rule are frozen like newly ignored paths; `prune-ignored` does not yet cover structural skips.
+
+Skipped does not mean unmanaged: identical files in the build folders of these worktrees share disk blocks with the project's own copy, so a dozen worktrees do not cost a dozen `node_modules/`. This never changes contents or deletes anything ([usage.md](usage.md#disk-relief-and-worktree-hygiene)).
 
 ## `CACHEDIR.TAG`
 

@@ -2,14 +2,17 @@
 //!
 //! `disk` is read-only: it reports the bytes held by the working tree, agent
 //! worktrees, object cache, and both local hub blob stores. `gc` performs the
-//! one safe reclaim step (hardlinking identical ciphertext blobs) and
-//! hibernates agents idle for at least the requested number of minutes.
+//! safe reclaim steps: it hardlinks identical ciphertext blobs, hibernates agents
+//! idle for at least the requested number of minutes, and shares blocks between
+//! identical files in the build folders of the workspace and its worktrees.
 
 use anyhow::Result;
 use feanorfs_agent_core::disk::{
     deduplicate_local_blobs, measure_disk_usage, DeduplicateResult, WorkspaceDiskUsage,
 };
-use feanorfs_agent_core::{prune_idle_agents, HibernateResult};
+use feanorfs_agent_core::{
+    prune_idle_agents, share_build_folders, BuildShareResult, HibernateResult,
+};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -26,6 +29,11 @@ pub struct GcResult {
     pub idle_minutes: u64,
     pub deduplication: DeduplicateResult,
     pub hibernated: Vec<HibernateResult>,
+    /// Missing when sharing failed, as `build_folders_error` then tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_folders: Option<BuildShareResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_folders_error: Option<String>,
 }
 
 pub async fn run_disk(current_dir: &Path, json: bool) -> Result<()> {
@@ -57,10 +65,17 @@ pub async fn run_gc(current_dir: &Path, idle_minutes: u64, json: bool) -> Result
     let deduplication = deduplicate_local_blobs(current_dir)?;
     let max_idle = Duration::from_secs(idle_minutes.saturating_mul(60));
     let hibernated = prune_idle_agents(current_dir, max_idle).await?;
+    // The steps above already happened, so a failure here is part of the report.
+    let (build_folders, build_folders_error) = match share_build_folders(current_dir) {
+        Ok(shared) => (Some(shared), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
     let result = GcResult {
         idle_minutes,
         deduplication,
         hibernated,
+        build_folders,
+        build_folders_error,
     };
     if json {
         return output_json(&result);
@@ -85,6 +100,21 @@ pub async fn run_gc(current_dir: &Path, idle_minutes: u64, json: bool) -> Result
                 human_bytes(entry.bytes_freed)
             );
         }
+    }
+    match (&result.build_folders, &result.build_folders_error) {
+        (Some(shared), _) if shared.supported => println!(
+            "Shared {} identical build file(s) between worktrees, reclaiming {}{}.",
+            shared.files_shared,
+            // Linux counts files again that an earlier pass already shared.
+            if cfg!(target_os = "linux") {
+                "up to "
+            } else {
+                ""
+            },
+            human_bytes(shared.bytes_reclaimed)
+        ),
+        (_, Some(error)) => println!("Build files were not shared: {error}."),
+        _ => println!("This disk cannot share identical build files between worktrees."),
     }
     Ok(())
 }

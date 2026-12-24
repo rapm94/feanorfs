@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Git worktrees and agent checkouts no longer store their own copy of identical
+  build files. The background service (hourly) and `feanorfs gc` make matching
+  files in `node_modules/`, `target/`, `.venv/`, and other build folders share
+  disk blocks on APFS, Btrfs, and XFS. Contents, permissions, and times stay the
+  same and nothing is deleted. `FEANORFS_SHARE_BUILD_FOLDERS=0` turns the
+  background pass off.
+
 ### Changed
 
 - Older file versions are kept up to 1 GiB per workspace. Beyond that, the hub

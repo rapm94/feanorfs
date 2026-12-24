@@ -171,22 +171,20 @@ fn is_skipped_subtree(cursor: &mut WalkCursor, directory: &Path) -> bool {
 /// A linked Git worktree (`git worktree add`, agent tools) has a regular `.git`
 /// file naming `<repo>/.git/worktrees/<name>`. It is a disposable duplicate
 /// checkout. Submodule `.git` files point at `.git/modules/` and stay synced.
-fn is_linked_git_worktree(cursor: &mut WalkCursor, directory: &Path) -> bool {
-    let Ok(file) = cursor.open_git_marker(directory) else {
-        return false;
-    };
-    let mut content = String::new();
-    if file.take(4096).read_to_string(&mut content).is_err() {
-        return false;
-    }
-    content
-        .strip_prefix("gitdir:")
-        .and_then(|gitdir| Path::new(gitdir.trim()).parent())
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "worktrees")
+pub(crate) fn is_linked_git_worktree(cursor: &mut WalkCursor, directory: &Path) -> bool {
+    linked_git_dir(cursor, directory).is_some()
 }
 
-fn has_valid_cachedir_tag(cursor: &mut WalkCursor, directory: &Path) -> bool {
+/// The `<repo>/.git/worktrees/<name>` path a linked worktree's `.git` names.
+pub(crate) fn linked_git_dir(cursor: &mut WalkCursor, directory: &Path) -> Option<PathBuf> {
+    let file = cursor.open_git_marker(directory).ok()?;
+    let mut content = String::new();
+    file.take(4096).read_to_string(&mut content).ok()?;
+    let git_dir = Path::new(content.strip_prefix("gitdir:")?.trim());
+    (git_dir.parent()?.file_name()? == "worktrees").then(|| git_dir.to_path_buf())
+}
+
+pub(crate) fn has_valid_cachedir_tag(cursor: &mut WalkCursor, directory: &Path) -> bool {
     let tag = directory.join("CACHEDIR.TAG");
     let Ok(mut file) = cursor.open_regular(&tag) else {
         return false;

@@ -112,6 +112,18 @@ jobs:
           --all-features --locked
       - name: Test agent jail (Linux Landlock)
         run: cargo test -p feanorfs-client --test agent_jail --locked
+      - name: Test block sharing (Btrfs)
+        env:
+          FEANORFS_TEST_REQUIRES_BLOCK_SHARING: "1"
+        run: |
+          sudo apt-get install --yes btrfs-progs
+          volume="$RUNNER_TEMP/btrfs"
+          truncate --size 1G "$volume.img"
+          mkfs.btrfs --quiet "$volume.img"
+          mkdir "$volume"
+          sudo mount -o loop "$volume.img" "$volume"
+          sudo chown "$USER" "$volume"
+          TMPDIR="$volume" cargo test -p feanorfs-agent-core --lib --all-features --locked build_share
       - name: Check core without default features
         run: |
           cargo check -p feanorfs-common --no-default-features --locked
