@@ -158,6 +158,33 @@ fn status_failure_reassures_and_gives_recovery_before_details() {
 }
 
 #[test]
+fn overview_uses_the_additive_contract_when_available() {
+    let expected = feanorfs_common::tray_contract::fixtures::tray_overview_result();
+
+    let actual = overview_or_fallback(Some(expected.clone()), || {
+        panic!("valid overview must not invoke the compatibility fallback")
+    })
+    .unwrap();
+
+    assert_eq!(actual.status.workspace_id, expected.status.workspace_id);
+    assert_eq!(
+        actual.recent.unwrap().workspaces.len(),
+        expected.recent.unwrap().workspaces.len()
+    );
+}
+
+#[test]
+fn overview_falls_back_to_stable_status_for_an_older_cli() {
+    let mut expected = feanorfs_common::tray_contract::fixtures::tray_overview_result();
+    expected.recent = None;
+
+    let actual = overview_or_fallback(None, || Ok(expected.clone())).unwrap();
+
+    assert_eq!(actual.status.workspace_id, expected.status.workspace_id);
+    assert!(actual.recent.is_none());
+}
+
+#[test]
 fn health_report_reads_only_named_statuses_from_doctor_json() {
     let report: HealthReport = serde_json::from_str(
         r#"{

@@ -1,7 +1,8 @@
 use super::identity::{canonical_workspace, revalidate_workspace_identity, workspace_state_id};
 use super::paths::{
-    global_state_root, maintain_workspace, private_dir, resolve_workspace_state_in, write_location,
-    write_private, write_private_if_changed, WorkspaceStateResolution, LEGACY_STATE_DIR,
+    global_state_root, maintain_workspace, private_dir, purge_stale_worktree_temps,
+    resolve_workspace_state_in, write_location, write_private, write_private_if_changed,
+    WorkspaceStateResolution, LEGACY_STATE_DIR,
 };
 use crate::state::LocalStateV1;
 use anyhow::{bail, Context as _, Result};
@@ -109,7 +110,7 @@ pub(crate) fn ensure_workspace_state_in(workspace: &Path, root: &Path) -> Result
         }
         index_record = Some((identity.stable.clone(), canonical));
     }
-    maintain_workspace(workspace, &state)?;
+    let maintained = maintain_workspace(&state)?;
     revalidate_workspace_identity(workspace, identity.as_ref())?;
     // Publish the index after slot maintenance. The migration lock inode
     // persists; dropping the guard only releases its kernel ownership.
@@ -120,6 +121,12 @@ pub(crate) fn ensure_workspace_state_in(workspace: &Path, root: &Path) -> Result
         )?;
     }
     crate::workspace_state_registry::maybe_sweep_retired_state(root);
+    // Walking the worktree can outlast the ten seconds other processes wait
+    // for the migration lock, so it runs after the guard is gone. A folder
+    // without configuration was never synced and has no temps of ours.
+    if maintained && (state.join("config.json").is_file() || workspace.starts_with(root)) {
+        purge_stale_worktree_temps(workspace, &state);
+    }
     Ok(state)
 }
 

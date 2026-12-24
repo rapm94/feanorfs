@@ -1,9 +1,9 @@
 //! Staged download preparation and bounded worktree reconstruction.
 
 use crate::ctx::SyncCtx;
+use crate::fs_util::file_mtime_ms;
 #[cfg(not(unix))]
 use crate::fs_util::{apply_executable_mode, set_readonly};
-use crate::fs_util::{atomic_write_visible, file_mtime_ms};
 use crate::local::CacheEntry;
 use anyhow::{Context, Result};
 use feanorfs_common::{is_safe_rel_path, FileState, SyncResponse};
@@ -15,18 +15,18 @@ use tokio::fs;
 #[cfg(unix)]
 use super::materialize::unix::{
     apply_materialized_file_state, backup_original_no_follow, publish_staged_no_follow,
-    sync_backup_directories, sync_published_directories,
+    sync_parent_directories,
 };
 #[cfg(windows)]
 use super::materialize::windows::open_verified_published_file_async;
 #[cfg(not(unix))]
-use super::materialize::{ensure_materialization_ancestors, sync_file};
+use super::materialize::{ensure_materialization_ancestors, sync_directory_chain, sync_file};
 use super::materialize::{
     must_preserve_materialization_stage, open_materialization_anchors,
     preserve_materialization_stage, remove_empty_destination_tree,
     revalidate_materialization_input_at, revalidate_materialization_inputs, sync_directory,
-    sync_directory_chain, validate_worktree_ancestors, JournalDownload, MaterializationAnchors,
-    MaterializationBackup, MaterializationJournal, PublishedDownload,
+    validate_worktree_ancestors, JournalDownload, MaterializationAnchors, MaterializationBackup,
+    MaterializationJournal, PublishedDownload,
 };
 use super::negotiate::preflight_download_projection;
 use super::pause_sync_test;
@@ -199,7 +199,7 @@ async fn prepare_download(
             path,
             replica_file.size
         );
-        atomic_write_visible(&new_root, path, b"").await?;
+        crate::large_file::write_staged(&staged_path, b"").await?;
         (String::new(), replica_file.size)
     } else {
         tracing::debug!("Preparing download: {} ({} bytes)", path, replica_file.size);
@@ -213,6 +213,9 @@ async fn prepare_download(
         .await?;
         (materialized.plaintext_hash, materialized.size)
     };
+    // Unix flushes each staged directory once for the whole batch, before the
+    // journal records it.
+    #[cfg(not(unix))]
     if let Some(parent) = staged_path.parent() {
         sync_directory_chain(parent, stage).await?;
     }
@@ -284,9 +287,19 @@ async fn activate_prepared_downloads(
         publishing_path: None,
         created_directories: Vec::new(),
     };
+    let anchors = open_materialization_anchors(ctx.base, stage).await?;
+    // Every staged replacement must be durable before the journal says the
+    // worktree may change.
+    #[cfg(unix)]
+    sync_parent_directories(
+        &anchors.stage,
+        prepared
+            .iter()
+            .map(|item| format!("new/{}", item.file.path)),
+    )
+    .await?;
     write_materialization_journal(stage, &journal).await?;
     let backup_root = stage.join("backup");
-    let anchors = open_materialization_anchors(ctx.base, stage).await?;
     let mut backups = Vec::new();
     let mut published = Vec::new();
     let activation: Result<(Vec<CacheEntry>, u32, u32)> = async {
@@ -345,8 +358,7 @@ async fn activate_prepared_downloads(
             let point = format!("before-backup-{}", backups.len() + 1);
             materialization_test_point(ctx, &point).await?;
             #[cfg(unix)]
-            let (original_parent, backup_parent) =
-                backup_original_no_follow(&anchors, path).await?;
+            backup_original_no_follow(&anchors, path).await?;
             #[cfg(not(unix))]
             if let Err(error) = fs::rename(&original, &backup).await {
                 #[cfg(windows)]
@@ -363,17 +375,11 @@ async fn activate_prepared_downloads(
                 backup: backup.clone(),
                 #[cfg(not(unix))]
                 readonly,
-                #[cfg(unix)]
-                original_parent,
-                #[cfg(unix)]
-                backup_parent,
             });
             // Record the namespace mutation before any fallible durability
             // step so rollback still owns the moved original if fsync fails.
             let mutation_point = format!("after-backup-mutation-{}", backups.len());
             materialization_test_point(ctx, &mutation_point).await?;
-            #[cfg(unix)]
-            sync_backup_directories(backups.last().context("missing backup state")?).await?;
             #[cfg(not(unix))]
             if let Some(parent) = backups.last().and_then(|item| item.original.parent()) {
                 sync_directory(parent).await?;
@@ -401,6 +407,16 @@ async fn activate_prepared_downloads(
             .await?;
             let point = format!("after-backup-{}", backups.len());
             materialization_test_point(ctx, &point).await?;
+        }
+
+        // Every moved original must be durable in the stage before anything is
+        // published over it.
+        #[cfg(unix)]
+        if !backups.is_empty() {
+            let moved = || backups.iter().map(|item| item.path.clone());
+            sync_parent_directories(&anchors.base, moved()).await?;
+            sync_parent_directories(&anchors.stage, moved().map(|path| format!("backup/{path}")))
+                .await?;
         }
 
         let mut cache_entries = Vec::with_capacity(prepared.len());
@@ -432,7 +448,7 @@ async fn activate_prepared_downloads(
             // Unix. This prevents an ancestor swap from redirecting the link
             // or subsequent mode/fsync operations outside the workspace.
             #[cfg(unix)]
-            let (published_file, published_directories, created_directories) =
+            let (published_file, identity, created_directories) =
                 publish_staged_no_follow(ctx.base, stage, path).await?;
             #[cfg(not(unix))]
             let publication_created_directories = {
@@ -481,11 +497,9 @@ async fn activate_prepared_downloads(
                 expected,
                 mode_applied: false,
                 #[cfg(unix)]
-                file: published_file,
+                identity,
                 #[cfg(windows)]
                 file: published_file,
-                #[cfg(unix)]
-                directory_chain: published_directories,
                 #[cfg(unix)]
                 created_directories,
                 #[cfg(not(unix))]
@@ -506,9 +520,6 @@ async fn activate_prepared_downloads(
             // the following directory durability step succeeds.
             let mutation_point = format!("after-publish-mutation-{}", published.len());
             materialization_test_point(ctx, &mutation_point).await?;
-            #[cfg(unix)]
-            sync_published_directories(published.last().context("missing publication state")?)
-                .await?;
             #[cfg(not(unix))]
             if let Some(parent) = destination.parent() {
                 sync_directory_chain(parent, ctx.base).await?;
@@ -519,12 +530,9 @@ async fn activate_prepared_downloads(
             let point = format!("after-publish-{}", published.len());
             materialization_test_point(ctx, &point).await?;
             #[cfg(unix)]
-            let actual_mtime = apply_materialized_file_state(
-                &published.last().context("missing publication state")?.file,
-                item.file.mode,
-                !item.hydrated,
-            )
-            .await?;
+            let actual_mtime =
+                apply_materialized_file_state(published_file, item.file.mode, !item.hydrated)
+                    .await?;
             #[cfg(not(unix))]
             {
                 apply_executable_mode(&destination, item.file.mode).await?;
@@ -565,6 +573,15 @@ async fn activate_prepared_downloads(
                 deleted_at: None,
             });
         }
+        // Links and modes must be durable before the journal says activation
+        // finished. Until then recovery accepts any mix of published and
+        // unpublished paths.
+        #[cfg(unix)]
+        sync_parent_directories(
+            &anchors.base,
+            published.iter().map(|item| item.expected.file.path.clone()),
+        )
+        .await?;
         Ok((cache_entries, downloads, placeholders))
     }
     .await;

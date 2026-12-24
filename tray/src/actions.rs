@@ -12,8 +12,8 @@ use crate::feanorfs::{
     agent_land, background_service_managed, background_service_start, background_service_stop,
     check_for_updates, conflicts_keep, conflicts_keep_all, export_recovery_kit,
     forget_unavailable_workspaces, import_recovery_kit, install_update, join_workspace,
-    run_pairing_session, stop_workspace, sync_once, system_health, tray_activate, tray_pause,
-    tray_setup, tray_status, workspace_has_config, PairSessionEvent, UpdateStatus,
+    run_pairing_session, stop_workspace, sync_once, system_health, tray_activate, tray_overview,
+    tray_pause, tray_setup, workspace_has_config, PairSessionEvent, UpdateStatus,
 };
 use crate::menu::MenuAction;
 use crate::model::{unavailable_workspace_count, AppState, SetupKind};
@@ -53,11 +53,11 @@ pub(crate) fn request_status_fetch(state: &mut AppState, proxy: &EventLoopProxy<
     };
     let proxy = proxy.clone();
     std::thread::spawn(move || {
-        let status = tray_status(&workspace);
+        let overview = tray_overview(&workspace);
         let _ = proxy.send_event(Action::StatusReady {
             generation,
             workspace,
-            status,
+            overview,
         });
     });
 }

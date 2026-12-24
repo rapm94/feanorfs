@@ -485,7 +485,9 @@ pub fn maintain_workspace_state(state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn maintain_workspace(workspace: &Path, state: &Path) -> Result<()> {
+/// Runs due private-state maintenance and reports whether it was due, so the
+/// caller can purge worktree temps after it released the migration lock.
+pub(super) fn maintain_workspace(state: &Path) -> Result<bool> {
     let stamp = state.join("maintenance.stamp");
     if fs::metadata(&stamp)
         .ok()
@@ -493,45 +495,50 @@ pub(super) fn maintain_workspace(workspace: &Path, state: &Path) -> Result<()> {
         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
         .is_some_and(|age| age < MAINTENANCE_INTERVAL)
     {
-        return Ok(());
+        return Ok(false);
     }
     maintain_workspace_state(state)?;
-    purge_stale_worktree_temps(workspace, TEMP_RETENTION)?;
-    write_private(&stamp, b"workspace maintenance v1\n")
+    write_private(&stamp, b"workspace maintenance v1\n")?;
+    Ok(true)
 }
 
-pub(super) fn purge_stale_worktree_temps(workspace: &Path, max_age: Duration) -> Result<()> {
-    fn visit(directory: &Path, now: SystemTime, max_age: Duration) -> Result<()> {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+/// Removes abandoned sibling temps. They are only ever written beside synced
+/// paths, so this visits the directories a scan visits and never enters
+/// `node_modules`, `target`, or linked worktrees, which can hold millions of
+/// entries. The ignore rules come from `state` because the walker's own lookup
+/// takes a shared slot lease, which deadlocks under a legacy migration's
+/// exclusive one.
+pub(super) fn purge_stale_worktree_temps(workspace: &Path, state: &Path) {
+    let now = SystemTime::now();
+    let rules = fs::read_to_string(state.join("ignore")).unwrap_or_default();
+    let directories =
+        crate::local::build_workspace_walker_with_ignore_policy(workspace, false, Some(&rules))
+            .build()
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_dir()));
+    for directory in directories {
+        // The walker hides temp names, so list each directory directly.
+        let Ok(entries) = fs::read_dir(directory.path()) else {
+            continue;
         };
-        for entry in entries {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if kind.is_dir() {
-                if matches!(name.as_ref(), ".git" | ".jj" | ".feanorfs") {
-                    continue;
-                }
-                visit(&entry.path(), now, max_age)?;
-            } else if kind.is_file()
-                && name.starts_with(".feanorfs-tmp-")
-                && entry
-                    .metadata()?
-                    .modified()
-                    .ok()
-                    .and_then(|modified| now.duration_since(modified).ok())
-                    .is_some_and(|age| age > max_age)
-            {
+        for entry in entries.flatten() {
+            let abandoned = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".feanorfs-tmp-")
+                && entry.metadata().is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && metadata
+                            .modified()
+                            .ok()
+                            .and_then(|modified| now.duration_since(modified).ok())
+                            .is_some_and(|age| age > TEMP_RETENTION)
+                });
+            if abandoned {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        Ok(())
     }
-    visit(workspace, SystemTime::now(), max_age)
 }
 
 pub(super) fn purge_old_children(directory: &Path, max_age: Duration) -> Result<()> {

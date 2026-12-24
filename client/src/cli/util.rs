@@ -186,11 +186,17 @@ pub fn setup_logging(current_dir: &Path, mode: LoggingMode) -> anyhow::Result<()
     let log_dir = match mode {
         LoggingMode::TrayGlobal => global_root.join("logs"),
         LoggingMode::Standard | LoggingMode::TrayWorkspace => {
-            if feanorfs_agent_core::workspace_is_configured(current_dir) {
-                feanorfs_agent_core::ensure_workspace_state(current_dir)?
-            } else {
-                global_root.join("logs")
-            }
+            // Read-only lookup: choosing a log file must not scan every state
+            // slot or leave a lease in a folder that has no workspace.
+            let configured = feanorfs_agent_core::workspace_has_preferred_state(current_dir)
+                || feanorfs_agent_core::find_workspace_state(current_dir)
+                    .is_ok_and(|state| state.is_some_and(|s| s.join("config.json").is_file()));
+            // A folder recreated at a known path has a slot it may not open;
+            // the command reports that itself, so only the log moves.
+            configured
+                .then(|| feanorfs_agent_core::ensure_workspace_state(current_dir).ok())
+                .flatten()
+                .unwrap_or_else(|| global_root.join("logs"))
         }
     };
     let lock_mode = match mode {

@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshots exist. Files in the current folder are always kept. Update every
   computer that syncs the folder: an older release keeps protecting its whole
   history.
+- Downloads flush the drive once per phase instead of once per file, which
+  makes a first clone much faster on macOS with the same crash guarantees.
+- The macOS watcher uses one recursive watch, so starting to watch a folder
+  with thousands of directories takes milliseconds.
+- The hub drops reachability manifests that a newer one fully covers and
+  returns the freed database space to the disk.
+- The local object cache is pruned at most once a minute per folder and no
+  longer reads every stored manifest to do it.
+- Hourly cleanup of abandoned temporary files skips ignored trees such as
+  `node_modules` and no longer blocks other commands while it runs.
+- Repeated `agent next` and work-status reads no longer rewrite unchanged state.
+- The tray refreshes with one CLI process and rebuilds its menu only when
+  something visible changed.
 
 ### Fixed
 
@@ -27,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Commands no longer wait 1.5 s each time when the hub's saved LAN address is
   outdated: the first command that reaches the hub another way now saves its
   current addresses.
+- Joining or cloning a folder with a few hundred files no longer fails with
+  "Too many open files" under the default macOS limit.
+- Changes made in a large burst while a sync is running are picked up by the
+  next pass instead of waiting for the periodic full scan.
 
 ## [0.12.1](https://github.com/rapm94/feanorfs/compare/v0.12.0...v0.12.1) - 2026-09-03
 

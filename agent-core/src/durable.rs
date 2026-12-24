@@ -89,9 +89,9 @@
 //! - `client/src/tray.rs::write_atomic` — **private** (0o600); replace; **no**
 //!   parent sync (private atomic visibility, correct for a pure cache); agent
 //!   cache with TTL, loss is benign and never coordination-sensitive.
-//! - `agent-core/src/large_file.rs::atomic_write_destination` — public;
-//!   replace; **no** parent sync (atomic visibility); large-file materialized
-//!   content inside the worktree; durability via the materialization commit.
+//! - `agent-core/src/large_file.rs::write_staged` — public; replace; **no**
+//!   parent sync and no drive barrier; staged materialization content, made
+//!   durable by one batch barrier before the activation journal names it.
 //! - `client/src/cli/util.rs::record_service_identity` — public; replace;
 //!   **no** parent sync (atomic visibility); non-secret service identity
 //!   marker.
@@ -364,7 +364,11 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize> DurableJson<T> {
         let mut state: T = serde_json::from_str(&content).context("deserialize state")?;
         let result = f(&mut state)?;
         let json = serde_json::to_string_pretty(&state).context("serialize state")?;
-        atomic_overwrite(&self.state_path, json.as_bytes())?;
+        // Projections re-assert their state on every read; an identical file
+        // needs no new durable write.
+        if json != content {
+            atomic_overwrite(&self.state_path, json.as_bytes())?;
+        }
         Ok(result)
     }
 }

@@ -362,6 +362,34 @@ fn retention_removes_expired_children_and_rotates_oversized_log() {
 }
 
 #[test]
+fn temp_purge_visits_synced_directories_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    let old = std::time::SystemTime::now() - TEMP_RETENTION * 2;
+    let write = |relative: &str, modified: Option<std::time::SystemTime>| {
+        let path = workspace.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        if let Some(modified) = modified {
+            file.set_modified(modified).unwrap();
+        }
+        path
+    };
+    let abandoned = write("src/deep/.feanorfs-tmp-old", Some(old));
+    let active = write("src/deep/.feanorfs-tmp-new", None);
+    let user_file = write("src/deep/notes.txt", Some(old));
+    let ignored = write("node_modules/pkg/.feanorfs-tmp-old", Some(old));
+    let custom = write("cache/.feanorfs-tmp-old", Some(old));
+    let state = tempfile::tempdir().unwrap();
+    fs::write(state.path().join("ignore"), "cache/\n").unwrap();
+
+    purge_stale_worktree_temps(workspace.path(), state.path());
+
+    assert!(!abandoned.exists());
+    assert!(active.exists() && user_file.exists());
+    assert!(ignored.exists() && custom.exists());
+}
+
+#[test]
 fn log_maintenance_skips_a_writer_holding_the_shared_rotation_lock() {
     let state = tempfile::tempdir().unwrap();
     let log = state.path().join("feanorfs.log");

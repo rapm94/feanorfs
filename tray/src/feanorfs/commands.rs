@@ -1,4 +1,6 @@
-use feanorfs_common::tray_contract::{RecentWorkspacesResult, SetupResult, TrayStatusResult};
+use feanorfs_common::tray_contract::{
+    RecentWorkspacesResult, SetupResult, TrayOverviewResult, TrayStatusResult,
+};
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -386,6 +388,47 @@ pub(crate) fn truncate_error(msg: &str) -> String {
         format!("{first_line}…")
     } else {
         format!("{limited}…")
+    }
+}
+
+/// Fetches the complete recurring desktop projection in one CLI process.
+pub fn tray_overview(workspace: &Path) -> Result<TrayOverviewResult, String> {
+    let out = CapturedCommand::new(feanorfs_bin())
+        .args(["--json", "tray", "overview"])
+        .cwd(workspace)
+        .stdout_limit(RECENT_STDOUT_LIMIT)
+        .stderr_limit(DEFAULT_STDERR_LIMIT)
+        .timeout(Duration::from_secs(30))
+        .capture()
+        .map_err(|error| {
+            truncate_error(&format!(
+                "Sync status is unavailable because the FeanorFS command could not start. Your files were not changed. Reinstall FeanorFS and try again. Details: {error}"
+            ))
+        })?;
+    let overview = out
+        .status
+        .success()
+        .then(|| out.decode_json::<TrayOverviewResult>().ok())
+        .flatten();
+    overview_or_fallback(overview, || {
+        // Desktop and CLI installers can be replaced independently. Preserve
+        // the stable status contract when a newer tray runs beside a CLI that
+        // predates `overview`. Keep the last good folder list: the legacy
+        // `recent` command could block behind the registry writer.
+        tray_status(workspace).map(|status| TrayOverviewResult {
+            status,
+            recent: None,
+        })
+    })
+}
+
+pub(crate) fn overview_or_fallback(
+    overview: Option<TrayOverviewResult>,
+    fallback: impl FnOnce() -> Result<TrayOverviewResult, String>,
+) -> Result<TrayOverviewResult, String> {
+    match overview {
+        Some(overview) => Ok(overview),
+        None => fallback(),
     }
 }
 

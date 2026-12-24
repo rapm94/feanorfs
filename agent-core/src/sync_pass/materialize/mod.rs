@@ -71,6 +71,7 @@ pub(crate) async fn sync_directory(path: &Path) -> Result<()> {
     .with_context(|| format!("sync directory {}", display_path.display()))
 }
 
+#[cfg(not(unix))]
 pub(crate) async fn sync_directory_chain(start: &Path, root: &Path) -> Result<()> {
     anyhow::ensure!(
         start.starts_with(root),

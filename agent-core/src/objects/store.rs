@@ -932,7 +932,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         budget: u64,
     ) -> Result<(Vec<String>, Option<String>)> {
         let known = hashes.iter().map(String::as_str).collect::<HashSet<_>>();
-        let mut whole = crate::object_gc::referenced_snapshots(&self.ctx.state_dir()?).await?;
+        let mut whole = crate::object_gc::referenced_snapshots(&self.ctx.state_dir()?)?;
         whole.insert(id.to_string());
         let mut found = Reachable::new(REACHABILITY_LIMITS);
         let mut snapshots = Vec::new();
@@ -1051,7 +1051,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         }
         let state = self.ctx.state_dir()?;
         atomic_write_visible(&state, &format!("manifests/{id}"), manifest.as_bytes()).await?;
-        crate::object_gc::prune(self.ctx.base).await
+        crate::object_gc::prune(&state).await
     }
 
     async fn put_bytes(&self, bytes: &[u8]) -> Result<String> {

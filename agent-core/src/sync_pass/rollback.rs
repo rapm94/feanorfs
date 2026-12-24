@@ -18,10 +18,9 @@ use super::materialize::cleanup_materialization_directories;
 use super::materialize::portable::same_file_identity;
 #[cfg(unix)]
 use super::materialize::unix::{
-    inspect_backup_recovery, open_materialization_anchors, portable_component,
-    remove_created_descendants_for_backup, remove_created_directories_at,
-    remove_recovered_publication_no_follow, restore_backup_no_follow, unlink_regular_at,
-    BackupRecoveryState,
+    inspect_backup_recovery, open_materialization_anchors, remove_created_descendants_for_backup,
+    remove_created_directories_at, remove_recovered_publication_no_follow,
+    restore_backup_no_follow, unlink_published_at, BackupRecoveryState,
 };
 #[cfg(not(windows))]
 use super::materialize::validate_worktree_ancestors;
@@ -633,31 +632,23 @@ pub(crate) async fn rollback_materialization(
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(crate::fs_util::is_absent) =>
                 {
-                    remove_created_directories_at(&published.created_directories)?;
+                    remove_created_directories_at(&anchors.base, &published.created_directories)?;
                     continue;
                 }
                 Err(error) => return Err(error),
             }
-            let parent = published
-                .directory_chain
-                .last()
-                .context("missing anchored publication parent")?;
-            let name = portable_component(
-                published
-                    .expected
-                    .file
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .context("empty materialization path")?,
-            )?;
-            unlink_regular_at(parent, &name, &published.file).with_context(|| {
+            unlink_published_at(
+                &anchors.base,
+                &published.expected.file.path,
+                published.identity,
+            )
+            .with_context(|| {
                 format!(
                     "remove materialized destination {} during rollback",
                     published.destination.display()
                 )
             })?;
-            remove_created_directories_at(&published.created_directories)?;
+            remove_created_directories_at(&anchors.base, &published.created_directories)?;
             continue;
         }
         #[cfg(windows)]

@@ -90,17 +90,18 @@ pub(crate) struct MaterializationBackup {
     pub(crate) backup: PathBuf,
     #[cfg(not(unix))]
     pub(crate) readonly: bool,
-    #[cfg(unix)]
-    pub(crate) original_parent: std::fs::File,
-    #[cfg(unix)]
-    pub(crate) backup_parent: std::fs::File,
 }
+
+/// Device and inode of an entry this transaction created. Rollback compares
+/// identities instead of holding a descriptor per file, so a large batch stays
+/// inside the default 256-descriptor limit on macOS. The staged hard link keeps
+/// a published inode alive, so its number cannot be reused meanwhile.
+#[cfg(unix)]
+pub(crate) type EntryIdentity = (u64, u64);
 
 #[cfg(unix)]
 pub(crate) struct CreatedMaterializationDirectory {
-    pub(crate) parent: std::fs::File,
-    pub(crate) directory: std::fs::File,
-    pub(crate) name: std::ffi::CString,
+    pub(crate) identity: EntryIdentity,
     pub(crate) path: String,
 }
 
@@ -109,15 +110,13 @@ pub(crate) struct PublishedDownload {
     pub(crate) expected: JournalDownload,
     pub(crate) mode_applied: bool,
     #[cfg(unix)]
-    pub(crate) file: std::fs::File,
+    pub(crate) identity: EntryIdentity,
     #[cfg(windows)]
     /// Delete-capable handle for the exact inode published by this
     /// transaction.  Windows rollback must use this handle rather than
     /// reopening the destination path, which may have been replaced by a
     /// user while activation was in flight.
     pub(crate) file: std::fs::File,
-    #[cfg(unix)]
-    pub(crate) directory_chain: Vec<std::fs::File>,
     #[cfg(unix)]
     pub(crate) created_directories: Vec<CreatedMaterializationDirectory>,
     #[cfg(not(unix))]

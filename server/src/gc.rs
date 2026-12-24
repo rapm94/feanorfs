@@ -31,6 +31,13 @@ pub(crate) const ORPHAN_DELETE_WARNING: &str =
 pub(crate) const FAILURE_LOG: &str =
     "GC pass failed; no publication was affected and the next interval retries";
 
+/// Aggregate-only text for a skipped database compaction.
+pub(crate) const RECLAIM_WARNING: &str =
+    "failed to compact the hub database; free pages remain reusable";
+
+/// Smallest amount of unused database space worth a rewrite.
+const MIN_RECLAIM_BYTES: i64 = 64 * 1024 * 1024;
+
 fn is_cancelled(shutdown: &mut Option<&mut watch::Receiver<bool>>) -> bool {
     shutdown
         .as_deref()
@@ -180,6 +187,10 @@ pub async fn run_gc_with_shutdown(
         sweep_blob_batch(&mut live_set, &blobs_dir, &mut hashes, grace, &mut stats).await?;
     }
 
+    drop(live_set);
+    if db.reclaim_free_space(MIN_RECLAIM_BYTES).await.is_err() {
+        tracing::warn!("{RECLAIM_WARNING}");
+    }
     Ok(stats)
 }
 
@@ -690,7 +701,7 @@ mod tests {
             summary(&stats),
             "GC: deleted 7 blobs (4096 bytes), purged 3 tombstones"
         );
-        for message in [ORPHAN_DELETE_WARNING, FAILURE_LOG] {
+        for message in [ORPHAN_DELETE_WARNING, FAILURE_LOG, RECLAIM_WARNING] {
             assert!(!message.contains('/'));
             assert!(!message.contains('{'));
             assert!(!message.contains("workspace"));
