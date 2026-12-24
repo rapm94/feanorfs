@@ -837,6 +837,35 @@ impl Db {
         Ok(GcLiveSet { connection })
     }
 
+    /// Returns free pages to the filesystem once most of the file is unused.
+    /// SQLite otherwise keeps the high-water mark forever. The rewrite copies
+    /// live pages only, so it needs scratch space for those, not for the file.
+    pub(crate) async fn reclaim_free_space(&self, min_free_bytes: i64) -> Result<bool> {
+        let mut connection = self.pool.acquire().await?;
+        let mut pragmas = [0_i64; 3];
+        for (value, pragma) in pragmas.iter_mut().zip([
+            "PRAGMA page_size",
+            "PRAGMA page_count",
+            "PRAGMA freelist_count",
+        ]) {
+            *value = sqlx::query_scalar(pragma)
+                .fetch_one(&mut *connection)
+                .await?;
+        }
+        let [page_size, page_count, free_pages] = pragmas;
+        if free_pages <= page_count / 2 || free_pages.saturating_mul(page_size) < min_free_bytes {
+            return Ok(false);
+        }
+        let compacted = sqlx::query("VACUUM").execute(&mut *connection).await;
+        // A VACUUM that ran out of disk leaves its copy in the WAL, so give
+        // that space back whether or not it succeeded.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut *connection)
+            .await?;
+        compacted?;
+        Ok(true)
+    }
+
     pub async fn purge_old_tombstones(&self, older_than_ms: i64) -> Result<u64> {
         let result = sqlx::query(
             "DELETE FROM files WHERE deleted = 1 AND updated_at < datetime(? / 1000, 'unixepoch')",
@@ -845,6 +874,49 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+
+    fn id(seed: u64) -> String {
+        format!("{seed:064x}")
+    }
+
+    async fn rows(db: &Db) -> Vec<String> {
+        sqlx::query_scalar("SELECT snapshot_id FROM snapshot_manifests ORDER BY snapshot_id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mostly_free_database_returns_its_space() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("db.sqlite");
+        let db = Db::new(&path).await.unwrap();
+        assert!(!db.reclaim_free_space(0).await.unwrap());
+        sqlx::query(
+            "INSERT INTO snapshot_manifests VALUES ('ws', 'bulk', zeroblob(8 * 1024 * 1024), 0)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.store_canonical_manifest("ws", &id(1), &[id(1)])
+            .await
+            .unwrap();
+        db.swap_head("ws", None, &id(1)).await.unwrap();
+        sqlx::query("DELETE FROM snapshot_manifests WHERE snapshot_id = 'bulk'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(!db.reclaim_free_space(i64::MAX).await.unwrap());
+        assert!(db.reclaim_free_space(1024 * 1024).await.unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        assert_eq!(rows(&db).await, [id(1)]);
+        assert_eq!(db.get_head("ws").await.unwrap(), Some(id(1)));
     }
 }
 

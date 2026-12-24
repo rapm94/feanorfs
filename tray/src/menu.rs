@@ -3,13 +3,16 @@
 //! Builds the tray menu from the derived view model and maps menu item ids
 //! back to typed actions. No native windows and no subprocesses.
 
+use crate::feanorfs::workspace_has_config;
 use crate::model::{
-    activity_header, menu_actions_enabled, mirrored_folder_menu_items, unavailable_workspace_count,
-    unmanaged_terminal_watcher_active, AppState,
+    activity_header, menu_actions_enabled, mirrored_folder_menu_items_with,
+    unavailable_workspace_count_with, unmanaged_terminal_watcher_active, AppState,
 };
 use feanorfs_common::tray_contract::TrayStatusResult;
 use muda::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn header_label(status: &TrayStatusResult) -> String {
     if status.paused {
@@ -41,7 +44,16 @@ fn item(id: impl AsRef<str>, label: impl AsRef<str>, enabled: bool) -> MenuItem 
 }
 
 fn append_mirrored_folders(menu: &Menu, state: &AppState, actions_enabled: bool) {
-    let entries = mirrored_folder_menu_items(state);
+    // Each probe spawns the CLI, so answer it once per folder for this rebuild
+    // and share the answer between the rows and the unavailable count.
+    let probed = RefCell::new(HashMap::<PathBuf, bool>::new());
+    let has_config = |path: &Path| {
+        *probed
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| workspace_has_config(path))
+    };
+    let entries = mirrored_folder_menu_items_with(state, has_config);
     if entries.is_empty() {
         return;
     }
@@ -62,7 +74,7 @@ fn append_mirrored_folders(menu: &Menu, state: &AppState, actions_enabled: bool)
     if state
         .recent
         .as_ref()
-        .is_some_and(|recent| unavailable_workspace_count(recent) > 0)
+        .is_some_and(|recent| unavailable_workspace_count_with(recent, has_config) > 0)
     {
         let _ = folders.append(&PredefinedMenuItem::separator());
         let _ = folders.append(&item(

@@ -564,6 +564,25 @@ fn events_project_to_normalized_dirty_paths() {
         event_watch_signal(&rescan, &root, &mut rules),
         Some(WatchSignal::FullRescan)
     );
+    // A notice that names its directory matters only if a scan looks there.
+    for (path, matters) in [
+        ("", true),
+        ("src", true),
+        ("node_modules/pkg", false),
+        (".git/objects", false),
+    ] {
+        let named = rescan.clone().add_path(root.join(path));
+        assert_eq!(
+            event_watch_signal(&named, &root, &mut rules).is_some(),
+            matters,
+            "{path}"
+        );
+        assert_eq!(
+            event_can_change_scan(&named, &root, &mut rules),
+            matters,
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -851,4 +870,19 @@ async fn multiplexed_watcher_isolates_workspace_errors() {
         .await
         .expect("multiplexer task exits")
         .expect("multiplexer exits on None");
+}
+
+#[test]
+fn a_full_queue_records_that_changes_were_dropped() {
+    let (queue, mut signals) = tokio::sync::mpsc::channel(1);
+    let overflowed = std::sync::atomic::AtomicBool::new(false);
+    let dirty = |name: &str| WatchSignal::DirtyPaths(vec![name.to_owned()]);
+
+    super::queue_signal(&queue, &overflowed, dirty("first"));
+    assert!(!overflowed.load(std::sync::atomic::Ordering::Acquire));
+    super::queue_signal(&queue, &overflowed, dirty("dropped"));
+
+    assert!(overflowed.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(signals.try_recv().unwrap(), dirty("first"));
+    assert!(signals.try_recv().is_err());
 }

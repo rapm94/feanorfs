@@ -21,7 +21,7 @@ use dialogs::{
 };
 use feanorfs::{workspace_has_config, HealthReport, UpdateCheckResult};
 use feanorfs_common::tray_contract::{
-    RecentWorkspacesResult, SetupResult, SetupStage, TrayStatusResult, MANAGED_TRAY_ARG,
+    RecentWorkspacesResult, SetupResult, SetupStage, TrayOverviewResult, MANAGED_TRAY_ARG,
 };
 use icons::{icon_for, visual_from_state, TrayVisual};
 use menu::{build_menu, parse_menu_action, MenuAction};
@@ -82,7 +82,7 @@ pub(crate) enum Action {
     StatusReady {
         generation: u64,
         workspace: PathBuf,
-        status: Result<TrayStatusResult, String>,
+        overview: Result<TrayOverviewResult, String>,
     },
     HealthReady {
         workspace: PathBuf,
@@ -283,13 +283,15 @@ fn main() {
                 apply_ui(&st, &tray, &mut visual);
             }
             Action::Refresh => {
-                // Other CLI processes can add or stop folders while the tray is
-                // open. Refresh the shared registry on every UI refresh so a
-                // new mirrored folder appears within one polling interval.
-                st.invalidate_recent();
-                st.cached_recent();
-                if st.adopt_recent_if_unconfigured() {
-                    st.last_status = None;
+                // Without a workspace there is no status fetch to carry the
+                // folder registry, so read it here and adopt a configured one.
+                // With a workspace, the background overview delivers it.
+                if st.workspace.is_none() {
+                    st.invalidate_recent();
+                    st.cached_recent();
+                    if st.adopt_recent_if_unconfigured() {
+                        st.last_status = None;
+                    }
                 }
                 request_status_fetch(&mut st, &proxy);
                 apply_ui(&st, &tray, &mut visual);
@@ -297,7 +299,7 @@ fn main() {
             Action::StatusReady {
                 generation,
                 workspace,
-                status,
+                overview,
             } => {
                 let stale =
                     generation != st.task_generation || st.workspace.as_ref() != Some(&workspace);
@@ -312,9 +314,14 @@ fn main() {
                     return;
                 }
                 st.status_inflight = false;
-                match status {
-                    Ok(s) => {
-                        st.last_status = Some(s);
+                match overview {
+                    Ok(overview) => {
+                        st.last_status = Some(overview.status);
+                        // An unavailable registry (None) keeps the last good list.
+                        if let Some(recent) = overview.recent {
+                            st.recent = Some(recent);
+                            st.recent_fetched_at = Some(Instant::now());
+                        }
                         st.status_failed = false;
                         st.error_message = None;
                     }

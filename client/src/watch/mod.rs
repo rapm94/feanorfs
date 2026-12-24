@@ -19,6 +19,8 @@ use crate::tray_state::{clear_watch_pid, is_paused, write_watch_pid};
 use anyhow::Result;
 use feanorfs_agent_core::local::IgnoreRules;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[doc(hidden)]
@@ -85,6 +87,21 @@ pub struct WatchTarget<'a> {
     pub password: Option<&'a str>,
 }
 
+/// Queues one signal, or records that the queue was full: the dropped paths are
+/// unknown then, so the next pass must scan everything.
+fn queue_signal(
+    queue: &tokio::sync::mpsc::Sender<WatchSignal>,
+    overflowed: &AtomicBool,
+    signal: WatchSignal,
+) {
+    if queue.try_send(signal).is_err() {
+        overflowed.store(true, Ordering::Release);
+        // The loop may have drained the queue before it could see the flag.
+        // Either this wakes it, or a still-full queue will.
+        let _ = queue.try_send(WatchSignal::FullRescan);
+    }
+}
+
 pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
     let WatchTarget {
         api,
@@ -101,23 +118,29 @@ pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
     let mut ignore_rules = IgnoreRules::load(current_dir);
     let mut event_rules = IgnoreRules::load(current_dir);
     let event_root = current_dir.to_path_buf();
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let event_overflowed = Arc::clone(&overflowed);
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         event_rules.refresh();
-        // A watch error can hide changes, so it warrants a pass too.
-        match res {
-            Ok(event) => {
-                if let Some(signal) = event_watch_signal(&event, &event_root, &mut event_rules) {
-                    let _ = tx_clone.try_send(signal);
-                }
-            }
-            Err(_) => {
-                let _ = tx_clone.try_send(WatchSignal::FullRescan);
-            }
+        let signal = match res {
+            Ok(event) => event_watch_signal(&event, &event_root, &mut event_rules),
+            // A watch error can hide changes, so it warrants a pass too.
+            Err(_) => Some(WatchSignal::FullRescan),
+        };
+        if let Some(signal) = signal {
+            queue_signal(&tx_clone, &event_overflowed, signal);
         }
     })?;
 
     let mut pruned = PrunedWatch::new(current_dir);
-    pruned.register_all(&mut watcher)?;
+    // FSEvents always reports whole trees. Each extra watch only restarts the
+    // stream and adds a comparison to every event, so 2,000 directories took 19
+    // seconds to register. One recursive watch covers them at once.
+    if cfg!(target_os = "macos") {
+        pruned.watch_recursively(&mut watcher)?;
+    } else {
+        pruned.register_all(&mut watcher)?;
+    }
     write_watch_pid(current_dir);
     struct WatchPidGuard<'a>(&'a Path);
     impl Drop for WatchPidGuard<'_> {
@@ -186,9 +209,12 @@ pub async fn run_watch(target: WatchTarget<'_>, lazy: bool) -> Result<()> {
                     break;
                 };
                 dirty = true;
-                let signal =
+                let mut signal =
                     coalesce_watch_burst_bounded(first, &mut rx, DEBOUNCE_QUIET_INTERVAL, DEBOUNCE_MAX_WAIT)
                         .await;
+                if overflowed.swap(false, Ordering::AcqRel) {
+                    signal = WatchSignal::FullRescan;
+                }
                 ignore_rules.refresh();
                 // New directories must be watched before later passes, or
                 // their events would only surface at the periodic backstop.

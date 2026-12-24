@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 use super::model::{
-    CreatedMaterializationDirectory, JournalDownload, MaterializationAnchors,
-    MaterializationBackup, PublishedDownload,
+    CreatedMaterializationDirectory, EntryIdentity, JournalDownload, MaterializationAnchors,
 };
+use crate::fs_util::flush_for_batch;
 
 #[cfg(unix)]
 fn open_directory_at_tracked(
@@ -83,7 +83,7 @@ fn open_regular_at(
 }
 
 #[cfg(unix)]
-pub(crate) fn portable_component(value: &str) -> std::io::Result<std::ffi::CString> {
+fn portable_component(value: &str) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(value.as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
 }
@@ -167,23 +167,39 @@ fn open_relative_parent_at(
 }
 
 #[cfg(unix)]
-fn same_open_file(left: &std::fs::File, right: &std::fs::File) -> std::io::Result<bool> {
+fn file_identity(file: &std::fs::File) -> std::io::Result<EntryIdentity> {
     use std::os::unix::fs::MetadataExt as _;
-    let left = left.metadata()?;
-    let right = right.metadata()?;
-    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(unix)]
-pub(crate) fn unlink_regular_at(
+fn same_open_file(left: &std::fs::File, right: &std::fs::File) -> std::io::Result<bool> {
+    Ok(file_identity(left)? == file_identity(right)?)
+}
+
+/// Removes one published destination if it is still the exact inode this
+/// transaction linked there.
+#[cfg(unix)]
+pub(crate) fn unlink_published_at(
+    base: &std::fs::File,
+    relative: &str,
+    identity: EntryIdentity,
+) -> std::io::Result<()> {
+    let destination = open_relative_parent_at(base, relative, false)?;
+    unlink_regular_at(&destination.parent, &destination.final_name, identity)
+}
+
+#[cfg(unix)]
+fn unlink_regular_at(
     parent: &std::fs::File,
     name: &std::ffi::CStr,
-    expected: &std::fs::File,
+    expected: EntryIdentity,
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     let current = open_regular_at(parent, name, false)?;
-    if !same_open_file(&current, expected)? {
+    if file_identity(&current)? != expected {
         return Err(std::io::Error::other(
             "materialized destination identity changed",
         ));
@@ -197,30 +213,38 @@ pub(crate) fn unlink_regular_at(
 
 #[cfg(unix)]
 pub(crate) fn remove_created_directories_at(
+    base: &std::fs::File,
     directories: &[CreatedMaterializationDirectory],
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
+    let missing = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
     for created in directories.iter().rev() {
-        let current = match open_directory_at(&created.parent, &created.name, false) {
+        let RelativeParentAt { parent, final_name } =
+            match open_relative_parent_at(base, &created.path, false) {
+                Ok(parent) => parent,
+                Err(error) if missing(&error) => continue,
+                Err(error) => return Err(error),
+            };
+        let current = match open_directory_at(&parent, &final_name, false) {
             Ok(current) => current,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if !same_open_file(&current, &created.directory)? {
+        if file_identity(&current)? != created.identity {
             return Err(std::io::Error::other(format!(
                 "created materialization directory {} changed identity",
                 created.path
             )));
         }
         // SAFETY: this removes only the proven directory entry from its opened parent.
-        if unsafe {
-            libc::unlinkat(
-                created.parent.as_raw_fd(),
-                created.name.as_ptr(),
-                libc::AT_REMOVEDIR,
-            )
-        } != 0
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), final_name.as_ptr(), libc::AT_REMOVEDIR) }
+            != 0
         {
             let error = std::io::Error::last_os_error();
             if matches!(
@@ -231,7 +255,7 @@ pub(crate) fn remove_created_directories_at(
             }
             return Err(error);
         }
-        created.parent.sync_all()?;
+        parent.sync_all()?;
     }
     Ok(())
 }
@@ -241,7 +265,7 @@ fn backup_original_no_follow_blocking(
     base: std::fs::File,
     stage: std::fs::File,
     relative: &str,
-) -> std::io::Result<(std::fs::File, std::fs::File)> {
+) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     let original = open_relative_parent_at(&base, relative, false)?;
@@ -260,14 +284,14 @@ fn backup_original_no_follow_blocking(
     {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((original.parent, backup.parent))
+    Ok(())
 }
 
 #[cfg(unix)]
 pub(crate) async fn backup_original_no_follow(
     anchors: &MaterializationAnchors,
     relative: &str,
-) -> Result<(std::fs::File, std::fs::File)> {
+) -> Result<()> {
     let base = anchors.base.try_clone()?;
     let stage = anchors.stage.try_clone()?;
     let relative = relative.to_string();
@@ -278,17 +302,49 @@ pub(crate) async fn backup_original_no_follow(
         .with_context(|| format!("back up local path {display}"))
 }
 
+/// Makes every directory entry on the way to `paths` durable: each distinct
+/// ancestor beneath `root` is flushed once, then one barrier on `root` persists
+/// them together with everything already handed to the drive. Directories are
+/// reopened no-follow instead of held; one the user removed meanwhile has
+/// nothing left to persist.
 #[cfg(unix)]
-pub(crate) async fn sync_backup_directories(backup: &MaterializationBackup) -> Result<()> {
-    let original = backup.original_parent.try_clone()?;
-    let staged = backup.backup_parent.try_clone()?;
+pub(crate) async fn sync_parent_directories(
+    root: &std::fs::File,
+    paths: impl IntoIterator<Item = String>,
+) -> Result<()> {
+    let mut directories = std::collections::BTreeSet::new();
+    for path in paths {
+        let mut current = path.as_str();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if !directories.insert(parent.to_string()) {
+                break;
+            }
+            current = parent;
+        }
+    }
+    let root = root.try_clone()?;
     tokio::task::spawn_blocking(move || {
-        original.sync_all()?;
-        staged.sync_all()
+        for relative in directories.iter().rev() {
+            let opened = relative
+                .split('/')
+                .try_fold(root.try_clone()?, |parent, name| {
+                    open_directory_at(&parent, &portable_component(name)?, false)
+                });
+            match opened {
+                Ok(directory) => flush_for_batch(&directory)?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        root.sync_all()
     })
     .await
-    .context("join backup directory sync task")?
-    .context("sync no-follow backup directories")
+    .context("join materialization directory sync task")?
+    .context("sync materialization directories")
 }
 
 #[cfg(unix)]
@@ -471,7 +527,11 @@ fn remove_recovered_publication_no_follow_blocking(
     if !same_open_file(&source, &current)? {
         return Ok(false);
     }
-    unlink_regular_at(&destination.parent, &destination.final_name, &source)?;
+    unlink_regular_at(
+        &destination.parent,
+        &destination.final_name,
+        file_identity(&source)?,
+    )?;
     Ok(true)
 }
 
@@ -601,7 +661,7 @@ fn publish_staged_no_follow_blocking(
     relative: &str,
 ) -> std::io::Result<(
     std::fs::File,
-    Vec<std::fs::File>,
+    EntryIdentity,
     Vec<CreatedMaterializationDirectory>,
 )> {
     use std::os::fd::AsRawFd as _;
@@ -609,7 +669,7 @@ fn publish_staged_no_follow_blocking(
     let anchors = open_materialization_anchors_blocking(base, stage)?;
     let new_name = portable_component("new")?;
     let mut source_parent = open_directory_at(&anchors.stage, &new_name, false)?;
-    let mut destination_chain = vec![anchors.base];
+    let mut destination_parent = anchors.base.try_clone()?;
     let mut created_directories = Vec::new();
     let result = (|| {
         let mut components = relative.split('/').peekable();
@@ -626,11 +686,8 @@ fn publish_staged_no_follow_blocking(
             }
             prefix.push_str(component_text);
             source_parent = open_directory_at(&source_parent, &component, false)?;
-            let destination_parent = destination_chain
-                .last()
-                .ok_or_else(|| std::io::Error::other("missing destination directory"))?;
             let (directory, created) =
-                open_directory_at_tracked(destination_parent, &component, true).map_err(
+                open_directory_at_tracked(&destination_parent, &component, true).map_err(
                     |error| {
                         std::io::Error::new(
                             error.kind(),
@@ -640,20 +697,16 @@ fn publish_staged_no_follow_blocking(
                 )?;
             if created {
                 created_directories.push(CreatedMaterializationDirectory {
-                    parent: destination_parent.try_clone()?,
-                    directory: directory.try_clone()?,
-                    name: component.clone(),
+                    identity: file_identity(&directory)?,
                     path: prefix.clone(),
                 });
             }
-            destination_chain.push(directory);
+            destination_parent = directory;
         }
         let final_name = final_name
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty path"))?;
         let source = open_regular_at(&source_parent, &final_name, false)?;
-        let destination_parent = destination_chain
-            .last()
-            .ok_or_else(|| std::io::Error::other("missing destination directory"))?;
+        let identity = file_identity(&source)?;
 
         // SAFETY: both descriptors and the NUL-terminated component remain valid.
         if unsafe {
@@ -668,7 +721,7 @@ fn publish_staged_no_follow_blocking(
         {
             return Err(std::io::Error::last_os_error());
         }
-        let destination = match open_regular_at(destination_parent, &final_name, true) {
+        let destination = match open_regular_at(&destination_parent, &final_name, true) {
             Ok(file) => file,
             Err(error) => {
                 // SAFETY: removes only the entry in the opened destination directory.
@@ -678,7 +731,7 @@ fn publish_staged_no_follow_blocking(
                 return Err(error);
             }
         };
-        if !same_open_file(&source, &destination)? {
+        if file_identity(&destination)? != identity {
             // SAFETY: same anchored destination as above.
             unsafe {
                 libc::unlinkat(destination_parent.as_raw_fd(), final_name.as_ptr(), 0);
@@ -687,12 +740,12 @@ fn publish_staged_no_follow_blocking(
                 "staged download changed during no-follow publication",
             ));
         }
-        Ok(destination)
+        Ok((destination, identity))
     })();
     match result {
-        Ok(destination) => Ok((destination, destination_chain, created_directories)),
+        Ok((destination, identity)) => Ok((destination, identity, created_directories)),
         Err(error) => {
-            let _ = remove_created_directories_at(&created_directories);
+            let _ = remove_created_directories_at(&anchors.base, &created_directories);
             Err(error)
         }
     }
@@ -705,7 +758,7 @@ pub(crate) async fn publish_staged_no_follow(
     relative: &str,
 ) -> Result<(
     std::fs::File,
-    Vec<std::fs::File>,
+    EntryIdentity,
     Vec<CreatedMaterializationDirectory>,
 )> {
     let base = base.to_path_buf();
@@ -718,31 +771,14 @@ pub(crate) async fn publish_staged_no_follow(
         .with_context(|| format!("publish staged download {display_relative}"))
 }
 
-#[cfg(unix)]
-pub(crate) async fn sync_published_directories(published: &PublishedDownload) -> Result<()> {
-    let directories = published
-        .directory_chain
-        .iter()
-        .map(std::fs::File::try_clone)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    tokio::task::spawn_blocking(move || {
-        for directory in directories.iter().rev() {
-            directory.sync_all()?;
-        }
-        Ok::<_, std::io::Error>(())
-    })
-    .await
-    .context("join published-directory sync task")??;
-    Ok(())
-}
-
+/// Applies the synced mode through the published descriptor. The change is
+/// flushed for the batch; `sync_parent_directories` supplies the barrier.
 #[cfg(unix)]
 pub(crate) async fn apply_materialized_file_state(
-    file: &std::fs::File,
+    file: std::fs::File,
     mode: u32,
     readonly: bool,
 ) -> Result<i64> {
-    let file = file.try_clone()?;
     tokio::task::spawn_blocking(move || -> Result<i64> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -759,7 +795,7 @@ pub(crate) async fn apply_materialized_file_state(
             permissions.set_readonly(true);
         }
         file.set_permissions(permissions)?;
-        file.sync_all()?;
+        flush_for_batch(&file)?;
         let metadata = file.metadata()?;
         Ok(metadata
             .modified()

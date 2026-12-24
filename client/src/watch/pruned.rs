@@ -55,11 +55,24 @@ pub fn event_warrants_sync_under(event: &Event, root: &Path) -> bool {
 }
 
 /// Whether an event can change what a scan reports. Rescan notices mean the
-/// operating system dropped events and usually name no path.
+/// operating system dropped events, below the named directory if there is one.
 pub fn event_can_change_scan(event: &Event, root: &Path, rules: &mut IgnoreRules) -> bool {
-    event.need_rescan()
-        || (event_warrants_sync_under(event, root)
-            && !event.paths.iter().all(|path| rules.ignores(path)))
+    if event.need_rescan() {
+        return !rescan_is_ignored(event, root, rules);
+    }
+    event_warrants_sync_under(event, root) && !event.paths.iter().all(|path| rules.ignores(path))
+}
+
+/// macOS names the directory whose events it dropped. A large build is enough
+/// to cause that, and a scan would never look inside an ignored one.
+fn rescan_is_ignored(event: &Event, root: &Path, rules: &mut IgnoreRules) -> bool {
+    !event.paths.is_empty()
+        && event.paths.iter().all(|path| {
+            path.strip_prefix(root).is_ok_and(|relative| {
+                !relative.as_os_str().is_empty()
+                    && (!path_warrants_sync(relative) || rules.ignores(path))
+            })
+        })
 }
 
 /// Projects one filesystem event onto what the watcher must do: nothing, the
@@ -71,7 +84,7 @@ pub(crate) fn event_watch_signal(
     rules: &mut IgnoreRules,
 ) -> Option<WatchSignal> {
     if event.need_rescan() {
-        return Some(WatchSignal::FullRescan);
+        return (!rescan_is_ignored(event, root, rules)).then_some(WatchSignal::FullRescan);
     }
     if matches!(event.kind, EventKind::Access(_)) {
         return None;
@@ -316,12 +329,14 @@ impl PrunedWatch {
         if let Err(error) = registrar.register(dir, RecursiveMode::NonRecursive) {
             self.watched.remove(dir);
             tracing::warn!("Directory watch failed, falling back to recursive: {error}");
-            return self.fall_back_to_recursive(registrar);
+            return self.watch_recursively(registrar);
         }
         Ok(())
     }
 
-    fn fall_back_to_recursive(
+    /// Replaces every directory watch with one recursive watch on the root.
+    /// Events from ignored trees then reach the callback, which drops them.
+    pub(crate) fn watch_recursively(
         &mut self,
         registrar: &mut impl WatchRegistrar,
     ) -> notify::Result<()> {

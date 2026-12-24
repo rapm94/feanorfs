@@ -158,13 +158,20 @@ pub async fn work_status(ctx: &SyncCtx<'_>, input: WorkStatusInput) -> Result<Wo
     let signals = signals_since(ctx, state.cursor.as_deref(), WORK_OBSERVE_LIMIT).await?;
     let rebuild = rebuild_requested || signals.cursor_reset;
     let messages_processed = apply_batch(&mut state, &signals.messages, rebuild);
+    // An observation that found nothing new leaves the stored projection
+    // byte-identical, so repeated status reads cost no durable write.
+    let observed_nothing = !rebuild
+        && signals.messages.is_empty()
+        && state.cursor.as_deref() == Some(signals.cursor.as_str());
     state.cursor = Some(signals.cursor);
     // A deliberate rebuild that covered the closure without bound exhaustion
     // leaves `incomplete` false (apply_batch re-marks it on drops/evictions;
     // a truncated window re-marks it via cursor_reset). Normal status keeps
     // the sticky-incomplete flag across store-driven resets.
     state.incomplete = state.incomplete || signals.cursor_reset;
-    state.updated_at_ms = now_ms();
+    if !observed_nothing {
+        state.updated_at_ms = now_ms();
+    }
     store.update(|persisted| {
         if !rebuild_requested {
             state.incomplete |= persisted.incomplete;

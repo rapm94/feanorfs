@@ -206,6 +206,28 @@ pub(crate) async fn sync_parent_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Hands one file or directory to the drive without waiting for the drive to
+/// persist it. macOS `File::sync_all` is `F_FULLFSYNC`, which drains the whole
+/// drive cache every time, so a batch calls this per entry and then `sync_all`
+/// once on the same volume before relying on any entry. Elsewhere this is
+/// `sync_all`.
+pub(crate) fn flush_for_batch(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the descriptor stays open for the duration of the call.
+        while unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    file.sync_all()
+}
+
 async fn create_temp_file(tmp_dir: &Path, stem: &str) -> Result<(PathBuf, fs::File)> {
     let mut attempt = 0_u64;
     loop {

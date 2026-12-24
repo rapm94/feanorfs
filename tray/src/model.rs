@@ -367,10 +367,6 @@ pub(crate) fn workspace_switch_item_with(
     }
 }
 
-pub(crate) fn mirrored_folder_menu_items(state: &AppState) -> Vec<MirroredFolderMenuItem> {
-    mirrored_folder_menu_items_with(state, workspace_has_config)
-}
-
 pub(crate) fn mirrored_folder_menu_items_with(
     state: &AppState,
     has_config: impl Fn(&Path) -> bool + Copy,
@@ -518,7 +514,11 @@ pub(crate) fn menu_revision(state: &AppState) -> u64 {
     state.resolution_inflight.hash(&mut hasher);
     state.update_inflight.hash(&mut hasher);
     if let Some(status) = state.last_status.as_ref() {
-        serde_json::to_vec(status)
+        // The watcher rewrites `reported_at_ms` on every heartbeat; the menu
+        // never shows it, so it must not force a rebuild.
+        let mut status = status.clone();
+        status.reported_at_ms = None;
+        serde_json::to_vec(&status)
             .expect("tray status is serializable")
             .hash(&mut hasher);
     }
@@ -607,6 +607,19 @@ mod tests {
         assert_eq!(menu_revision(&state), initial);
 
         state.last_status.as_mut().unwrap().paused = true;
+        assert_ne!(menu_revision(&state), initial);
+    }
+
+    #[test]
+    fn heartbeat_timestamp_does_not_change_menu_revision() {
+        let mut state = AppState::new(Some(PathBuf::from("/tmp/test")));
+        state.last_status = Some(make_status("idle", false));
+        let initial = menu_revision(&state);
+
+        state.last_status.as_mut().unwrap().reported_at_ms = Some(1_700_000_000_000);
+        assert_eq!(menu_revision(&state), initial);
+
+        state.last_status.as_mut().unwrap().mirror_state = "syncing".into();
         assert_ne!(menu_revision(&state), initial);
     }
 

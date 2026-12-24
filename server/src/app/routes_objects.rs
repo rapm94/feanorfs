@@ -9,6 +9,8 @@ use axum::{
 };
 use feanorfs_common::{is_valid_hash, HeadResponse, SwapHeadRequest};
 
+const DOWNLOAD_BUFFER_BYTES: usize = 256 * 1024;
+
 pub(super) async fn handle_download(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -26,8 +28,22 @@ pub(super) async fn handle_download(
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    Ok(axum::body::Body::from_stream(
-        tokio_util::io::ReaderStream::new(file),
+    let length = file
+        .metadata()
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "failed to inspect blob file");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .len();
+    // Each read is one blocking-pool hop, so the 4 KiB default costs thousands
+    // of hops per chunk. Small blobs still get a buffer of their own size.
+    let capacity = usize::try_from(length)
+        .unwrap_or(DOWNLOAD_BUFFER_BYTES)
+        .clamp(1, DOWNLOAD_BUFFER_BYTES);
+    Ok((
+        [(axum::http::header::CONTENT_LENGTH, length)],
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, capacity)),
     ))
 }
 

@@ -244,6 +244,9 @@ pub async fn materialize(
     })
 }
 
+/// Writes one verified file into a staging area. The content reaches the drive
+/// but may sit in its volatile cache: the caller must `sync_all` the staging
+/// directory before publishing anything from it.
 pub(crate) async fn materialize_to(
     ctx: &SyncCtx<'_>,
     relative_path: &str,
@@ -265,7 +268,7 @@ pub(crate) async fn materialize_to(
         if expected_size != 0 && plaintext.len() as u64 != expected_size {
             bail!("downloaded file size mismatch for {relative_path}");
         }
-        atomic_write_destination(destination, &plaintext).await?;
+        write_staged(destination, &plaintext).await?;
         return Ok(MaterializedFile {
             plaintext_hash: hash_bytes(&plaintext),
             size: plaintext.len() as u64,
@@ -300,9 +303,7 @@ pub(crate) async fn materialize_to(
     {
         bail!("chunked file integrity check failed for {relative_path}");
     }
-    temporary.flush().await?;
-    temporary.sync_all().await?;
-    drop(temporary);
+    flush_staged(temporary).await?;
     tokio::fs::rename(&temporary_path, destination).await?;
     guard.disarm();
     Ok(MaterializedFile {
@@ -553,18 +554,25 @@ async fn download_verified(ctx: &SyncCtx<'_>, hash: &str, max_bytes: usize) -> R
 /// content into the worktree via a sibling temp file, data sync, and atomic
 /// rename, without a parent-directory sync. Worktree durability is provided by
 /// the materialization commit's directory sync, never on the hot path.
-async fn atomic_write_destination(destination: &Path, bytes: &[u8]) -> Result<()> {
+/// Atomically replaces `destination` inside a staging area, with the same
+/// deferred drive barrier as [`materialize_to`].
+pub(crate) async fn write_staged(destination: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let (temporary_path, mut temporary) = create_temp(destination).await?;
     let mut guard = crate::fs_util::TempFileGuard::new(temporary_path.clone());
     temporary.write_all(bytes).await?;
-    temporary.flush().await?;
-    temporary.sync_all().await?;
-    drop(temporary);
+    flush_staged(temporary).await?;
     tokio::fs::rename(&temporary_path, destination).await?;
     guard.disarm();
+    Ok(())
+}
+
+async fn flush_staged(mut file: tokio::fs::File) -> Result<()> {
+    file.flush().await?;
+    let file = file.into_std().await;
+    tokio::task::spawn_blocking(move || crate::fs_util::flush_for_batch(&file)).await??;
     Ok(())
 }
 
