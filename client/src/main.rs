@@ -60,7 +60,8 @@ pub(crate) enum Commands {
     },
     /// Report local storage held by the workspace, agents, cache, and hubs.
     Disk,
-    /// Deduplicate local hub blobs and hibernate agents idle for N minutes.
+    /// Reclaim disk space: share identical build files between worktrees, link
+    /// duplicate hub blobs, and hibernate agents idle for N minutes.
     Gc {
         #[arg(long, default_value_t = 30)]
         idle_minutes: u64,

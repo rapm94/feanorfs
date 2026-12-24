@@ -11,7 +11,7 @@ use feanorfs_agent_core::objects::ObjectStore;
 use feanorfs_agent_core::{wait_for_head_change, HeadWaitOutcome};
 use feanorfs_common::{PeerEventKind, TreeChange, MAX_TREE_OUTPUT_PATHS};
 
-use super::{run_watch, WatchTarget, WATCH_BACKOFF};
+use super::{build_share, run_watch, WatchTarget, WATCH_BACKOFF};
 
 /// Default interval between supervisor-registry refreshes in the multiplexed
 /// watcher.
@@ -47,10 +47,26 @@ type WatchHeartbeat = Option<Arc<StdMutex<WatchAllHeartbeat>>>;
 ///
 /// `refresh_workspaces` returns `Ok(None)` to stop the multiplexer; the
 /// supervisor normally ends it by terminating the process.
-pub async fn run_multiplexed_watch<F>(refresh_workspaces: F) -> Result<()>
+///
+/// Once an hour it also shares blocks between identical build files, unless
+/// `FEANORFS_SHARE_BUILD_FOLDERS=0`.
+pub async fn run_multiplexed_watch<F>(mut refresh_workspaces: F) -> Result<()>
 where
     F: FnMut() -> Result<Option<Vec<PathBuf>>>,
 {
+    let watched = build_share::WatchedWorkspaces::default();
+    let sharing =
+        build_share::is_enabled().then(|| tokio::spawn(build_share::run(Arc::clone(&watched))));
+    let refresh_workspaces = move || {
+        let workspaces = refresh_workspaces()?;
+        if let Some(workspaces) = &workspaces {
+            watched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone_from(workspaces);
+        }
+        Ok(workspaces)
+    };
     let state_root = match feanorfs_agent_core::global_state_root() {
         Ok(root) => Some(root),
         Err(error) => {
@@ -63,25 +79,30 @@ where
             root.join(WATCH_ALL_STATUS_FILE),
         )))
     });
-    run_multiplexed_watch_with_optional_features(
+    let result = run_multiplexed_watch_with_optional_features(
         MULTIPLEX_REFRESH_INTERVAL,
         refresh_workspaces,
         Arc::new(|workspace: PathBuf| {
             Box::pin(run_workspace_watch(workspace)) as BoxFuture<'static, Result<()>>
         }),
         Arc::new(|failures: u32| WATCH_BACKOFF.delay(failures)),
-        |active: &[PathBuf]| {
-            let keep = active.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-            if let Err(error) = feanorfs_agent_core::release_state_leases_except(&keep) {
-                tracing::warn!(
-                    "releasing removed multiplexed workspace-state leases failed: {error:#}"
-                );
-            }
-        },
+        release_leases,
         heartbeat,
         state_root,
     )
-    .await
+    .await;
+    if let Some(sharing) = sharing {
+        sharing.abort();
+    }
+    result
+}
+
+/// Lets `retire` take the state of every workspace that is not in `active`.
+pub(super) fn release_leases(active: &[PathBuf]) {
+    let keep = active.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    if let Err(error) = feanorfs_agent_core::release_state_leases_except(&keep) {
+        tracing::warn!("releasing removed multiplexed workspace-state leases failed: {error:#}");
+    }
 }
 
 /// Testable core without the production-only heartbeat and peer watchers.

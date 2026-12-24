@@ -5,6 +5,7 @@
 //! supervisor loop. This module runs one workspace: debounced passes, head
 //! wakeups, the rescan backstop, and sync retry backoff.
 
+mod build_share;
 mod multiplex;
 mod pruned;
 

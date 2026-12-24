@@ -915,7 +915,7 @@ feanorfs agent next [--for <NAME>]           # what is in flight + the next comm
 
 | Subcommand | Description |
 |---|---|
-| `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; ignored paths such as `node_modules/` are not copied |
+| `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; top-level `node_modules/`, `.venv/`, `.next/`, and `target/` are cloned only where that copies no data; other ignored paths are left out |
 | `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
 | `claim` | Claim the paths you are about to edit and wait for the coordinator's decision. Exits 0 when held or accepted, 3 when still pending, 4 when you and another agent wait for each other's scope (run `done`, then claim again), 1 when rejected. |
 | `done` | Wait for your edits to land, then settle and complete every task you hold. `agent run` does this on a clean exit. |
@@ -1275,17 +1275,48 @@ get a local checkout; every other service stays virtual.
 
 ```bash
 feanorfs disk                         # working tree, agents, cache, local hub blobs
-feanorfs gc [--idle-minutes 30]       # hardlink duplicate blobs; hibernate idle agents
+feanorfs gc [--idle-minutes 30]       # share build files; link duplicate blobs; hibernate idle agents
 feanorfs agent hibernate <NAME>       # remove regeneratable build trees from one agent
 feanorfs agent prune [--idle-minutes 30]
 ```
 
-`disk` is read-only. `gc` performs the one safe reclaim step—hardlinking
-identical ciphertext blobs—then hibernates agents that have been idle for at
-least the requested window. Hibernation removes regeneratable build artifacts;
-it never deletes snapshots or agent metadata. `agent spawn` uses CoW reflink
-cloning where the filesystem supports it and falls back to a byte copy
-otherwise.
+`disk` is read-only. `gc` hardlinks identical ciphertext blobs, hibernates
+agents that have been idle for at least the requested window, and shares build
+files between worktrees. Hibernation removes regeneratable build artifacts; it
+never deletes snapshots or agent metadata.
+
+**Build folders in worktrees.** Each Git worktree and agent checkout has its own
+`node_modules/`, `target/`, or `.venv/`, usually almost identical to the one in
+your project. FeanorFS makes identical files of 16 KiB or more in those folders
+share the same disk blocks. No path is deleted: each keeps its contents,
+permissions, and modification time, and later edits affect only the file you
+edit. It works with any package manager or build tool.
+
+- The background service does this 10 minutes after it starts and then every
+  hour (not with `FEANORFS_MULTIPLEX_WATCHER=0`). Set
+  `FEANORFS_SHARE_BUILD_FOLDERS=0` for the service to turn it off; `feanorfs gc`
+  still does it on request.
+- It covers worktrees inside the project (such as `.claude/worktrees/`), agent
+  checkouts, and a mirrored folder that is itself a linked worktree, which is
+  compared with the checkout it came from. Build folders in the project itself
+  are read, never changed.
+- Files changed in the last 10 minutes wait for a later pass. On macOS, files
+  that a program can still write to, that were ever rewritten in place (such as
+  databases and logs), or that carry access lists or quarantine flags are left
+  as they are. Writers running as another user, such as through `sudo`, cannot be
+  seen; only the 10 minutes protect their files.
+- If a program writes to a file in the instant it is being shared and the edit
+  cannot be put in place, that version is kept in
+  `~/.feanorfs/build-share-kept-<time>/` and the service log says so. FeanorFS
+  never deletes that folder; remove it yourself once you no longer need it.
+- It needs APFS on the volume that holds `~/.feanorfs` (macOS), or Btrfs or XFS
+  with reflink support (Linux). Elsewhere files stay as they are.
+- `du` and Finder still count shared files in full; free disk space shows the
+  difference. Local Time Machine snapshots can hold on to the reclaimed space
+  until they expire.
+
+`agent spawn` uses CoW reflink cloning where the filesystem supports it and
+falls back to a byte copy otherwise.
 
 ### `conflicts` — list, compare, resolve
 
@@ -1482,6 +1513,7 @@ variables change normal behavior:
 | `FEANORFS_HOME` | Override the `~/.feanorfs` state root for isolated automation, tests, and containers. |
 | `FEANORFS_CREDENTIAL_STORE=file` | Use the explicit keyring-free private-file credential fallback instead of an OS credential store. |
 | `FEANORFS_MULTIPLEX_WATCHER=0` | Opt out of the shared `service watch-all` watcher and run one supervised watcher per workspace instead (`false`/`no`/`off` are equivalent). |
+| `FEANORFS_SHARE_BUILD_FOLDERS=0` | Stop the background service from sharing disk blocks between identical build files in worktrees (`false`/`no`/`off` are equivalent). |
 | `FEANORFS_NO_LAUNCH=1` | Skip the installer's automatic tray launch and print the CLI setup path instead; intended for root, headless, and container installs. |
 | `FEANORFS_AGENT` | Agent identity for signal senders and nested coordination commands. |
 | `FEANORFS_WORKSPACE_ROOT` | Absolute shared control root set for an `agent run` child. |

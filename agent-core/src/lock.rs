@@ -22,7 +22,7 @@ impl std::fmt::Display for LockContentionError {
 
 impl std::error::Error for LockContentionError {}
 
-fn lock_contention(message: String) -> anyhow::Error {
+pub(crate) fn lock_contention(message: String) -> anyhow::Error {
     LockContentionError { message }.into()
 }
 

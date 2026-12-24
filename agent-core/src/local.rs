@@ -27,10 +27,12 @@ pub use scan::{
     scan_local_directory, scan_local_directory_with_opts, scan_local_directory_with_policy,
     scan_local_directory_with_symlinks,
 };
-pub(crate) use walker::portable_rel_path;
 pub use walker::{
     build_workspace_walker, build_workspace_walker_with_ignore_policy, is_always_excluded,
     normalize_path_nfc, IgnoreRules, DEFAULT_IGNORES,
+};
+pub(crate) use walker::{
+    has_valid_cachedir_tag, is_linked_git_worktree, linked_git_dir, portable_rel_path,
 };
 
 #[derive(Debug, Clone)]
