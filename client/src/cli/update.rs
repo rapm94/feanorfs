@@ -2,7 +2,7 @@ use anyhow::{ensure, Context as _};
 use reqwest::Url;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -286,8 +286,20 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> anyhow::Result<()> {
     let file = std::fs::File::open(path).context("open downloaded archive")?;
     let mut reader = std::io::BufReader::new(file).take(MAX_ARCHIVE_BYTES);
     let mut hasher = Sha256::new();
-    std::io::copy(&mut reader, &mut hasher).context("hash downloaded archive")?;
-    let digest = format!("{:x}", hasher.finalize());
+    loop {
+        let chunk = reader.fill_buf().context("hash downloaded archive")?;
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let read = chunk.len();
+        reader.consume(read);
+    }
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     ensure!(
         digest == expected_hex,
         "downloaded archive failed SHA-256 verification"
@@ -778,6 +790,19 @@ mod tests {
             prerelease: false,
             assets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn verify_sha256_accepts_only_the_exact_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        let mut bytes = vec![b'a'; 1_000_000];
+        std::fs::write(&path, &bytes).unwrap();
+        let digest = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        verify_sha256(&path, digest).unwrap();
+        bytes[999_999] = b'b';
+        std::fs::write(&path, &bytes).unwrap();
+        verify_sha256(&path, digest).unwrap_err();
     }
 
     #[test]
