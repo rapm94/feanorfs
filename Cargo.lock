@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-agent-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "atomic-write-file",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-agent-node"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "feanorfs-agent-core",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-client"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-common"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-ffi"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "cbindgen",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-server"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-test-support"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "ctor",
  "dtor",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "feanorfs-tray"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "arboard",
  "feanorfs-common",
