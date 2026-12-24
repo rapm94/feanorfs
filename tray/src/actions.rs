@@ -53,7 +53,7 @@ pub(crate) fn request_status_fetch(state: &mut AppState, proxy: &EventLoopProxy<
     };
     let proxy = proxy.clone();
     std::thread::spawn(move || {
-        let overview = tray_overview(&workspace);
+        let overview = tray_overview(&workspace).map(Box::new);
         let _ = proxy.send_event(Action::StatusReady {
             generation,
             workspace,

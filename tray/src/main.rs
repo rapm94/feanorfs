@@ -82,7 +82,7 @@ pub(crate) enum Action {
     StatusReady {
         generation: u64,
         workspace: PathBuf,
-        overview: Result<TrayOverviewResult, String>,
+        overview: Result<Box<TrayOverviewResult>, String>,
     },
     HealthReady {
         workspace: PathBuf,
@@ -316,6 +316,7 @@ fn main() {
                 st.status_inflight = false;
                 match overview {
                     Ok(overview) => {
+                        let overview = *overview;
                         st.last_status = Some(overview.status);
                         // An unavailable registry (None) keeps the last good list.
                         if let Some(recent) = overview.recent {
