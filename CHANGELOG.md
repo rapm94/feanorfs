@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent run` no longer stops with `corrupt_state` when an agent saves, grows,
+  or deletes a file while it is being synced. It retries, and the edits land.
 - 0.13.0 was tagged but never published, because GitHub had retired the
   `macos-14` machines that built the Apple Silicon version. Those builds now use
   `macos-15`. Updating from 0.12.x brings in everything listed under
