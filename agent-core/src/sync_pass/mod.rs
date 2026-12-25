@@ -663,14 +663,39 @@ pub(crate) async fn read_upload_source(
     path: &str,
     expected: &FileState,
 ) -> Result<Vec<u8>> {
-    let (bytes, metadata) = root
+    let read = root
         .read_regular_stable(path, crate::large_file::CHUNK_THRESHOLD_BYTES)
-        .await
-        .with_context(|| format!("read local upload source {path}"))?;
+        .await;
+    let (bytes, metadata) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            // Deleted, or grown past the read limit, since the scan.
+            let changed = match root.open_regular(path) {
+                Ok(file) => file.metadata()?.len() != expected.size,
+                Err(error) => matches!(
+                    error.downcast_ref(),
+                    Some(crate::workspace_read::CandidateOpenError::NotFound(_))
+                ),
+            };
+            return Err(if changed {
+                upload_source_changed(path)
+            } else {
+                error.context(format!("read local upload source {path}"))
+            });
+        }
+    };
     if metadata.len() != expected.size || portable_mode(&metadata) != expected.mode {
-        anyhow::bail!("local upload source {path} changed after it was scanned; retry sync");
+        return Err(upload_source_changed(path));
     }
     Ok(bytes)
+}
+
+/// The file no longer matches the scan and nothing was published from it, so
+/// the next pass picks it up. Untyped, this would stop `agent run` for good.
+fn upload_source_changed(path: &str) -> anyhow::Error {
+    crate::agent::continuous::retryable_volatility_failure(format!(
+        "local upload source {path} changed after it was scanned; retry sync"
+    ))
 }
 
 /// Bounded upload concurrency: the hub admits at most four protected upload
@@ -753,7 +778,7 @@ async fn upload_one(
                 let plain_content = read_upload_source(read_root, &path, &local_file).await?;
                 let (hash, encrypted_content) = seal(&plain_content, password, &path)?;
                 if hash != local_file.hash {
-                    anyhow::bail!("local upload source {path} changed after scanning; retry sync");
+                    return Err(upload_source_changed(&path));
                 }
                 ctx.api
                     .upload_object(ctx.workspace_id(), &hash, encrypted_content)
@@ -785,7 +810,7 @@ async fn upload_one(
     let plain_content = read_upload_source(read_root, &path, &local_file).await?;
     let (hash, encrypted_content) = seal(&plain_content, password, &path)?;
     if hash != local_file.hash {
-        anyhow::bail!("local upload source {path} changed after scanning; retry sync");
+        return Err(upload_source_changed(&path));
     }
     let mut upload = local_file.clone();
     upload.hash = hash;
@@ -839,5 +864,79 @@ mod manifest_recovery_tests {
             manifest_recovery_is_recent(state.path()),
             "future stamp keeps the bound"
         );
+    }
+}
+
+#[cfg(test)]
+mod upload_source_tests {
+    use super::read_upload_source;
+    use crate::agent::continuous::{classify_continuous_error, ContinuousErrorClass};
+    use crate::workspace_read::WorkspaceReadRoot;
+
+    /// An agent that keeps saving while a pass uploads must cost a retry, not
+    /// stop its controller.
+    #[tokio::test]
+    async fn a_file_that_changed_since_the_scan_is_retried() {
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("a.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let root = WorkspaceReadRoot::open(base.path()).unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let scanned = feanorfs_common::FileState {
+            path: "a.txt".to_string(),
+            hash: String::new(),
+            size: metadata.len(),
+            mtime: 0,
+            deleted: false,
+            mode: super::portable_mode(&metadata),
+        };
+        assert_eq!(
+            read_upload_source(&root, "a.txt", &scanned).await.unwrap(),
+            b"one"
+        );
+
+        let retried = |error: anyhow::Error| {
+            assert_eq!(
+                classify_continuous_error(&error),
+                ContinuousErrorClass::Retryable,
+                "{error:#}"
+            );
+        };
+        std::fs::write(&file, b"longer").unwrap();
+        retried(
+            read_upload_source(&root, "a.txt", &scanned)
+                .await
+                .unwrap_err(),
+        );
+
+        let limit = crate::large_file::CHUNK_THRESHOLD_BYTES;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+        retried(
+            read_upload_source(&root, "a.txt", &scanned)
+                .await
+                .unwrap_err(),
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        retried(
+            read_upload_source(&root, "a.txt", &scanned)
+                .await
+                .unwrap_err(),
+        );
+
+        // Something other than a changed file still stops and asks.
+        std::fs::create_dir(&file).unwrap();
+        let error = read_upload_source(&root, "a.txt", &scanned)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            classify_continuous_error(&error),
+            ContinuousErrorClass::Attention(_)
+        ));
     }
 }

@@ -142,7 +142,9 @@ async fn upload_inner(
     }
     let mut extra = [0_u8; 1];
     if file.read(&mut extra)? != 0 {
-        bail!("{relative_path} grew while uploading; retry sync");
+        return Err(crate::agent::continuous::retryable_volatility_failure(
+            format!("{relative_path} grew while uploading; retry sync"),
+        ));
     }
     flush_chunk_batch(ctx, &state_dir, &mut pending, use_registry).await?;
     ctx.api
