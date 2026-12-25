@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 0.13.0 was tagged but never published, because GitHub had retired the
+  `macos-14` machines that built the Apple Silicon version. Those builds now use
+  `macos-15`. Updating from 0.12.x brings in everything listed under
+  [0.13.0](https://github.com/rapm94/feanorfs/blob/main/CHANGELOG.md#0130---2026-12-25),
+  including its breaking changes.
+
 ## [0.13.0](https://github.com/rapm94/feanorfs/compare/v0.12.1...v0.13.0) - 2026-12-25
 
 ### Added
