@@ -15,7 +15,7 @@ jobs:
     name: Verify exact trusted release tag
     if: ${{ github.repository == 'rapm94/feanorfs' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       actions: read
       contents: read
@@ -115,7 +115,7 @@ jobs:
 
 
           ready=false
-          for attempt in $(seq 1 60); do
+          for attempt in $(seq 1 120); do
             if release_json="$(gh api "repos/$REPOSITORY/releases/tags/$RELEASE_TAG" 2>/dev/null)"; then
               release_target="$(jq -r '.target_commitish' <<<"$release_json")"
               release_sha="$(gh api "repos/$REPOSITORY/commits/$release_target" --jq '.sha')"
@@ -136,7 +136,7 @@ jobs:
                 break
               fi
             fi
-            echo "Waiting for successful cargo-dist publication of $RELEASE_TAG ($attempt/60)..."
+            echo "Waiting for successful cargo-dist publication of $RELEASE_TAG ($attempt/120)..."
             sleep 30
           done
           if [ "$ready" != true ]; then
