@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/rapm94/feanorfs/compare/v0.13.0...v0.13.1) - 2026-12-25
+
+### Other
+
+- build Apple Silicon releases on macos-15
+
 ### Fixed
 
 - 0.13.0 was tagged but never published, because GitHub had retired the
