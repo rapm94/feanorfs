@@ -166,6 +166,7 @@ The hub keeps Blake3-addressed encrypted blobs and compare-and-swap workspace he
 - **Pairing codes are single-use** and expire after five minutes. The invite travels encrypted between the two computers (SPAKE2).
 - **Keys and tokens** live in the OS credential store when one is available, otherwise in a private file (including macOS source builds). Treat your user account as part of the trust boundary.
 - **Recovery kits.** `feanorfs recovery export <file>` writes a passphrase-encrypted access kit. Keep the kit and passphrase apart. It holds access, not file data, so the hub must still have that.
+- **Lost or stolen computer?** [Cut it off](docs/usage.md#remove-a-lost-or-stolen-computer) by replacing the hub token and the encryption key. Secrets already on it, such as `.env`, must be revoked where they were issued.
 
 Limits:
 

@@ -211,6 +211,114 @@ WIP, divergent commits, ignored/untracked files, and separate worktrees by
 `sh scripts/test-git-workflow.sh`. This verifies the Git recipe locally;
 cross-machine transport is covered separately by the sync tests.
 
+## Remove a lost or stolen computer
+
+Every computer in a workspace holds the same encryption key and the same hub
+token, so one computer cannot be switched off alone. Replace both instead: a new
+hub identity locks the lost computer out at once, and a new encryption key makes
+everything you sync afterwards unreadable to it.
+
+**Treat everything already on that computer as leaked**, including `.env` files.
+No step below takes it back. Revoke those passwords, tokens, and keys at the
+services that issued them now; step 5 says when to put the new values in the
+folder.
+
+1. **Stop automatic sync** on every computer you still have, for each FeanorFS
+   folder. Land or clean agent workspaces first. If you can spare a minute, run
+   `feanorfs sync --no-watch` in the folder before stopping it, so that fewer
+   files need a decision in step 4.
+
+   ```bash
+   feanorfs stop ~/projects/my-app
+   ```
+
+2. **Replace the hub's identity**, on the computer that runs the hub. For the
+   private hub that `feanorfs start` creates, first stop the background job:
+
+   | System | Command |
+   |---|---|
+   | macOS | `launchctl bootout gui/$(id -u)/com.feanorfs.agent` |
+   | Linux | `systemctl --user stop feanorfs-agent` |
+   | Windows | `schtasks /End /TN "FeanorFS\Agent"` |
+
+   Then rotate, and run the hub in this terminal until step 3 says to stop it.
+   Use the port in `~/.feanorfs/hub-data/listen-port`, or 3030 if there is no
+   such file:
+
+   ```bash
+   feanorfs serve recovery rotate ~/feanorfs-hub-rotated.recovery --data-dir ~/.feanorfs/hub-data
+   feanorfs serve --data-dir ~/.feanorfs/hub-data --port 3030
+   ```
+
+   For a [dedicated hub](#start-the-secure-blob-hub), stop it your usual way,
+   run the same `rotate` command with its own `--data-dir`, and start it again.
+
+   The hub copies a new `fnh1-…` invite to the clipboard. From here on the lost
+   computer can no longer read from or write to the hub.
+
+3. **Replace the encryption key**, on one computer that has the folder. Use the
+   hub's computer if it has one. With the `fnh1-…` invite still on the clipboard,
+   run this in another terminal:
+
+   ```bash
+   pbpaste | feanorfs start --invite-stdin --no-watch ~/projects/my-app
+   cd ~/projects/my-app
+   feanorfs migrate --rekey
+   ```
+
+   `pbpaste` is for macOS. Use `wl-paste` or `xclip -o -selection clipboard` on
+   Linux, and `Get-Clipboard` in Windows PowerShell.
+
+   If you started a private hub by hand in step 2, stop it now with Ctrl-C.
+   Then resume automatic sync before you edit anything in the folder. This also
+   brings the private hub back in the background:
+
+   ```bash
+   feanorfs start ~/projects/my-app
+   ```
+
+   If the hub used a relay, add `--relay <HTTPS-URL>` to that last command.
+
+4. **Reconnect each other computer** to the folder it already has. The new key
+   travels inside the encrypted pairing, so you never copy it by hand. Create one
+   code per computer:
+
+   ```bash
+   feanorfs pair                                 # on the computer from step 3
+   feanorfs start fnp1-… ~/projects/my-app       # on the other computer
+   ```
+
+   Files in that folder are kept, and files that exist only there are uploaded.
+   The old comparison point cannot be read with the new key, so a file that
+   differs from the mirror becomes a [conflict](#conflicts--list-compare-resolve)
+   with both versions saved, even if only one side changed it. A file you deleted
+   there without syncing comes back.
+
+5. **Put the new secrets in place.** Once every computer is reconnected, write
+   the replacement values into `.env` and similar files.
+
+6. **Replace your backups.** Run `feanorfs recovery export` for a new workspace
+   kit, and keep the hub bundle written in step 2. Destroy older kits, older hub
+   bundles, and saved `fnr1-…` or `fnh1-…` invites: they hold the old key or
+   token.
+
+Repeat steps 3 to 5 for every folder the lost computer had. The key of a folder
+it never had is safe, but the hub token has changed for that folder too: on each
+computer, run the first command of step 3 on it, without `--no-watch`.
+
+What this does not do:
+
+- Data encrypted with the old key stays on the hub until garbage collection
+  removes it: every snapshot that used it must be more than 30 days old, with at
+  least 50 newer ones. Until then, and in any backup of the hub's disk, the old
+  key still opens it. The lost computer cannot download it, because its token no
+  longer works.
+- `feanorfs log` and `feanorfs undo` do not reach back past the new key.
+- If the lost computer **was the hub**, it holds that hub's data and identity,
+  and you cannot rotate them. Copy your files into a new folder on another
+  computer, run `feanorfs start --host <new-folder>` there, and pair the others
+  into new folders.
+
 ## Dedicated server and advanced self-hosting
 
 ### Start the secure blob hub
@@ -280,7 +388,9 @@ feanorfs start fnh1-… /path/to/existing/folder
 
 The client authenticates the replacement HTTPS CA/token and existing opaque
 workspace head before changing connection trust. Its workspace ID, E2EE key,
-files, refs, and encrypted history remain unchanged. Do not restore the old
+files, refs, and encrypted history remain unchanged. Rotation alone does not
+replace that key: after losing a computer, follow
+[Remove a lost or stolen computer](#remove-a-lost-or-stolen-computer). Do not restore the old
 identity after compromise; retain the new recovery bundle and its passphrase in
 separate secure locations.
 
@@ -836,7 +946,7 @@ feanorfs summary [--summarize] [--no-remember]
 feanorfs migrate [--rekey]
 ```
 
-Re-seals legacy blobs with authenticated encryption, creates the initial snapshot tree, sets the workspace head, and bumps `format_version` to 3. A durable migration journal and server fence make retries safe after interruption. Run the same command again to resume. Use `--rekey` for a historical human-chosen key; it creates a canonical 256-bit replacement. Land or clean agent workspaces before using `--rekey`.
+Re-seals legacy blobs with authenticated encryption, creates the initial snapshot tree, sets the workspace head, and bumps `format_version` to 3. A durable migration journal and server fence make retries safe after interruption. Run the same command again to resume. `--rekey` also replaces the encryption key with a new generated 256-bit one, on a format-v3 workspace too. Use it for a historical human-chosen key, or to [remove a lost or stolen computer](#remove-a-lost-or-stolen-computer). Run `feanorfs stop` and land or clean agent workspaces first. The new key is not printed: run `feanorfs start` in this folder, then `feanorfs pair` for each other computer, which keeps the files it already has. `feanorfs config --key` shows the key if you need it.
 
 ### Inspect and restore snapshots with `log` and `undo`
 
