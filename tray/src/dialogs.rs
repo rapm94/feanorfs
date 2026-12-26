@@ -553,7 +553,7 @@ pub(crate) fn show_update_install_error(error: String) {
 pub(crate) fn show_update_installed(outcome: &crate::feanorfs::UpdateApplyOutcome) {
     activate_for_native_dialog();
     let message = format!(
-        "FeanorFS {} is installed (previously {}). Supervised services restart on the new build automatically. Quit and reopen the tray if its menu does not refresh.",
+        "FeanorFS {} is installed (previously {}). Background sync and this menu switch to it the next time you sign in or restart this computer.",
         outcome.applied_version, outcome.previous_version
     );
     let dialog = rfd::MessageDialog::new()
