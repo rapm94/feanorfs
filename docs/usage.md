@@ -783,6 +783,8 @@ uses `--periodic` and only ever opens that page after an explicit choice.
 platform archive for the running target from the validated release, verifies
 its published SHA-256, and replaces the running binary in place (Windows keeps
 a `.old-<pid>` backup). It refuses root, Homebrew, and cargo-managed installs.
+Background services keep the old version until the next sign-in; run
+`feanorfs service refresh-installation` to switch them right away.
 Silent and scheduled updates remain prohibited; package signatures, checksums,
 attestations, and the platform installers remain the release trust boundary.
 
