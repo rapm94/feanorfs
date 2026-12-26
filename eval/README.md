@@ -3,20 +3,25 @@
 Measures what the coordination layer is for: agents on several machines
 finishing shared work with few human interruptions and no lost edits.
 
-`run.py` runs each scenario two ways and prints one JSON line per run:
+`run.py` runs each scenario three ways and prints one JSON line per run:
 
 | Mode | Setup |
 |---|---|
 | `feanorfs` | Each machine gets its own `FEANORFS_HOME` and Git clone; one HTTP hub connects them; agents run under `feanorfs agent run`; the product's `agent coordinate` accepts scope for `human` when it overlaps no other agent's live scope. |
-| `worktrees` | The same agents work on separate branches in Git worktrees, merged afterwards. Baseline for comparison. |
+| `worktrees` | The same agents work on separate branches in Git worktrees, merged afterwards. A merge that conflicts is dropped. Baseline for comparison. |
+| `worktrees-resolve` | As `worktrees`, but one more agent is asked to finish each merge that conflicts. It gets the conflicted paths, the task of the branch being merged, and the tasks already merged. A merge it leaves with conflict markers, or fails on, is dropped. |
+
+`worktrees-resolve` is the baseline to beat: it is what someone running agents
+without FeanorFS would do about a conflict. A merge that is clean but wrong
+starts no resolver.
 
 Metrics:
 
 | Field | Meaning |
 |---|---|
-| `human_interruptions` | Unresolved conflicts (feanorfs); merge conflicts (worktrees) |
+| `human_interruptions` | Unresolved conflicts (feanorfs); merge conflicts (worktrees); merges the resolver did not finish (worktrees-resolve) |
 | `coordinator_decisions` | Scope decisions made automatically by `agent coordinate` (feanorfs) |
-| `conflicts` | Pending FeanorFS conflicts after the run, or failed merges |
+| `conflicts` | Pending FeanorFS conflicts after the run, or merges that conflicted, resolved or not |
 | `lost_edits` | `expect` strings missing from the final tree, plus `expect_absent` strings (an undone deletion or rename) still there |
 | `tests_pass` | Scenario `verify` command in the final tree |
 | `guard_blocks` | Times an agent's `agent guard` check refused a write |
@@ -29,10 +34,12 @@ Metrics:
 ```bash
 cargo build --bin feanorfs
 python3 eval/check_scenarios.py                            # scenarios only; no FeanorFS
-python3 eval/run.py eval/scenarios/overlap.json            # one scenario, both modes, scripted
+python3 eval/run.py eval/scenarios/overlap.json            # one scenario, every mode, scripted
 python3 eval/run.py eval/scenarios --repeat 3 --jobs 4     # all scenarios, four runs at a time
 python3 eval/run.py eval/scenarios/disjoint.json --mode feanorfs --keep
 ```
+
+`--mode` picks one mode; repeat it for more. The default is all three.
 
 `run.py` takes scenario files or directories. Runs happen in a fixed order
 (repeat, then scenario, then mode); nothing is shuffled. With more than one
@@ -41,7 +48,7 @@ number of finished runs, how many lost edits, had conflicts, failed tests, or
 had a failed agent, and the median (min..max) of wall seconds, tokens, and
 cost. Stdout stays one JSON object per run. A run the harness could not finish
 has an `error` field, counts only under `errors`, and fails the exit status in
-either mode.
+every mode.
 
 `--jobs N` runs independent scenarios side by side, each with its own hub,
 port, and temporary state. Runs then compete for CPU, so compare
@@ -51,9 +58,11 @@ The exit status is non-zero when any agent fails, a FeanorFS run ends with
 conflicts, lost edits, or failing tests, or a run was skipped for cost. A
 `semantic_conflict` scenario is the exception: its scripted FeanorFS run must
 fail its tests (and lose nothing), and a real-agent run is not gated on them.
-The worktree baseline fails the run only when an agent or the harness does: its
-conflicts and lost edits are the comparison. In both modes real agents run side
-by side.
+The worktree baselines fail the run only when an agent, a resolver, or the
+harness does: their conflicts and lost edits are the comparison. The scripted
+resolver is the exception: it can finish every merge, so an unfinished merge or
+a lost edit fails the run. In every mode real agents run side by side;
+resolvers run one at a time, after them.
 Main-branch CI (`agent-eval` job) runs `check_scenarios.py`, then every
 scenario with scripted agents, and uploads the JSON report.
 
@@ -66,8 +75,8 @@ scenario with scripted agents, and uploads the JSON report.
 agent's `PATH` is the binary under test. With `--hooks`, agents instead get the bare task and a
 settings file (`{settings}`) whose PreToolUse hook claims before every write
 and whose Stop hook runs `agent done`, so they spend no turns on
-coordination. In `worktrees` mode the prompt is the bare task and
-`{settings}` is an empty file. For example, with Claude Code:
+coordination. In the `worktrees` modes the prompt is the bare task (or the merge
+to finish) and `{settings}` is an empty file. For example, with Claude Code:
 
 ```bash
 # Hooks: the protocol runs in Claude Code hooks, not in agent turns.
@@ -86,7 +95,7 @@ python3 eval/run.py eval/scenarios/overlap.json --timeout 900 --keep \
 With `--hooks`, `{codex_hooks}` expands to Codex `-c` flags that define the
 same claiming guard and Stop hook for one session and trust exactly them
 (Codex records trust as a sha256 of each hook's normalized identity); outside
-`--hooks` and in worktrees mode it expands to nothing:
+`--hooks` and in the worktrees modes it expands to nothing:
 
 ```bash
 python3 eval/run.py eval/scenarios/overlap.json --timeout 900 --hooks \
@@ -122,14 +131,18 @@ Code); this has been run with scripted agents only.
 
 ## Full real-agent run
 
-This costs money and has not been run with repeats; see [acceptance evidence](../docs/acceptance-evidence.md)
-for the estimate (about $25 for the first 16 scenarios, $57 at the older per-run
-prices). Every scenario, both modes, three times:
+This costs money and has not been run with repeats, and `worktrees-resolve` has
+never been run with a real model. Every scenario, FeanorFS against
+`worktrees-resolve`, three times, is about $29: 111 agent runs a mode at the
+prices in the [acceptance evidence](../docs/acceptance-evidence.md), plus about
+18 resolver runs assumed to cost the same. Plain `worktrees` is left out to save
+about $13: `conflicts` in `worktrees-resolve` already counts the merges it would
+have dropped.
 
 ```bash
 cargo build --release --bin feanorfs
 python3 eval/run.py eval/scenarios --bin target/release/feanorfs \
-  --repeat 3 --jobs 1 --timeout 900 --hooks --keep --max-cost-usd 40 \
+  --mode feanorfs --mode worktrees-resolve --repeat 3 --jobs 1 --timeout 900 --hooks --keep --max-cost-usd 40 \
   --agent-cmd "claude -p {prompt} --output-format json --settings {settings} --setting-sources project --strict-mcp-config --permission-mode acceptEdits --allowedTools 'Bash(feanorfs:*)' 'Bash(python3 -m unittest:*)' 'Bash(python3 -m doctest:*)'" \
   | tee eval-real.jsonl
 ```
@@ -153,6 +166,11 @@ present), standing in for an agent that reads before it writes. That is the
 only way a scripted agent adapts: it shows that a later turn *can* see the
 earlier one, not that a real model will use what it sees.
 
+The scripted resolver works the same way: it makes the branch's edits again on
+top of what is already merged. So with scripted agents `worktrees-resolve` keeps
+every edit by design, as FeanorFS does. That proves the harness; only real
+agents can show which of the two is better.
+
 A scripted agent claims its whole `scope` in one call, which is kinder to
 FeanorFS than a real agent claiming file by file. A write outside `scope` is
 claimed when it happens, and `"scope": []` claims every file at its first
@@ -165,7 +183,8 @@ Add scenarios that reflect real collaboration patterns, keep each one small
 enough for a real agent to finish in a few minutes, and run
 `check_scenarios.py`: it proves that turns in any order pass and that
 dropping any agent or edit is caught. "Expected" below is for scripted
-agents; "keeps all" means no lost edit and passing tests.
+agents; "keeps all" means no lost edit and passing tests. `worktrees-resolve`
+matches the worktrees column, except that every "conflict" row keeps all.
 
 | Scenario | Shape | Agents | Expected: worktrees | Expected: FeanorFS |
 |---|---|---|---|---|
