@@ -783,8 +783,14 @@ uses `--periodic` and only ever opens that page after an explicit choice.
 platform archive for the running target from the validated release, verifies
 its published SHA-256, and replaces the running binary in place (Windows keeps
 a `.old-<pid>` backup). It refuses root, Homebrew, and cargo-managed installs.
-Background services keep the old version until the next sign-in; run
-`feanorfs service refresh-installation` to switch them right away.
+When background services are installed, the new binary then restarts them, so
+the private hub, folder sync, and tray menu run the new version right away. A
+folder whose automatic sync you stopped or removed stays that way, and nothing
+is installed on a computer without background services. JSON reports the outcome
+as `services`: `restarted`, `not_installed`, or `failed`. On `failed` the update
+itself is still installed; run `feanorfs service refresh-installation` to
+restart the services. Only the `feanorfs` binary is replaced: the tray app keeps
+its own version until you install a newer package.
 Silent and scheduled updates remain prohibited; package signatures, checksums,
 attestations, and the platform installers remain the release trust boundary.
 

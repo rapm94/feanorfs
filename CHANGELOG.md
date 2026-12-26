@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they looked for the program in the wrong place in the download, and for the
   wrong file type on Windows. Versions 0.11.0 to 0.13.1 still have the broken
   updater, so install the next version by hand once.
+- After `feanorfs update --apply` or the tray's **Install** action, the
+  background services restart on the new version right away. Before, the hub,
+  folder sync, and tray menu kept running the old one until the next sign-in.
+  If the restart fails, the update stays installed and you are told what to run.
+- Updating or reinstalling no longer turns automatic sync back on for a folder
+  where you had stopped or removed it.
 
 ## [0.13.1](https://github.com/rapm94/feanorfs/compare/v0.13.0...v0.13.1) - 2026-12-25
 

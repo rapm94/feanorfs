@@ -6,8 +6,8 @@
 //! exactly where the wiring calls them.
 
 use crate::feanorfs::{
-    clear_pairing_clipboard, copy_pairing_clipboard, HealthReport, HealthStatus, UpdateCheckResult,
-    UpdateStatus,
+    clear_pairing_clipboard, copy_pairing_clipboard, HealthReport, HealthStatus, ServiceRefresh,
+    UpdateCheckResult, UpdateStatus,
 };
 use crate::model::SetupKind;
 use crate::password_dialog;
@@ -275,6 +275,22 @@ pub(crate) fn health_report_description(report: &HealthReport) -> String {
         }
     }
     description
+}
+
+fn update_installed_description(outcome: &crate::feanorfs::UpdateApplyOutcome) -> String {
+    let installed = format!(
+        "FeanorFS {} is installed (previously {}).",
+        outcome.applied_version, outcome.previous_version
+    );
+    match outcome.services {
+        ServiceRefresh::NotInstalled => installed,
+        ServiceRefresh::Restarted => {
+            format!("{installed} Background sync is running the new version.")
+        }
+        ServiceRefresh::Failed => format!(
+            "{installed} Background sync did not restart, so it may be stopped or still running the previous version. To restart it, run this in a terminal: feanorfs service refresh-installation"
+        ),
+    }
 }
 
 pub(crate) fn update_description(result: &UpdateCheckResult) -> String {
@@ -552,13 +568,9 @@ pub(crate) fn show_update_install_error(error: String) {
 /// Confirms a completed, checksum-verified self-update.
 pub(crate) fn show_update_installed(outcome: &crate::feanorfs::UpdateApplyOutcome) {
     activate_for_native_dialog();
-    let message = format!(
-        "FeanorFS {} is installed (previously {}). Background sync and this menu switch to it the next time you sign in or restart this computer.",
-        outcome.applied_version, outcome.previous_version
-    );
     let dialog = rfd::MessageDialog::new()
         .set_title("FeanorFS updated")
-        .set_description(message)
+        .set_description(update_installed_description(outcome))
         .set_buttons(rfd::MessageButtons::Ok);
     let _ = dialog.show();
 }
@@ -900,6 +912,30 @@ mod tests {
             ..available
         };
         assert!(update_description(&development).contains("newer"));
+    }
+
+    #[test]
+    fn installed_update_copy_follows_the_service_outcome() {
+        let outcome = |services: &str| {
+            serde_json::from_str::<crate::feanorfs::UpdateApplyOutcome>(&format!(
+                r#"{{"applied_version":"0.5.0","previous_version":"0.4.0","replaced_path":"/bin/feanorfs"{services}}}"#
+            ))
+            .unwrap()
+        };
+        let hint = "feanorfs service refresh-installation";
+
+        let restarted = update_installed_description(&outcome(r#","services":"restarted""#));
+        assert!(restarted.contains("0.5.0") && restarted.contains("running the new version"));
+        assert!(!restarted.contains(hint));
+
+        let none = update_installed_description(&outcome(r#","services":"not_installed""#));
+        assert!(none.contains("0.5.0") && !none.contains("Background sync"));
+
+        // A CLI that predates the field never restarted the services.
+        for services in [r#","services":"failed""#, ""] {
+            let failed = update_installed_description(&outcome(services));
+            assert!(failed.contains("0.5.0 is installed") && failed.contains(hint));
+        }
     }
 
     #[test]

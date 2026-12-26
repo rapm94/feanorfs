@@ -212,7 +212,10 @@ async fn refresh_installation() -> anyhow::Result<InstallationRefreshResult> {
     let mut tray_spec = None;
 
     // Legacy per-component jobs are converted by ensure_supervisor_running()
-    // below, but only after the supervisor job is proven running.
+    // below, but only after the supervisor job is proven running. It also seeds
+    // a missing registry from the recent folders. An existing registry is left
+    // alone: replacing the executable must not resume a folder whose automatic
+    // sync the user stopped, removed, or never installed.
     for entry in &recent.workspaces {
         let workspace = PathBuf::from(&entry.path);
         if !workspace.is_dir() {
@@ -222,7 +225,6 @@ async fn refresh_installation() -> anyhow::Result<InstallationRefreshResult> {
         if !feanorfs_agent_core::workspace_is_configured(&workspace) {
             continue;
         }
-        supervisor::add_workspace(&workspace)?;
         let spec = ServiceSpec::load(&workspace)?;
         tray_spec.get_or_insert(spec);
     }
