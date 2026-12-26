@@ -7,15 +7,21 @@ For every scenario:
   (``semantic_conflict`` scenarios keep every edit and fail it);
 * dropping any one agent, or any one edit, is caught by ``expect`` or
   ``verify``.
+
+It also proves that ``worktrees-resolve`` tells a finished merge from one its
+resolver left with conflict markers or gave up on. This file then stands in for
+the ``--agent-cmd`` harness, so no model runs.
 """
 
 import itertools
 import json
+import shlex
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
-from run import lost_edits, verify, write_fixture
+from run import has_conflict_markers, lost_edits, run_worktrees, verify, write_fixture
 from scripted_agent import apply_edit
 
 HERE = Path(__file__).resolve().parent
@@ -72,7 +78,57 @@ def problems(scenario):
                 yield f"dropping agent {agent['name']} goes unnoticed [{names(order)}]"
 
 
+# What a resolver does -> how `overlap`, whose second merge conflicts, must end.
+RESOLVERS = {
+    "keep-both": {"human_interruptions": 0, "lost_edits": 0, "tests_pass": True, "agents_failed": 0},
+    "leave-markers": {"human_interruptions": 1, "lost_edits": 1, "tests_pass": False, "agents_failed": 0},
+    "crash": {"human_interruptions": 1, "lost_edits": 1, "tests_pass": False, "agents_failed": 1},
+}
+
+
+def act_as_agent(behaviour, scenario_path, name):
+    """The stand-in harness: makes its scripted edits, or resolves a merge."""
+    print(json.dumps({"tokens": 10, "total_cost_usd": 0.01}))
+    if not name.startswith("resolve-"):
+        scenario = json.loads(Path(scenario_path).read_text(encoding="utf-8"))
+        for edit in next(a for a in scenario["agents"] if a["name"] == name)["edits"]:
+            apply_edit(edit)
+        return 0
+    conflicted = [path for path in Path(".").rglob("*.py") if has_conflict_markers(path)]
+    # Work outside the conflict must not stop the harness from dropping the merge.
+    Path("src/__init__.py").write_text("touched = True\n", encoding="utf-8")
+    Path("scratch.txt").write_text("left behind\n", encoding="utf-8")
+    if behaviour == "keep-both":
+        for path in conflicted:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            path.write_text("".join(line for line in lines if not line.startswith(
+                ("<<<<<<< ", "=======", ">>>>>>> "))), encoding="utf-8")
+    return 0 if conflicted and behaviour != "crash" else 1
+
+
+def resolver_problems():
+    path = HERE / "scenarios/overlap.json"
+    scenario = json.loads(path.read_text(encoding="utf-8"))
+    for behaviour, wanted in RESOLVERS.items():
+        command = shlex.join([sys.executable, str(Path(__file__).resolve()),
+                              "--as-agent", behaviour, str(path)]) + " {name}"
+        stats = {"mode": "worktrees-resolve"}
+        with tempfile.TemporaryDirectory() as tmp:
+            run_worktrees(SimpleNamespace(agent_cmd=command, timeout=60), scenario, path,
+                          Path(tmp).resolve(), stats)
+            scratch = (Path(tmp) / "repo/scratch.txt").exists()
+        # Two agents and one resolver report usage, whatever the outcome.
+        wanted = {**wanted, "conflicts": 1, "tokens": 30, "cost_usd": 0.03}
+        got = {key: stats.get(key) for key in wanted}
+        if got != wanted:
+            yield f"{behaviour}: got {got}, wanted {wanted}"
+        if scratch is not (behaviour == "keep-both"):
+            yield f"{behaviour}: an unfinished merge must leave nothing behind"
+
+
 def main():
+    if sys.argv[1:2] == ["--as-agent"]:
+        return act_as_agent(*sys.argv[2:])
     paths = [Path(arg) for arg in sys.argv[1:]] or sorted((HERE / "scenarios").glob("*.json"))
     failed = 0
     for path in paths:
@@ -85,6 +141,10 @@ def main():
         edits = len(flatten(scenario["agents"]))
         print(f"{'FAIL' if found else 'ok'} {scenario['name']}: {len(scenario['agents'])} agents, "
               f"{edits} edits", *found, sep="\n  ")
+    found = list(resolver_problems())
+    failed += bool(found)
+    print(f"{'FAIL' if found else 'ok'} worktrees-resolve: {len(RESOLVERS)} resolvers",
+          *found, sep="\n  ")
     return 1 if failed else 0
 
 

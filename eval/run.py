@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FeanorFS multi-agent evaluation harness.
 
-Runs each scenario two ways and reports comparable metrics:
+Runs each scenario three ways and reports comparable metrics:
 
 * ``feanorfs``: every machine gets its own FEANORFS_HOME and Git clone, one
   HTTP hub connects them, agents run under ``feanorfs agent run``, and an
@@ -10,6 +10,9 @@ Runs each scenario two ways and reports comparable metrics:
 * ``worktrees``: the same agents work in Git worktrees on separate branches
   that are merged afterwards; every merge conflict counts as an interruption
   and its branch's edits are lost.
+* ``worktrees-resolve``: the same, except that one more agent is asked to
+  finish each merge that conflicts. Only a merge it cannot finish counts as an
+  interruption and loses its branch's edits.
 
 Agents are either the deterministic ``scripted_agent.py`` or a real harness
 given with ``--agent-cmd`` (``{prompt}``, ``{name}``, and ``{machine}`` are
@@ -38,6 +41,7 @@ from pathlib import Path
 from scripted_agent import apply_edit
 
 HERE = Path(__file__).resolve().parent
+MODES = ("feanorfs", "worktrees", "worktrees-resolve")
 POLL_SECONDS = 0.5
 VERIFY_TIMEOUT_SECONDS = 120
 # A free port is only reserved once its hub listens on it.
@@ -51,12 +55,20 @@ file is yours. Exiting when finished releases it."""
 PLAIN_PROMPT = """You are coding agent `{name}`. Task: {task}
 Edit the files in the current directory; do not commit."""
 
+# The tasks stand in for the commit messages a real merge would have.
+RESOLVE_TASK = """Finish a Git merge that stopped on conflicts in {paths}. Edit \
+the files so that the result does everything both sides were asked to do, and \
+leave no conflict markers.
+Asked of the branch being merged: {task}
+Asked of the branches already merged:
+{merged}"""
+
 
 def git(cwd, *args):
-    subprocess.run(
+    return subprocess.run(
         ["git", "-c", "user.name=eval", "-c", "user.email=eval@example.invalid", *args],
         cwd=cwd, check=True, capture_output=True, text=True,
-    )
+    ).stdout
 
 
 def write_fixture(root, files):
@@ -366,6 +378,45 @@ def run_plain_agent(args, scenario_path, agent, path, log):
             return False
 
 
+def charge(stats, log):
+    """Adds the tokens and cost one agent reported in its output."""
+    out = Path(f"{log}.out").read_text(encoding="utf-8")
+    stats["tokens"] += tokens_from(out)
+    stats["cost_usd"] = round(stats.get("cost_usd", 0) + cost_from(out), 4)
+
+
+def has_conflict_markers(path):
+    return path.is_file() and any(
+        line.startswith(("<<<<<<< ", ">>>>>>> "))
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines())
+
+
+def resolve_conflict(args, scenario_path, repo, agent, merged, log, stats):
+    """Has an agent finish the merge of `agent`'s branch that just stopped in
+    `repo`. Returns whether nothing is left for a person: the resolver
+    succeeded and no conflict marker remains. Whether it kept every edit is for
+    `lost_edits` and `verify` to say.
+
+    The scripted resolver makes the branch's edits again on top of what is
+    already merged, choosing among `first_of` as a later turn does. It proves
+    the harness, not that a model can resolve the conflict."""
+    paths = git(repo, "diff", "--name-only", "--diff-filter=U", "-z").split("\0")[:-1]
+    if args.agent_cmd:
+        task = RESOLVE_TASK.format(paths=", ".join(paths), task=agent["prompt"],
+                                   merged="\n".join(f"- {other['prompt']}" for other in merged))
+        resolver = {**agent, "name": f"resolve-{agent['name']}", "prompt": task}
+        passed = run_plain_agent(args, scenario_path, resolver, repo, log)
+        charge(stats, log)
+        if not passed:
+            stats["agents_failed"] += 1
+            return False
+    else:
+        git(repo, "read-tree", "--reset", "-u", "HEAD")  # keeps the merge open
+        for edit in agent["edits"]:
+            apply_edit(edit, repo)
+    return not any(has_conflict_markers(repo / path) for path in paths)
+
+
 def run_worktrees(args, scenario, scenario_path, tmp, stats):
     stats.update(human_interruptions=0, conflicts=0, tokens=0, agents_failed=0)
     started = time.monotonic()
@@ -392,9 +443,7 @@ def run_worktrees(args, scenario, scenario_path, tmp, stats):
                 scenario["agents"], logs))
         stats["agents_failed"] = passed.count(False)
         for log in logs:
-            out = Path(f"{log}.out").read_text(encoding="utf-8")
-            stats["tokens"] += tokens_from(out)
-            stats["cost_usd"] = round(stats.get("cost_usd", 0) + cost_from(out), 4)
+            charge(stats, log)
     for agent in scenario["agents"]:
         path = worktrees[agent["name"]]
         if not args.agent_cmd:
@@ -402,27 +451,40 @@ def run_worktrees(args, scenario, scenario_path, tmp, stats):
                 apply_edit(edit, path)
         git(path, "add", "-A")
         git(path, "commit", "-q", "--allow-empty", "-m", agent["name"])
+    merged = []
     for agent in scenario["agents"]:
-        merged = subprocess.run(["git", "-c", "user.name=eval", "-c",
-                                 "user.email=eval@example.invalid", "merge", "-q",
-                                 "--no-edit", agent["name"]],
-                                cwd=repo, capture_output=True)
-        if merged.returncode != 0:
+        try:
+            git(repo, "merge", "-q", "--no-edit", agent["name"])
+        except subprocess.CalledProcessError:
             stats["conflicts"] += 1
-            stats["human_interruptions"] += 1
-            git(repo, "merge", "--abort")
+            if stats["mode"] == "worktrees-resolve" and resolve_conflict(
+                    args, scenario_path, repo, agent, merged,
+                    tmp / f"agent-resolve-{agent['name']}", stats):
+                git(repo, "add", "-A")
+                # A resolver may have committed although told not to.
+                git(repo, "commit", "-q", "--allow-empty", "-m", f"merge {agent['name']}")
+            else:
+                stats["human_interruptions"] += 1
+                # Not `merge --abort`: it refuses when a resolver edited more.
+                git(repo, "reset", "-q", "--hard")
+                git(repo, "clean", "-fdq")
+                continue
+        merged.append(agent)
     stats["lost_edits"] = lost_edits(repo, scenario)
     stats["tests_pass"] = verify(repo, scenario)
     stats["wall_seconds"] = round(time.monotonic() - started, 1)
 
 
 def is_clean(result, scenario, scripted):
-    """The gate. The worktree baseline is a comparison: its conflicts and lost
-    edits are the measurement. FeanorFS runs must be clean, except that a
-    `semantic_conflict` scenario breaks its tests by design: FeanorFS never
-    reads content, so fixed scripted edits must fail them."""
+    """The gate. The worktree baselines are a comparison: their conflicts and
+    lost edits are the measurement, but the scripted resolver is known to finish
+    every merge, so there a miss is a harness bug. FeanorFS runs must be clean,
+    except that a `semantic_conflict` scenario breaks its tests by design:
+    FeanorFS never reads content, so fixed scripted edits must fail them."""
     if result["agents_failed"] or "error" in result:
         return False
+    if result["mode"] == "worktrees-resolve" and scripted:
+        return result["human_interruptions"] == 0 and result["lost_edits"] == 0
     if result["mode"] != "feanorfs":
         return True
     if scenario.get("semantic_conflict"):
@@ -475,7 +537,8 @@ def main():
     parser.add_argument("scenarios", type=Path, nargs="+", metavar="scenario",
                         help="scenario file, or a directory of *.json")
     parser.add_argument("--bin", type=Path, default=HERE.parent / "target/debug/feanorfs")
-    parser.add_argument("--mode", choices=["feanorfs", "worktrees", "both"], default="both")
+    parser.add_argument("--mode", choices=MODES, action="append",
+                        help="run only this mode; repeat for more (default: all)")
     parser.add_argument("--agent-cmd", help="real agent command template; default: scripted")
     parser.add_argument("--repeat", type=positive, default=1, help="runs per scenario and mode")
     parser.add_argument("--jobs", type=positive, default=1,
@@ -493,7 +556,7 @@ def main():
     if not paths:
         parser.error("no scenario files found")
     scenarios = [(path.resolve(), json.loads(path.read_text(encoding="utf-8"))) for path in paths]
-    modes = ["feanorfs", "worktrees"] if args.mode == "both" else [args.mode]
+    modes = args.mode or MODES
     runs = [(repeat, path, scenario, mode) for repeat in range(1, args.repeat + 1)
             for path, scenario in scenarios for mode in modes]
     spent, spent_lock = [0.0], threading.Lock()
