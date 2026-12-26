@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const JOURNAL_PATH: &str = "migration-v3.json";
+const NEW_KEY_HINT: &str = "This folder has a new encryption key. Run `feanorfs start` here, then `feanorfs pair` once for each other computer, and export a new recovery kit.";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,7 +123,7 @@ pub async fn migrate_workspace(base: &Path, rekey: bool) -> Result<()> {
         }
     };
     if journal.target_key != journal.old_key {
-        ensure_no_agent_workspaces(base).await?;
+        ensure_old_key_unused(base).await?;
     }
     let api = crate::open_api_client(base, &config)
         .await?
@@ -198,8 +199,7 @@ pub async fn migrate_workspace(base: &Path, rekey: bool) -> Result<()> {
     remove_journal(base).await?;
 
     if journal.target_key != journal.old_key {
-        println!("New encryption key (save this and share it with other machines):");
-        println!("{}", journal.target_key);
+        println!("{NEW_KEY_HINT}");
     }
     println!(
         "Migration complete. Workspace is now format v3. Re-sealed {} file(s).",
@@ -209,6 +209,7 @@ pub async fn migrate_workspace(base: &Path, rekey: bool) -> Result<()> {
 }
 
 async fn rekey_format_v3(base: &Path, mut config: Config) -> Result<()> {
+    ensure_old_key_unused(base).await?;
     let db = crate::open_client_db(base).await?;
     let api = crate::open_api_client(base, &config).await?;
     // Opening the endpoint can authenticate and persist a DHCP-resilient URL.
@@ -247,7 +248,6 @@ async fn rekey_format_v3(base: &Path, mut config: Config) -> Result<()> {
         }
     };
 
-    ensure_no_agent_workspaces(base).await?;
     let api = api.with_migration_token(journal.fence_token.clone());
     if !matches!(journal.phase, MigrationPhase::Stamped) {
         api.begin_migration(&config.workspace_id).await?;
@@ -324,8 +324,7 @@ async fn rekey_format_v3(base: &Path, mut config: Config) -> Result<()> {
     save_config(base, &config)?;
     remove_journal(base).await?;
 
-    println!("New encryption key (save this and share it with other machines):");
-    println!("{}", journal.target_key);
+    println!("{NEW_KEY_HINT}");
     println!(
         "Rekey complete. Workspace remains format v3. Re-sealed {} file(s).",
         journal.resealed
@@ -442,7 +441,42 @@ async fn reseal_v3_files(
     Ok(())
 }
 
-async fn ensure_no_agent_workspaces(base: &Path) -> Result<()> {
+/// Drops the local sync state sealed with the current key, so this folder can
+/// follow a workspace that another computer rekeyed. Working files stay: content
+/// that differs from the mirror becomes an ordinary conflict on the next sync.
+pub async fn forget_replaced_key(base: &Path) -> Result<()> {
+    ensure_old_key_unused(base).await?;
+    let db = crate::open_client_db(base).await?;
+    let entries = db.get_cache_entries().await?;
+    let read_root = feanorfs_agent_core::workspace_read::WorkspaceReadRoot::open(base)?;
+    let placeholders: Vec<_> = entries
+        .values()
+        .filter(|entry| !entry.hydrated && entry.deleted_at.is_none())
+        .filter(|entry| {
+            read_root
+                .open_regular(&entry.path)
+                .and_then(|file| Ok(file.metadata()?.len() == 0))
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    anyhow::ensure!(
+        placeholders.is_empty(),
+        "delete these empty lazy placeholders so they download again, then retry: {}",
+        placeholders.join(", ")
+    );
+    clear_snapshot_refs(base).await?;
+    db.delete_cache_entries(&entries.into_keys().collect::<Vec<_>>())
+        .await
+}
+
+/// A running watcher keeps the key it started with and caches hashes made with
+/// it; agent workspaces are sealed with it.
+async fn ensure_old_key_unused(base: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !crate::is_watching(base),
+        "automatic sync is running with this folder's current encryption key; run `feanorfs stop` in this folder, then retry"
+    );
     let agents = feanorfs_agent_core::paths::agents_dir(base)?;
     match tokio::fs::read_dir(agents).await {
         Ok(mut entries) => anyhow::ensure!(
