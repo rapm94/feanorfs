@@ -327,6 +327,27 @@ Old and new builds alternating, five runs each, nothing else running: median
 wall time for `overlap` went from 5.4 s (4.9 to 8.1) to 4.8 s (4.3 to 5.3), and
 for `disjoint` from 5.9 s (4.1 to 6.5) to 4.2 s (3.7 to 4.3).
 
+### Baseline where an agent resolves the conflicts (2026-12-26)
+
+The worktree baseline above drops a branch whose merge conflicts, which nobody
+working with agents would do. `worktrees-resolve` hands that merge to one more
+agent. Scripted agents, 17 scenarios, one run each (`python3 eval/run.py
+eval/scenarios --jobs 4 --timeout 240`, macOS):
+
+| Mode | Merges that conflicted | Runs that lost an edit | Runs that failed tests |
+|---|---|---|---|
+| feanorfs | 0 | 0 | 1 (`semantic-units`, expected) |
+| worktrees | 6 | 6 | 8 |
+| worktrees-resolve | 6, all resolved | 0 | 2 (`rename-callers`, `semantic-units`) |
+
+- This shows that the harness works, not that models resolve conflicts well: the
+  scripted resolver repeats the branch's edits on top of the merged ones.
+- `rename-callers` is the one scenario where scripted FeanorFS passes and
+  `worktrees-resolve` does not. Its merge is clean, so no resolver runs.
+- No real model has run in this mode. Until one has, the lost edits counted
+  against plain worktrees do not show that FeanorFS beats worktrees whose
+  conflicts an agent resolves.
+
 ### Cost of a full real-agent run (estimate, not measured)
 
 16 scenarios, both modes, 3 repeats. The scenarios have 35 agents, so each
