@@ -22,40 +22,21 @@ supervisor-spawned test trays never leak as orphans.
 
 ## Install
 
-The recommended installers ship the CLI and tray together. On macOS this is a
-universal background-only `FeanorFS.app`, Developer ID Application/Installer
-signed, notarized, stapled, checksummed, attested, and Keychain-smoked:
-
-[FeanorFS for macOS (.pkg)](https://github.com/rapm94/feanorfs/releases/latest/download/FeanorFS-macOS.pkg)
-
-The package workflow is implemented, but the first credentialed release is
-pending. The v0.4.0 tray ZIPs are ad-hoc-signed preview artifacts and are not a
-substitute for the notarized package; build from source until the package and
-its public verification evidence appear on a release.
-
-The main Unix installer selects that package on macOS. On Linux x86-64/ARM64
-it selects the matching verified `.deb` on Debian/Ubuntu or `.rpm` on
-Fedora/RHEL, allowing the system package manager to install desktop dependencies
-automatically; a checksummed tar bundle remains the custom-prefix fallback:
+Only the Linux packages are released so far. They ship the CLI and tray
+together. The installer picks the `.deb` on Debian/Ubuntu, the `.rpm` on
+Fedora/RHEL, or the `.pkg.tar.zst` on Arch/Manjaro, so the system package
+manager installs the desktop dependencies. Other distributions and custom
+prefixes get a checksummed tar bundle:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
   https://raw.githubusercontent.com/rapm94/feanorfs/main/scripts/install.sh | sh
 ```
 
-The package-specific installer remains available and downloads and verifies
-the same artifact:
-
-```bash
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/rapm94/feanorfs/releases/latest/download/feanorfs-macos-installer.sh | sh
-```
-
-Windows uses the signed desktop installer:
-
-```powershell
-irm https://github.com/rapm94/feanorfs/releases/latest/download/feanorfs-windows-installer.ps1 | iex
-```
+The notarized macOS app (`FeanorFS-macOS.dmg`) and the signed Windows installer
+(`FeanorFS-windows-x86_64-setup.exe`) are **not released yet**: they wait on
+signing credentials ([TODO.md](../TODO.md), F1). Build the tray from source on
+those systems.
 
 Linux verifies checksums, package identity, architecture, absence of install
 scripts, exact payloads, and native dependency metadata. The portable fallback
