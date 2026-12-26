@@ -420,6 +420,7 @@ fn main() {
                     Ok(outcome) => {
                         // The applied build supersedes the advertised one.
                         st.last_update = None;
+                        st.error_message = None;
                         show_update_installed(&outcome);
                     }
                 }

@@ -1585,6 +1585,54 @@ async fn visible_runner_stop_prevents_resurrection_across_manual_supervisor_rest
     restarted.shutdown().await;
 }
 
+// `update --apply` runs this refresh without asking about folders.
+#[cfg(all(unix, debug_assertions))]
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_installation_never_resumes_a_folder_the_user_turned_off() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let stopped = setup_runner_workspace().await;
+    let unregistered = setup_runner_workspace().await;
+    let canonical = |fixture: &RunnerFixture| {
+        fixture
+            .root()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (stopped_path, unregistered_path) = (canonical(&stopped), canonical(&unregistered));
+    for fixture in [&stopped, &unregistered] {
+        feanorfs_client::register_workspace(fixture.root()).unwrap();
+    }
+    let registry_path = feanorfs_agent_core::global_state_root()
+        .unwrap()
+        .join("supervisor.json");
+    std::fs::write(
+        &registry_path,
+        serde_json::json!({ "workspaces": [], "stopped": [stopped_path] }).to_string(),
+    )
+    .unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut supervisor =
+        ManualSupervisor::spawn(&stopped, "publish_result", &temp.path().join("unused")).await;
+    supervisor.wait_until_ready().await;
+    assert_cli_success(
+        &run_cli_with_manual_supervisor(
+            stopped.root(),
+            &["--json", "service", "refresh-installation"],
+        )
+        .await,
+    );
+
+    let registry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+    assert_eq!(registry["workspaces"], serde_json::json!([]));
+    assert_eq!(registry["stopped"], serde_json::json!([stopped_path]));
+    assert!(!registry.to_string().contains(&unregistered_path));
+    supervisor.shutdown().await;
+}
+
 #[tokio::test]
 async fn invocation_contract_and_child_published_terminal_complete() {
     let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
