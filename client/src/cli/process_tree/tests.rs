@@ -76,7 +76,14 @@ fn executable_identity_survives_in_place_unlink_of_mapped_image() {
         })
         .expect("sleep executable");
     let copied = temp.path().join("worker");
-    std::fs::copy(source, &copied).expect("copy worker image");
+    // A child makes the copy: a handle opened here could leak into a process
+    // another test is starting, and the copy could not run (ETXTBSY).
+    let copy = std::process::Command::new("cp")
+        .arg(source)
+        .arg(&copied)
+        .status()
+        .expect("copy worker image");
+    assert!(copy.success());
     let expected = executable_identity_for_path(&copied).expect("path identity");
     let mut child = std::process::Command::new(&copied)
         .arg("5")
