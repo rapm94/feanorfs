@@ -461,7 +461,11 @@ pub(crate) fn handle_menu_action(
             }
             // Clicking the gated item is the explicit install consent.
             state.update_inflight = true;
-            state.error_message = Some(format!("Installing FeanorFS {expected}…"));
+            // A supervised tray is restarted with the other services, so it
+            // usually ends before it can show the result.
+            state.error_message = Some(format!(
+                "Installing FeanorFS {expected}… This menu may restart."
+            ));
             let proxy = proxy.clone();
             std::thread::spawn(move || {
                 let _ = proxy.send_event(Action::ApplyReady(install_update(&expected)));

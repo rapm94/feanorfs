@@ -6,6 +6,7 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::supervisor::{self, ServiceState};
 use super::util::output_json;
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rapm94/feanorfs/releases/latest";
@@ -173,6 +174,8 @@ const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const UPDATE_STAGING_DIR: &str = "update-staging";
 const EXECUTABLE_NAME: &str = "feanorfs";
+/// Long enough for the supervisor to stop, start, and report every folder.
+const SERVICE_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Target triple of the running binary, matching cargo-dist artifact names.
 fn current_target_triple() -> anyhow::Result<&'static str> {
@@ -193,6 +196,17 @@ pub(crate) struct UpdateApplyResult {
     pub(crate) replaced_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) backup_path: Option<String>,
+    pub(crate) services: ServiceRefresh,
+}
+
+/// What happened to the running background services after the replacement.
+/// `Failed` never undoes the update: the new executable stays installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ServiceRefresh {
+    NotInstalled,
+    Restarted,
+    Failed,
 }
 
 fn is_root_context() -> bool {
@@ -457,6 +471,64 @@ fn staging_dir(version: &str) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The installers' refresh, run by the new executable. This process may be a
+/// descendant of the supervisor being replaced (supervisor, tray, updater), so
+/// the refresh must outlive both; otherwise it could die between stopping the
+/// old job and starting the new one.
+///
+/// launchd and Task Scheduler leave a separate process group alone. systemd
+/// stops a unit by control group, which only a scope of its own escapes. The
+/// null streams keep a dead tray's closed pipes from ending the refresh.
+fn refresh_command(executable: &Path) -> std::process::Command {
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("systemd-run");
+        command
+            .args(["--user", "--scope", "--quiet", "--collect", "--"])
+            .arg(executable);
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(["service", "refresh-installation"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    command
+}
+
+/// Moves installed background services to the new executable, and does nothing
+/// when none are installed. A refresh that outlasts the bound keeps running:
+/// killing it halfway could leave the services stopped.
+async fn refresh_services(
+    installed: anyhow::Result<ServiceState>,
+    command: std::process::Command,
+) -> ServiceRefresh {
+    match installed {
+        Ok(ServiceState::NotInstalled) => return ServiceRefresh::NotInstalled,
+        Ok(ServiceState::Running | ServiceState::Stopped) => {}
+        Err(_) => return ServiceRefresh::Failed,
+    }
+    let Ok(mut child) = tokio::process::Command::from(command).spawn() else {
+        return ServiceRefresh::Failed;
+    };
+    match tokio::time::timeout(SERVICE_REFRESH_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) if status.success() => ServiceRefresh::Restarted,
+        _ => ServiceRefresh::Failed,
+    }
+}
+
 /// Applies the available stable release: verifies then replaces this
 /// executable in place. Never runs implicitly — the caller must pass
 /// `--apply`, which documents user consent on both surfaces.
@@ -568,11 +640,12 @@ pub(crate) async fn run_apply(json: bool) -> anyhow::Result<()> {
             previous_version: result.current_version.clone(),
             replaced_path: replaced.to_string_lossy().into_owned(),
             backup_path: backup.map(|p| p.to_string_lossy().into_owned()),
+            services: ServiceRefresh::NotInstalled,
         })
     }
     .await;
 
-    let outcome = match apply_result {
+    let mut outcome = match apply_result {
         Ok(outcome) => outcome,
         Err(error) => {
             cleanup_staging(&stage_dir);
@@ -580,6 +653,19 @@ pub(crate) async fn run_apply(json: bool) -> anyhow::Result<()> {
         }
     };
     cleanup_staging(&stage_dir);
+
+    outcome.services = refresh_services(
+        // Containers and headless sessions may have no service manager to ask.
+        supervisor::supervisor_job_state().or_else(|error| {
+            if supervisor::supervisor_job_recorded() {
+                Err(error)
+            } else {
+                Ok(ServiceState::NotInstalled)
+            }
+        }),
+        refresh_command(Path::new(&outcome.replaced_path)),
+    )
+    .await;
 
     render_apply_result(&outcome, json);
     Ok(())
@@ -624,6 +710,11 @@ async fn read_bounded_body(response: reqwest::Response) -> anyhow::Result<Vec<u8
 }
 
 fn render_apply_result(result: &UpdateApplyResult, json: bool) {
+    if result.services == ServiceRefresh::Failed {
+        eprintln!(
+            "The update is installed, but the background services did not restart. They may be stopped or still running the previous version. Run `feanorfs service refresh-installation` to restart them."
+        );
+    }
     if json {
         let _ = output_json(result);
         return;
@@ -636,10 +727,9 @@ fn render_apply_result(result: &UpdateApplyResult, json: bool) {
     if let Some(backup) = &result.backup_path {
         println!("Previous binary kept at: {backup}");
     }
-    println!(
-        "Run `feanorfs service refresh-installation` so supervised services pick up the new build."
-    );
-    println!("Quit and reopen the tray if it does not restart by itself.");
+    if result.services == ServiceRefresh::Restarted {
+        println!("Background services restarted on the new version.");
+    }
 }
 
 pub(crate) async fn run(json: bool, periodic: bool) -> anyhow::Result<()> {
@@ -896,6 +986,113 @@ mod tests {
             let extracted = unpack("with-executable").unwrap();
             assert_eq!(std::fs::read(extracted).unwrap(), bytes);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn services_refresh_only_when_installed_and_report_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let command = |exit_code: u8| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", &format!("touch \"$0\"; exit {exit_code}")])
+                .arg(&ran);
+            command
+        };
+
+        assert_eq!(
+            refresh_services(Ok(ServiceState::NotInstalled), command(0)).await,
+            ServiceRefresh::NotInstalled
+        );
+        assert_eq!(
+            refresh_services(Err(anyhow::anyhow!("no service manager")), command(0)).await,
+            ServiceRefresh::Failed
+        );
+        assert!(!ran.exists(), "neither case may start a refresh");
+
+        for installed in [ServiceState::Running, ServiceState::Stopped] {
+            assert_eq!(
+                refresh_services(Ok(installed), command(0)).await,
+                ServiceRefresh::Restarted
+            );
+            assert!(ran.exists());
+            std::fs::remove_file(&ran).unwrap();
+        }
+        assert_eq!(
+            refresh_services(Ok(ServiceState::Running), command(1)).await,
+            ServiceRefresh::Failed
+        );
+        assert_eq!(
+            refresh_services(
+                Ok(ServiceState::Running),
+                std::process::Command::new(dir.path().join("missing")),
+            )
+            .await,
+            ServiceRefresh::Failed
+        );
+    }
+
+    #[test]
+    fn failed_service_refresh_still_reports_the_applied_update() {
+        let result = UpdateApplyResult {
+            applied_version: "1.2.3".into(),
+            previous_version: "1.2.2".into(),
+            replaced_path: "/bin/feanorfs".into(),
+            backup_path: None,
+            services: ServiceRefresh::Failed,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::json!({
+                "applied_version": "1.2.3",
+                "previous_version": "1.2.2",
+                "replaced_path": "/bin/feanorfs",
+                "services": "failed",
+            })
+        );
+    }
+
+    #[test]
+    fn refresh_runs_the_new_executable_outside_the_supervised_unit() {
+        let command = refresh_command(Path::new("/new/feanorfs"));
+        let line: Vec<_> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|part| part.to_str().unwrap())
+            .collect();
+        let refresh = ["/new/feanorfs", "service", "refresh-installation"];
+        if cfg!(target_os = "linux") {
+            let scope = [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+            ];
+            assert_eq!(line, [&scope[..], &refresh[..]].concat());
+        } else {
+            assert_eq!(line, refresh);
+        }
+    }
+
+    // On Linux the scope, not the process group, is what outlives the unit.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn refresh_leads_its_own_process_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("feanorfs");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            refresh_services(Ok(ServiceState::Running), refresh_command(&executable)).await,
+            ServiceRefresh::Restarted
+        );
     }
 
     #[test]
