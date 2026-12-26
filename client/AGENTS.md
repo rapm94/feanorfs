@@ -51,7 +51,7 @@ CLI + library crate (`feanorfs-client`: binary `feanorfs`, library `feanorfs_cli
 - Pairing never logs or places codes/invites in argv/env/mDNS/hub; full invites are SPAKE2-authenticated, AEAD-encrypted, key-confirmed, zeroized. `fnp2` requires WSS outside loopback tests.
 - Recovery kits: Argon2id v19 (64 MiB, 3 iterations, 1 lane) + XChaCha20-Poly1305, bounded reads, atomic `0600` no-clobber writes, decrypt-and-validate before local writes, then `run_start` in-process.
 - `doctor` accumulates secret-free named checks; one failure never hides later checks. `doctor --migration-report` emits only an aggregate format count and never authorizes removing legacy decryption.
-- `update` is advisory: bounded HTTPS lookup of the official stable release, `semver` comparison, exact tag URL; `--apply` verifies SHA-256 of the canonical platform archive and refuses root/Homebrew/cargo installs.
+- `update` is advisory: bounded HTTPS lookup of the official stable release, `semver` comparison, exact tag URL; `--apply` verifies SHA-256 of the canonical platform archive (tarballs wrap the binary in `feanorfs-client-<triple>/`, the Windows `.zip` is flat) and refuses root/Homebrew/cargo installs.
 - Windows Task Scheduler actions store program and arguments separately (never `schtasks /TR`); status uses the state enum, not localized text.
 - File logs: `info` default, bounded 10 MiB + one rotation, private permissions, bounded lock waits; tray commands never block on the log lock.
 

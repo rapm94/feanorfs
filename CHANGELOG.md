@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `feanorfs update --apply` and the tray's **Install** action work again. They
+  have failed on every release since 0.11.0, before changing anything, because
+  they looked for the program in the wrong place in the download, and for the
+  wrong file type on Windows. Versions 0.11.0 to 0.13.1 still have the broken
+  updater, so install the next version by hand once.
+
 ## [0.13.1](https://github.com/rapm94/feanorfs/compare/v0.13.0...v0.13.1) - 2026-12-25
 
 ### Other

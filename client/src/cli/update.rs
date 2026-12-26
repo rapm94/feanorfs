@@ -240,12 +240,22 @@ fn apply_guards(exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Published archive for one target: a zip on Windows, a tar.xz elsewhere.
+fn archive_name(triple: &str) -> String {
+    let extension = if triple.contains("windows") {
+        "zip"
+    } else {
+        "tar.xz"
+    };
+    format!("feanorfs-client-{triple}.{extension}")
+}
+
 fn select_assets(
     assets: &[ReleaseAsset],
     triple: &str,
     version: &str,
 ) -> anyhow::Result<(String, String)> {
-    let archive = format!("feanorfs-client-{triple}.tar.xz");
+    let archive = archive_name(triple);
     let checksum = format!("{archive}.sha256");
     let mut found: Vec<&ReleaseAsset> = assets.iter().filter(|a| a.name == archive).collect();
     let archive_asset = found
@@ -344,21 +354,26 @@ async fn download_bounded(
     Ok(())
 }
 
-fn extract_archive(archive: &Path, stage_dir: &Path) -> anyhow::Result<PathBuf> {
+fn extract_archive(archive: &Path, stage_dir: &Path, triple: &str) -> anyhow::Result<PathBuf> {
+    // Plain `-xf` detects the format; Windows' bundled bsdtar also reads zip.
     let status = std::process::Command::new("tar")
-        .arg("-xJf")
+        .arg("-xf")
         .arg(archive)
         .arg("-C")
         .arg(stage_dir)
         .status()
         .context("run system tar to unpack the verified archive")?;
     ensure!(status.success(), "system tar failed to unpack the archive");
-    let exe_name = if cfg!(windows) {
-        "feanorfs.exe"
+    // cargo-dist wraps each tarball in a folder; the Windows zip is flat.
+    let exe_name = format!("{EXECUTABLE_NAME}{}", std::env::consts::EXE_SUFFIX);
+    let wrapped = stage_dir
+        .join(format!("feanorfs-client-{triple}"))
+        .join(&exe_name);
+    let extracted = if wrapped.is_file() {
+        wrapped
     } else {
-        EXECUTABLE_NAME
+        stage_dir.join(exe_name)
     };
-    let extracted = stage_dir.join(exe_name);
     let metadata =
         std::fs::metadata(&extracted).context("unpacked archive lacks the FeanorFS executable")?;
     ensure!(
@@ -497,8 +512,8 @@ pub(crate) async fn run_apply(json: bool) -> anyhow::Result<()> {
             .build()
             .context("build secure download client")?;
 
-        let archive_path = stage_dir.join(format!("feanorfs-client-{triple}.tar.xz"));
-        let checksum_path = stage_dir.join(format!("feanorfs-client-{triple}.tar.xz.sha256"));
+        let archive_path = stage_dir.join(archive_name(triple));
+        let checksum_path = stage_dir.join(format!("{}.sha256", archive_name(triple)));
         download_bounded(
             &download_client,
             &checksum_url,
@@ -524,7 +539,7 @@ pub(crate) async fn run_apply(json: bool) -> anyhow::Result<()> {
         .context("download the official release archive")?;
         verify_sha256(&archive_path, &expected_hex)?;
 
-        let extracted = extract_archive(&archive_path, &stage_dir)?;
+        let extracted = extract_archive(&archive_path, &stage_dir, triple)?;
         let (replaced, backup) = replace_current_exe(&extracted)?;
         sync_staging_parent(&stage_dir);
 
@@ -807,41 +822,80 @@ mod tests {
 
     #[test]
     fn apply_selects_platform_assets_and_validates_official_urls() {
-        let triple = current_target_triple().unwrap();
-        let assets = vec![
-            ReleaseAsset {
-                name: format!("feanorfs-client-{triple}.tar.xz"),
-                browser_download_url: format!(
-                    "https://github.com/rapm94/feanorfs/releases/download/v1.2.3/feanorfs-client-{triple}.tar.xz"
-                ),
-            },
-            ReleaseAsset {
-                name: format!("feanorfs-client-{triple}.tar.xz.sha256"),
-                browser_download_url: format!(
-                    "https://github.com/rapm94/feanorfs/releases/download/v1.2.3/feanorfs-client-{triple}.tar.xz.sha256"
-                ),
-            },
-            ReleaseAsset {
-                name: "feanorfs-client-other.tar.xz".into(),
-                browser_download_url:
-                    "https://github.com/rapm94/feanorfs/releases/download/v1.2.3/feanorfs-client-other.tar.xz"
-                        .into(),
-            },
+        // Exact file names from the published v0.13.1 release.
+        let published = [
+            "feanorfs-client-aarch64-apple-darwin.tar.xz",
+            "feanorfs-client-aarch64-unknown-linux-gnu.tar.xz",
+            "feanorfs-client-x86_64-apple-darwin.tar.xz",
+            "feanorfs-client-x86_64-pc-windows-msvc.zip",
+            "feanorfs-client-x86_64-unknown-linux-gnu.tar.xz",
         ];
-        let (archive_url, checksum_url) = select_assets(&assets, triple, "1.2.3").unwrap();
-        assert!(archive_url.ends_with(&format!("feanorfs-client-{triple}.tar.xz")));
-        assert!(checksum_url.ends_with(".sha256"));
+        let assets_at = |host: &str| -> Vec<ReleaseAsset> {
+            published
+                .iter()
+                .flat_map(|name| [name.to_string(), format!("{name}.sha256")])
+                .map(|name| ReleaseAsset {
+                    browser_download_url: format!(
+                        "https://{host}/rapm94/feanorfs/releases/download/v1.2.3/{name}"
+                    ),
+                    name,
+                })
+                .collect()
+        };
+        let official = assets_at("github.com");
+        for (triple, name) in [
+            ("aarch64-apple-darwin", published[0]),
+            ("aarch64-unknown-linux-gnu", published[1]),
+            ("x86_64-apple-darwin", published[2]),
+            ("x86_64-pc-windows-msvc", published[3]),
+            ("x86_64-unknown-linux-gnu", published[4]),
+        ] {
+            let (archive_url, checksum_url) = select_assets(&official, triple, "1.2.3").unwrap();
+            assert!(archive_url.ends_with(&format!("/{name}")));
+            assert!(checksum_url.ends_with(&format!("/{name}.sha256")));
+        }
 
+        let triple = current_target_triple().unwrap();
         // A tampered download host must be refused.
-        let hostile = vec![ReleaseAsset {
-            name: format!("feanorfs-client-{triple}.tar.xz"),
-            browser_download_url: format!(
-                "https://mirror.example/rapm94/feanorfs/releases/download/v1.2.3/feanorfs-client-{triple}.tar.xz"
-            ),
-        }];
-        assert!(select_assets(&hostile, triple, "1.2.3").is_err());
+        assert!(select_assets(&assets_at("mirror.example"), triple, "1.2.3").is_err());
         // A release without this platform's archive must be refused.
         assert!(select_assets(&[], triple, "1.2.3").is_err());
+    }
+
+    #[test]
+    fn extract_archive_finds_the_executable_in_both_published_layouts() {
+        let triple = current_target_triple().unwrap();
+        let exe_name = format!("feanorfs{}", std::env::consts::EXE_SUFFIX);
+        let bytes = vec![7_u8; MIN_BINARY_BYTES as usize];
+        // Tarballs hold `feanorfs-client-<triple>/feanorfs`; the zip is flat.
+        for folder in [format!("feanorfs-client-{triple}"), ".".to_string()] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let content = source.join(&folder);
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir_all(&content).unwrap();
+            std::fs::write(content.join("README.md"), "readme").unwrap();
+            let archive = dir.path().join(archive_name(triple));
+            let unpack = |stage: &str| {
+                let status = std::process::Command::new("tar")
+                    .arg("-acf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&source)
+                    .arg(&folder)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let stage = dir.path().join(stage);
+                std::fs::create_dir(&stage).unwrap();
+                extract_archive(&archive, &stage, triple)
+            };
+
+            assert!(unpack("without-executable").is_err());
+            std::fs::write(content.join(&exe_name), &bytes).unwrap();
+            let extracted = unpack("with-executable").unwrap();
+            assert_eq!(std::fs::read(extracted).unwrap(), bytes);
+        }
     }
 
     #[test]
