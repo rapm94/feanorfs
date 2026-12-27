@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2](https://github.com/rapm94/feanorfs/compare/v0.13.1...v0.13.2) - 2026-12-27
+
+### Other
+
+- remove dead download links and finished TODO items
+
 ## [0.13.1](https://github.com/rapm94/feanorfs/compare/v0.13.0...v0.13.1) - 2026-12-25
 
 ### Other
