@@ -49,6 +49,14 @@ ignore = [
     # compiles all releases and CI on stable Rust 1.100.1. Remove once
     # `spake2` 0.5 is stable.
     "RUSTSEC-2026-0620",
+    # Our own `zbus` use (Avahi on the system bus, which any local user can
+    # reach) and `dns-sd-native` are on patched 6.9.0. `keyring` 4.2.0 still
+    # selects `zbus` 5.19.0 through `zbus-secret-service-keyring-store` 1.x, no
+    # 5.x release has the fix, and `keyring` 5 is prerelease-only. That copy
+    # only talks to the Secret Service on the user's own session bus, where the
+    # worst case is a failed credential lookup. This entry hides the advisory
+    # for every `zbus` version. Remove once `keyring` 5 is stable.
+    "RUSTSEC-2026-0724",
 ]
 
 [sources]

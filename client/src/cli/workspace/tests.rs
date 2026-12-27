@@ -166,12 +166,16 @@ async fn executable_version_returns_none_when_program_is_unavailable() {
 
 #[cfg(unix)]
 fn write_executable_script(path: &Path, source: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, source).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions).unwrap();
+    // A child writes the file. A handle opened here could be copied into a
+    // process another test is starting, and Linux refuses to run a file that
+    // is still open for writing (ETXTBSY).
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""])
+        .arg(path)
+        .arg(source)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[cfg(unix)]
