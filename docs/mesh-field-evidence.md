@@ -58,7 +58,7 @@ misstate the coordinator-applied alpha edit as autonomous model output.
 
 1. **Stale capability after network change** — candidates baked at hub start
    pointed at the old subnet; sync silently fell back to mDNS. Worked around
-   by refreshing configs; product fix tracked in TODO AI-7.
+   by refreshing configs; fixed by the DHCP candidate refresh in item 3.
 2. **Bridge listener race** — client-side TCP listener could die between
    authentication and first use. Fixed: explicit QUIC idle timeout (300 s) +
    keepalive (10 s) and a self-healing accept loop that re-establishes and

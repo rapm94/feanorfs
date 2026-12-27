@@ -1082,9 +1082,13 @@ mod tests {
         assert!(!log.exists());
 
         drop(lock);
-        let mut persisted = make_writer();
-        persisted.write_all(b"lock available\n").unwrap();
-        drop(persisted);
+        // A process another test is starting can keep a copy of the lock for a
+        // moment, and this writer drops the record instead of waiting for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            let mut persisted = make_writer();
+            persisted.write_all(b"lock available\n").unwrap();
+        }
         assert_eq!(std::fs::read_to_string(log).unwrap(), "lock available\n");
     }
 

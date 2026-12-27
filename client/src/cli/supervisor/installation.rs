@@ -36,6 +36,12 @@ pub(crate) fn installed_program_matches() -> bool {
     service_identity_matches(&marker, &[&program])
 }
 
+/// True when this profile ever installed the supervisor job. Tells an unusable
+/// service manager apart from a computer that never had background services.
+pub(crate) fn supervisor_job_recorded() -> bool {
+    marker_path().is_ok_and(|marker| marker.is_file())
+}
+
 pub(crate) fn supervisor_job_state() -> anyhow::Result<ServiceState> {
     if manual_supervisor_running_for_test()? {
         return Ok(ServiceState::Running);

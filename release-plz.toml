@@ -26,6 +26,16 @@ git_tag_enable = true
 git_release_enable = false
 git_tag_name = "v{{ version }}"
 
+# Hide the "carry product changes" commit that release-plz.yml adds to force a
+# version bump. A `commit_parsers` skip would also drop the whole version
+# heading from a release with no other commits, and check-release-readiness.sh
+# requires that heading. The first rule removes the group title with the line.
+[changelog]
+postprocessors = [
+  { pattern = '\n### [^\n]+\n\n- \*\(release\)\* carry product changes\n(\n###|\z)', replace = "$1" },
+  { pattern = '- \*\(release\)\* carry product changes\n', replace = "" },
+]
+
 [[package]]
 name = "feanorfs-common"
 release = true

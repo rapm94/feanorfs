@@ -100,8 +100,8 @@ mod status;
 
 pub(crate) use child::is_managed_watcher;
 pub(crate) use installation::{
-    ensure_supervisor_running, installed_program_matches, supervisor_job_running,
-    supervisor_job_state,
+    ensure_supervisor_running, installed_program_matches, supervisor_job_recorded,
+    supervisor_job_running, supervisor_job_state,
 };
 pub(crate) use migration::migrate_legacy_jobs;
 pub(crate) use r#loop::run_supervisor;

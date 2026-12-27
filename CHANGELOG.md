@@ -21,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `feanorfs update --apply` and the tray's **Install** action work again. They
+  have failed on every release since 0.11.0, before changing anything, because
+  they looked for the program in the wrong place in the download, and for the
+  wrong file type on Windows. Versions 0.11.0 to 0.13.1 still have the broken
+  updater, so install the next version by hand once.
+- After `feanorfs update --apply` or the tray's **Install** action, the
+  background services restart on the new version right away. Before, the hub,
+  folder sync, and tray menu kept running the old one until the next sign-in.
+  If the restart fails, the update stays installed and you are told what to run.
+- Updating or reinstalling no longer turns automatic sync back on for a folder
+  where you had stopped or removed it.
 - Pairing a folder that was already set up works after `migrate --rekey` on
   another computer. It used to fail with `wrong encryption key for this
   workspace`, and trying again did not help. Files in the folder are kept, and

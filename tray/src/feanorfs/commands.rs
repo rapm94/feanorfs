@@ -257,6 +257,19 @@ pub struct UpdateApplyOutcome {
     pub replaced_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(default)]
+    pub services: ServiceRefresh,
+}
+
+/// Whether the CLI moved the background services to the new version. A CLI too
+/// old to report it never restarted them, which is the `Failed` case.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRefresh {
+    NotInstalled,
+    Restarted,
+    #[default]
+    Failed,
 }
 
 pub fn feanorfs_bin() -> String {
