@@ -290,6 +290,10 @@ Full analysis: [docs/threat-model.md](docs/threat-model.md). Open security work 
   replaces both CA and token behind the same durable fence, and preserves opaque
   storage. Every client must authenticate the replacement `fnh1` capability;
   old trust and credentials fail closed.
+- **Lost or stolen computer** — hub rotation revokes its access, and
+  `feanorfs migrate --rekey` reseals the workspace under a new key that reaches
+  the remaining computers through pairing. Follow
+  [Remove a lost or stolen computer](docs/usage.md#remove-a-lost-or-stolen-computer).
 - **Workspace capability recovery** — `feanorfs recovery export` seals the full
   portable workspace capability with Argon2id and XChaCha20-Poly1305 in an
   atomic private file. Import authenticates and validates the capability before
@@ -312,6 +316,11 @@ Full analysis: [docs/threat-model.md](docs/threat-model.md). Open security work 
   atomic Unix `0700`/`0600` files.
   Malware running as the logged-in user may still use that user's credential
   APIs, read the working tree, or capture decrypted data.
+- **Data already on a lost computer** — Replacing the key and token protects
+  only what is synced afterwards. Files already there, including `.env`, must be
+  treated as leaked and their secrets revoked at the source. Ciphertext sealed
+  with the old key stays on the hub, and in backups of its disk, until garbage
+  collection removes it; the old key still opens it.
 - **No process sandbox** — Agent workspaces isolate files, not processes.
   Commands run by an agent retain the logged-in user's operating-system access.
 - **Rollback availability** — Immutable history preserves recovery paths, but a

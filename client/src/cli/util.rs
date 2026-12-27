@@ -773,6 +773,11 @@ pub async fn link_existing_mirror(
     run_initial_sync: bool,
 ) -> anyhow::Result<()> {
     validate_e2ee_key(&encryption_key, 3)?;
+    if feanorfs_client::load_config(current_dir)
+        .is_ok_and(|current| current.encryption_password.as_deref() != Some(&encryption_key))
+    {
+        feanorfs_client::migrate::forget_replaced_key(current_dir).await?;
+    }
     let HubConnection {
         url,
         token: server_token,

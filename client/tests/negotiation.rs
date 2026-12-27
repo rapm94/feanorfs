@@ -5,7 +5,7 @@ mod support;
 use feanorfs_client::{check_agent, do_pull_only, do_push_only, do_sync, land_agent, spawn_agent};
 
 use support::{
-    agent_path, pause_sync_at, pull, push, read_workspace_file, resume_sync, spawn,
+    agent_path, pause_sync_at, pull, pull_lazy, push, read_workspace_file, resume_sync, spawn,
     spawn_test_client, spawn_test_client_with_server, spawn_test_server, state_path, status, sync,
     try_sync, wait_for_paused_sync, write_workspace_file, TEST_PASSWORD, WORKSPACE_ID,
 };
@@ -1367,6 +1367,40 @@ async fn migrate_rekeys_an_existing_format_v3_workspace() {
         read_workspace_file(verifier.workspace.path(), "v3-secret.txt").await,
         b"stronger key after v3"
     );
+}
+
+#[tokio::test]
+async fn replacing_a_key_refuses_running_sync_and_lazy_placeholders() {
+    use feanorfs_client::migrate::forget_replaced_key;
+
+    let server = spawn_test_server().await;
+    let source = spawn_test_client_with_server(&server).await;
+    write_workspace_file(source.workspace.path(), "lazy.txt", b"on the hub").await;
+    push(&server.api, &source.db, source.workspace.path()).await;
+    let client = spawn_test_client_with_server(&server).await;
+    let base = client.workspace.path();
+    pull_lazy(&server.api, &client.db, base).await;
+
+    feanorfs_client::write_watch_pid(base);
+    for error in [
+        forget_replaced_key(base).await.unwrap_err(),
+        feanorfs_client::migrate_workspace(base, true)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("feanorfs stop"), "{error}");
+    }
+    feanorfs_client::clear_watch_pid(base);
+
+    // An empty placeholder must never be taken for the user's own empty file.
+    let error = forget_replaced_key(base).await.unwrap_err();
+    assert!(error.to_string().contains("lazy.txt"), "{error}");
+    assert!(state_path(base).join("refs/last-synced").exists());
+
+    std::fs::remove_file(base.join("lazy.txt")).unwrap();
+    forget_replaced_key(base).await.unwrap();
+    assert!(!state_path(base).join("refs/last-synced").exists());
+    assert!(client.db.get_cache_entries().await.unwrap().is_empty());
 }
 
 #[tokio::test]

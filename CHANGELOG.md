@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `docs/usage.md` has exact steps to
+  [cut off a lost or stolen computer](https://github.com/rapm94/feanorfs/blob/main/docs/usage.md#remove-a-lost-or-stolen-computer).
+
+### Changed
+
+- `migrate --rekey` no longer prints the new encryption key. Run
+  `feanorfs pair` to hand it to your other computers.
+- `migrate --rekey` refuses to run while automatic sync is on for the folder.
+  Run `feanorfs stop` there first.
+
 ### Fixed
 
 - `feanorfs update --apply` and the tray's **Install** action work again. They
@@ -20,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   If the restart fails, the update stays installed and you are told what to run.
 - Updating or reinstalling no longer turns automatic sync back on for a folder
   where you had stopped or removed it.
+- Pairing a folder that was already set up works after `migrate --rekey` on
+  another computer. It used to fail with `wrong encryption key for this
+  workspace`, and trying again did not help. Files in the folder are kept, and
+  any that differ from the mirror become conflicts.
 
 ## [0.13.1](https://github.com/rapm94/feanorfs/compare/v0.13.0...v0.13.1) - 2026-12-25
 

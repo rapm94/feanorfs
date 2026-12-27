@@ -137,6 +137,28 @@ injection, and the passive/active server attacks above.
 
 **Result:** Config-file disclosure alone no longer reveals credentials when the native store is available. FeanorFS uses macOS Keychain for signed releases, Windows Credential Manager, or Linux Secret Service in-process and leaves only a random reference in JSON. Unsigned macOS/source builds and unavailable stores use atomic `0700`/`0600` Unix files; an already-migrated config fails closed instead of spilling secrets back to disk. **A fully compromised logged-in account remains outside the protection boundary** because malware may invoke that user's credential APIs or capture plaintext from the working tree/process.
 
+### Lost or stolen computer
+
+**Holds:** Every file in its synced folders, including `.env`, the workspace
+E2EE key, the hub bearer token, and cached encrypted objects. All computers in a
+workspace share that key and token, so access cannot be revoked per computer.
+
+**Goal:** Keep reading, or change, the workspace after the loss.
+
+**Result:** Hub identity rotation replaces the CA and token, so the lost computer
+can no longer read from or write to the hub. `feanorfs migrate --rekey` reseals
+the workspace under a new key and publishes a snapshot without parents, so the
+old key opens nothing synced afterwards, even with full access to the hub. The
+remaining computers receive the new key through pairing and keep their files;
+content that differs becomes a conflict. The steps are in
+[Remove a lost or stolen computer](usage.md#remove-a-lost-or-stolen-computer).
+
+**Not covered:** Data already on the computer is leaked, and its secrets must be
+revoked at their source. Ciphertext sealed with the old key stays on the hub until
+retention and garbage collection remove it, and in any backup of the hub's disk;
+anyone with that storage and the old key can still read it. If the lost computer
+was the hub, its identity cannot be rotated and the workspace needs a new hub.
+
 ### LAN pairing attacker
 
 **Can observe and modify:** mDNS announcements and the ephemeral TCP pairing
@@ -423,6 +445,7 @@ Unauthenticated and malleable — an attacker who knows plaintext at a position 
 | No server authentication | Medium | Token required by default; `--allow-open` is explicit development mode | Implemented by default |
 | Hub CA key loss | Medium | Offline encrypted recovery bundle preserves the CA and token; Argon2id + XChaCha20-Poly1305; crash-safe import fence | Implemented; passphrase loss remains unrecoverable |
 | Hub CA key theft | Medium | Unix `0700` TLS directory + `0600` material; stop the hub, run crash-safe CA/token rotation with a mandatory encrypted backup, then authenticate the replacement `fnh1` capability on every client | Implemented; compromise detection remains operational |
+| Lost or stolen computer | High | Rotate the hub CA and token, run `migrate --rekey`, and pair the remaining computers again ([steps](usage.md#remove-a-lost-or-stolen-computer)) | Implemented; data already on the computer is leaked, and old ciphertext stays readable with the old key until collected |
 | Workspace credential loss | Medium | Offline recovery kit seals the complete portable capability with Argon2id + XChaCha20-Poly1305; import authenticates before local writes and delegates to `start` | Implemented; kit and passphrase loss remain unrecoverable, and the hub must retain the encrypted snapshot |
 | Workspace recovery-kit disclosure | High | Kit exposes only versioned KDF/cipher metadata plus authenticated ciphertext; `0600` atomic write, 12-character minimum passphrase, no secret argv/env/logs | Offline guessing remains bounded by passphrase strength; store kit and passphrase separately |
 | Unattended local credential access | Medium | Native OS credential store with random config references; atomic private-file fallback only when unavailable | Implemented; logged-in account remains trusted |
