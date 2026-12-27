@@ -413,17 +413,6 @@ fn discover_addresses_avahi(fingerprint: &str, hostname: &str, port: u16) -> Vec
         u32,
     );
 
-    let Ok(connection) = zbus::blocking::Connection::system() else {
-        return Vec::new();
-    };
-    let Ok(proxy) = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.Avahi",
-        "/",
-        "org.freedesktop.Avahi.Server",
-    ) else {
-        return Vec::new();
-    };
     let instance = hostname.strip_suffix(".local").unwrap_or(hostname);
     let service_type = HUB_MDNS_SERVICE
         .strip_suffix(".local.")
@@ -437,6 +426,18 @@ fn discover_addresses_avahi(fingerprint: &str, hostname: &str, port: u16) -> Vec
         0_i32,
         0_u32,
     );
+    let reply = zbus::block_on(async {
+        let connection = zbus::Connection::system().await?;
+        zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.Avahi",
+            "/",
+            "org.freedesktop.Avahi.Server",
+        )
+        .await?
+        .call::<_, _, ResolvedService>("ResolveService", &request)
+        .await
+    });
     let Ok((
         _,
         _,
@@ -449,7 +450,7 @@ fn discover_addresses_avahi(fingerprint: &str, hostname: &str, port: u16) -> Vec
         resolved_port,
         txt,
         _,
-    )) = proxy.call::<_, _, ResolvedService>("ResolveService", &request)
+    )) = reply
     else {
         return Vec::new();
     };
