@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2](https://github.com/rapm94/feanorfs/compare/v0.13.1...v0.13.2) - 2026-12-27
+
+### Fixed
+
+- *(client)* let existing folders adopt a new key after a rekey ([#174](https://github.com/rapm94/feanorfs/pull/174))
+- *(update)* restart background services on the new version
+- *(update)* find the program in published release archives
+
+### Other
+
+- remove dead download links and finished TODO items
+
 ### Added
 
 - `docs/usage.md` has exact steps to
