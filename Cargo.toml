@@ -56,7 +56,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mdns-sd = "0.22.0"
 dns-sd-native = "0.1.1"
-zbus = "5"
+zbus = "6.9"
 getrandom = "0.4"
 # service-manager 0.11 still selects which 4 (an external hold beside this 8).
 which = "8"

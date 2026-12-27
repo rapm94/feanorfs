@@ -8,6 +8,8 @@
 
 FeanorFS keeps a working folder, uncommitted and gitignored files included, mirrored across your computers, and gives coding agents their own copies of it to work in. It is for developers who work on more than one machine or run several agents on one project. The hub in the middle stores only encrypted data. FeanorFS is pre-1.0.
 
+**The hub must be on and reachable for your computers to sync.** By default it runs on the first computer you set up, so when that one sleeps, syncing stops until it wakes. Run the hub on an always-on machine if you have one ([dedicated server](docs/usage.md#dedicated-server-and-advanced-self-hosting)).
+
 ## Quick start
 
 For two computers on the same network.
@@ -21,7 +23,7 @@ curl --proto '=https' --tlsv1.2 -LsSf \
   https://raw.githubusercontent.com/rapm94/feanorfs/main/scripts/install.sh | sh
 ```
 
-**macOS** has no released package yet ([details](#macos-with-menu-bar-app-recommended)), so build [from source](#from-source) with Rust 1.100.1 or later:
+**macOS** has no released app or installer yet ([details](#macos-app-not-released-yet)), so build [from source](#from-source) with Rust 1.100.1 or later:
 
 ```bash
 git clone https://github.com/rapm94/feanorfs.git
@@ -39,7 +41,7 @@ feanorfs start   # private encrypted hub, first sync, background sync at login
 feanorfs pair    # prints a single-use fnp1-… code, valid for 5 minutes
 ```
 
-Leave `pair` running until the other computer has joined. This first computer hosts the hub, so it must be on and reachable for the others to sync.
+Leave `pair` running until the other computer has joined. This computer now hosts the hub.
 
 ### 3. Second computer
 
@@ -86,40 +88,15 @@ It syncs what is on disk, **including gitignored and untracked files such as `.e
 
 One binary, `feanorfs`, is both the sync client and the hub (`feanorfs serve`).
 
-### Recommended installer (no Rust required)
+### Linux (no Rust required)
 
-This is the `install.sh` command in the [Quick start](#1-install-on-both). The latest release (v0.12.1) publishes its Linux packages. It has no macOS package, so on macOS the script stops with an error.
+The `install.sh` command in the [Quick start](#1-install-on-both) supports x86-64 and ARM64. It installs a checksummed `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), or `.pkg.tar.zst` (Arch/Manjaro), so your package manager pulls in the tray's desktop dependencies. Other distributions, and custom install prefixes, get a checksummed tar bundle. CI install-tests the native packages on Debian 13, Fedora 44, and Arch Linux. If an authenticated `gh` CLI is present, the script also verifies the GitHub build attestation.
 
-On Linux x86-64 and ARM64 it installs a checksummed `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), or `.pkg.tar.zst` (Arch/Manjaro), so your package manager pulls in the tray's desktop dependencies. Other distributions, and custom install prefixes, get a checksummed tar bundle. CI install-tests the native packages on Debian 13, Fedora 44, and Arch Linux. If an authenticated `gh` CLI is present, the script also verifies the GitHub build attestation.
+### macOS (app not released yet)
 
-### macOS with menu-bar app (recommended)
+The signed disk image (`FeanorFS-macOS.dmg`) with the menu-bar app and its installer script (`feanorfs-macos-installer.sh`) are **not released**: the first notarized release is waiting on Apple signing credentials ([TODO.md](TODO.md), F1). Until then `install.sh` stops with an error on macOS.
 
-The credentialed release publishes one universal, Apple-notarized disk image:
-
-[Download FeanorFS for macOS (.dmg)](https://github.com/rapm94/feanorfs/releases/latest/download/FeanorFS-macOS.dmg)
-
-The package workflow is implemented but its first real Developer ID release is
-still gated on Apple credentials. The v0.4.0 tray ZIPs are preview artifacts:
-they are ad-hoc signed and Gatekeeper rejects them. Build from source until a
-release includes `FeanorFS-macOS.dmg`, the exact signed package inside it,
-both notarization results, and verification evidence including the signed-build
-Keychain smoke. Once published, the recommended installer above selects the
-same package automatically. The Terminal installer remains available:
-
-```bash
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/rapm94/feanorfs/releases/latest/download/feanorfs-macos-installer.sh | sh
-```
-
-The DMG contains the exact universal package that installs
-`/usr/local/bin/feanorfs` and `/Applications/FeanorFS.app`. The binaries,
-package, and disk image pass their respective Developer ID, notarization,
-stapling, checksum, Keychain-smoke, and attestation gates. A normal Finder
-install opens the menu-bar app with equal native choices to start mirroring,
-join another computer, or continue later. Start/join delegate to the existing
-secure tray actions and ultimately `feanorfs start`. Existing workspaces do
-not re-prompt. Root/headless installs and `FEANORFS_NO_LAUNCH=1` leave launch
-explicit.
+Build [from source](#from-source) instead. The CLI alone is also on [GitHub Releases](https://github.com/rapm94/feanorfs/releases), not notarized by Apple.
 
 ### Windows (installer not released yet)
 
