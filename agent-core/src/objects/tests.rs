@@ -61,7 +61,10 @@ async fn conflict_tree_roundtrip_preserves_visible_and_hidden_modes() {
         feanorfs_common::flat_to_tree_with_conflicts(&HashMap::new(), &[conflict]).unwrap();
     let objects = ObjectStore::new(&ctx);
     let root = objects.put_bundle(&bundle).await.unwrap();
-    let loaded = objects.get_tree_state(&root).await.unwrap();
+    let loaded = objects.shared_tree_state(&root).await.unwrap();
+    let mut editable = objects.get_tree_state(&root).await.unwrap();
+    editable.files.clear();
+    editable.conflicts.clear();
 
     assert_eq!(loaded.files["run.sh"].mode, 0);
     assert_eq!(loaded.conflicts.len(), 1);
