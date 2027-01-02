@@ -414,7 +414,10 @@ async fn spawn_agent_with_ctx(
     }
     if let Some(lifecycle) = &runner_lifecycle {
         if crate::paths::agent_state_dir(ctx.base, name)?.try_exists()? {
-            super::runner::ensure_no_interactive_owner(ctx.base, name, lifecycle)?;
+            // The lifecycle lock excludes new owners through rollback or
+            // publication. Windows needs the in-directory probe closed before rename.
+            super::ContinuousOwnerLock::try_acquire_locked(ctx.base, name, lifecycle)?
+                .context("stop the active agent before replacing its worktree")?;
         }
     }
     if target.exists() {

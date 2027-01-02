@@ -807,13 +807,13 @@ async fn agent_spawn_replace_restores_original_workspace_on_failure() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("active `agent run`"));
+        .contains("stop the active agent before replacing its worktree"));
     assert!(
         feanorfs_agent_core::agent::clean_agent(base, &main.db, "replace")
             .await
             .unwrap_err()
             .to_string()
-            .contains("active `agent run`")
+            .contains("stop the active agent before cleanup")
     );
     assert_eq!(read_workspace_file(&agent_dir, "task.txt").await, b"old");
     drop(owner);

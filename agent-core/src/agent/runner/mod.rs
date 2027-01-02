@@ -17,8 +17,7 @@ pub use contract::{
 #[cfg(test)]
 use ownership::RunnerLifetimeLock;
 pub(crate) use ownership::{
-    configured_runner_is, ensure_no_interactive_owner, runner_lifetime_held, RunnerLifecycleLock,
-    RunnerOperationGuard,
+    configured_runner_is, runner_lifetime_held, RunnerLifecycleLock, RunnerOperationGuard,
 };
 pub use session::RunnerExecutionSession;
 pub use store::{remove_configured, runner_process_metadata, runner_status, RunnerStore};
