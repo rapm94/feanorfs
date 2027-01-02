@@ -55,6 +55,201 @@ async fn with_ctx<T>(
     op(&ctx).await
 }
 
+pub async fn run_review(
+    current_dir: &Path,
+    input: feanorfs_agent_core::review::ReviewInput,
+    json: bool,
+) -> anyhow::Result<()> {
+    let report = with_ctx(current_dir, async |ctx| {
+        feanorfs_agent_core::review::review(ctx, input).await
+    })
+    .await?;
+    if json {
+        return output_json(&report);
+    }
+    if let Some(decision) = report.decision {
+        println!(
+            "Draft {decision} at {}. The mirror will sync this change.",
+            report.snapshot.as_deref().unwrap_or_default()
+        );
+        return Ok(());
+    }
+    for (path, diff) in report.paths.iter().zip(&report.diffs) {
+        println!("File {}", terminal_line(path));
+        for line in diff.lines() {
+            println!("{}", terminal_line(line));
+        }
+    }
+    if report.stale {
+        println!("Source changed since submission. This draft cannot be applied.");
+    } else {
+        println!(
+            "feanorfs agent review {} --apply {}",
+            report.request, report.digest
+        );
+    }
+    println!(
+        "feanorfs agent review {} --reject {}",
+        report.request, report.digest
+    );
+    Ok(())
+}
+
+pub async fn run_queue(
+    current_dir: &Path,
+    input: feanorfs_agent_core::queue::QueueInput,
+    json: bool,
+) -> anyhow::Result<()> {
+    let report = with_ctx(current_dir, async |ctx| {
+        feanorfs_agent_core::queue::queue(ctx, input).await
+    })
+    .await?;
+    if json {
+        return output_json(&report);
+    }
+    if report.entries.is_empty() {
+        println!("Queue empty. Run `feanorfs agent workers` to see available tasks.");
+    }
+    for entry in report.entries {
+        let job = entry.job;
+        let worker = if job.agent == "*" {
+            entry.spec.target.as_deref().unwrap_or("pool")
+        } else {
+            &job.agent
+        };
+        println!(
+            "{}  {:?}  {} → {}  {}  {}",
+            job.request,
+            job.state,
+            terminal_line(&entry.from),
+            terminal_line(worker),
+            entry.spec.task,
+            terminal_line(entry.spec.description.as_deref().unwrap_or(""))
+        );
+        if let Some(profile) = &job.profile {
+            println!(
+                "  using {} / {} / {}",
+                profile.harness, profile.coding_agent, profile.model
+            );
+        } else {
+            for (field, value) in [
+                ("harness", entry.spec.harness),
+                ("coding agent", entry.spec.coding_agent),
+                ("model", entry.spec.model),
+            ] {
+                if let Some(value) = value {
+                    println!("  {field} {value}");
+                }
+            }
+        }
+        if let Some(cap) = entry.spec.require {
+            println!("  requires {cap}");
+        }
+        for path in entry.spec.paths {
+            println!("  {}", terminal_line(&path));
+        }
+        if let Some(summary) = job.summary {
+            println!("  {}", terminal_line(&summary));
+        }
+        if let Some(snapshot) = job.about_snapshot {
+            println!("  about {snapshot}");
+        }
+        if job.state.pending() && report.request.is_some() {
+            let who = if entry.from == agent_identity(None) {
+                String::new()
+            } else {
+                format!(
+                    " --for='{}'",
+                    terminal_line(&entry.from).replace('\'', "'\\''")
+                )
+            };
+            println!(
+                "  Follow with feanorfs agent workers{who} --request {} --wait 120",
+                job.request
+            );
+        }
+    }
+    if report.projection_incomplete {
+        println!("Incomplete history. Check the original request before retrying.");
+    }
+    Ok(())
+}
+
+pub async fn run_workers(
+    current_dir: &Path,
+    input: feanorfs_agent_core::workers::WorkersInput,
+    json: bool,
+) -> anyhow::Result<()> {
+    let report = with_ctx(current_dir, async |ctx| {
+        feanorfs_agent_core::workers::workers(ctx, input).await
+    })
+    .await?;
+    if json {
+        return output_json(&report);
+    }
+    if report.probe.is_some() && report.workers.is_empty() {
+        println!("No worker answered this probe.");
+    }
+    if report.workers.iter().any(|w| !w.reply.tasks.is_empty()) {
+        println!("Submit to the pool or add --to WORKER or --require CAPABILITY. Use --wait 120 to follow.");
+    }
+    for worker in report.workers {
+        println!(
+            "{}  {:?}  {}  pending={}  active={}",
+            terminal_line(&worker.agent),
+            worker.reply.state,
+            worker.reply.capabilities.join(", "),
+            worker.reply.pending,
+            worker.reply.active_request.as_deref().unwrap_or("-")
+        );
+        for (task, description) in worker.reply.tasks {
+            println!(
+                "  feanorfs agent queue {task}  —  {}",
+                terminal_line(&description)
+            );
+            if let Some(profiles) = worker.reply.profiles.get(&task) {
+                for (i, p) in profiles.iter().enumerate() {
+                    let default = if i == 0 { " (default)" } else { "" };
+                    println!(
+                        "    --harness {} --coding-agent {} --model {}{default}",
+                        p.harness, p.coding_agent, p.model
+                    );
+                }
+            }
+        }
+    }
+    let max_jobs = if report.probe.is_some() {
+        5
+    } else {
+        report.jobs.len()
+    };
+    if report.jobs.len() > max_jobs {
+        println!("Showing the five latest requests. Use --json for more.");
+    }
+    for job in report.jobs.into_iter().take(max_jobs) {
+        println!(
+            "{}  {}  {:?}  {}",
+            job.request,
+            terminal_line(&job.agent),
+            job.state,
+            terminal_line(job.summary.as_deref().unwrap_or(""))
+        );
+        if let Some(profile) = job.profile {
+            println!(
+                "  using {} / {} / {}",
+                profile.harness, profile.coding_agent, profile.model
+            );
+        }
+        if let Some(snapshot) = job.about_snapshot {
+            println!("  about {snapshot}");
+        }
+    }
+    if report.projection_incomplete {
+        println!("History incomplete. Check agent inbox before retrying.");
+    }
+    Ok(())
+}
+
 pub async fn run_capabilities(
     current_dir: &Path,
     agent: Option<&str>,
@@ -84,35 +279,6 @@ pub async fn announce_quietly(
     })
     .await
     .map(|_| ())
-}
-
-/// Finishes the agent's claimed work after `agent run`'s command exits
-/// cleanly with every edit settled, so harnesses without a Stop hook need no
-/// `agent done` turn. A failure only leaves the claim open.
-pub async fn finish_quietly(current_dir: &Path, agent: &str) {
-    let finished = with_ctx(current_dir, async |ctx| {
-        feanorfs_client::finish_work(
-            ctx,
-            agent,
-            Some("finished when `agent run` exited; no verification reported"),
-            None,
-            Duration::from_secs(30),
-        )
-        .await
-    })
-    .await;
-    match finished {
-        Ok(done) if !done.completed.is_empty() => {
-            eprintln!(
-                "Completed {} claimed task(s) for '{agent}'.",
-                done.completed.len()
-            );
-        }
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "FeanorFS: claimed work left open ({error:#}); run `feanorfs agent done --for {agent}`."
-        ),
-    }
 }
 
 fn render_roster(roster: &CapabilityRoster) -> String {
@@ -175,6 +341,9 @@ fn render_next(status: &CoordinationStatus) -> String {
                 terminal_line(&action.reason)
             ));
         }
+    }
+    if !status.roster.is_empty() {
+        out.push_str("Run feanorfs agent workers for available commands or feanorfs agent queue for shared tasks.\n");
     }
     for warning in &status.warnings {
         out.push_str(&format!("Warning: {}\n", terminal_line(warning)));
@@ -384,6 +553,7 @@ pub struct DoneArgs {
     pub agent: Option<String>,
     pub summary: Option<String>,
     pub verification: Option<WorkVerificationStatus>,
+    pub inspected: Option<String>,
     pub wait: Duration,
     pub hook: bool,
 }
@@ -400,12 +570,13 @@ pub async fn run_done(current_dir: &Path, args: DoneArgs, json: bool) -> anyhow:
     }
     let agent = agent_identity(args.agent.as_deref());
     let outcome: anyhow::Result<DoneResult> = with_ctx(current_dir, async |ctx| {
-        feanorfs_client::finish_work(
+        feanorfs_agent_core::finish_work_at(
             ctx,
             &agent,
             args.summary.as_deref(),
             args.verification,
             args.wait,
+            args.inspected.as_deref(),
         )
         .await
     })

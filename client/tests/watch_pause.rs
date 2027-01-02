@@ -1,4 +1,4 @@
-//! Pause must preserve both filesystem and remote publication wakeups.
+//! Watcher startup and pause must preserve filesystem and remote wakeups.
 feanorfs_test_support::isolate_test_process!();
 mod support;
 
@@ -18,7 +18,11 @@ async fn paused_watcher_converges_remote_publish_after_resume() {
     pause_resume_converges(false).await;
 }
 
-async fn pause_resume_converges(local_edit: bool) {
+async fn clients() -> (
+    support::TestServer,
+    support::TestClient,
+    support::TestClient,
+) {
     let server = spawn_test_server().await;
     let local = spawn_test_client_with_server(&server).await;
     let remote = spawn_test_client_with_server(&server).await;
@@ -27,6 +31,59 @@ async fn pause_resume_converges(local_edit: bool) {
         config.format_version = 3;
         feanorfs_client::save_config(client.workspace.path(), &config).unwrap();
     }
+    (server, local, remote)
+}
+
+#[tokio::test]
+async fn continuous_sync_survives_startup_lock_contention() {
+    let (server, local, remote) = clients().await;
+    support::write_workspace_file(remote.workspace.path(), "before.txt", b"before").await;
+    sync(&server.api, &remote.db, remote.workspace.path()).await;
+    let root = local.workspace.path().canonicalize().unwrap();
+    let lock = feanorfs_client::lock::SyncLock::acquire(&root).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_feanorfs"));
+    command.current_dir(&root).arg("sync").kill_on_drop(true);
+    let once = tokio::process::Command::new(env!("CARGO_BIN_EXE_feanorfs"))
+        .current_dir(&root)
+        .args(["sync", "--no-watch"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!once.status.success());
+    assert!(String::from_utf8_lossy(&once.stderr).contains("another sync is running"));
+    let mut watcher = command.spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !feanorfs_client::is_watching(&root) {
+            assert_eq!(
+                watcher.try_wait().unwrap(),
+                None,
+                "watcher exited on startup"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("watcher should register even while an agent holds the lock");
+    assert!(!root.join("before.txt").exists());
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while tokio::fs::read(root.join("before.txt"))
+            .await
+            .ok()
+            .as_deref()
+            != Some(b"before")
+        {
+            assert_eq!(watcher.try_wait().unwrap(), None);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("watcher should catch up without another publication");
+    watcher.kill().await.unwrap();
+}
+
+async fn pause_resume_converges(local_edit: bool) {
+    let (server, local, remote) = clients().await;
     let root = local.workspace.path().canonicalize().unwrap();
     let watcher = watch::run_watch(
         watch::WatchTarget {

@@ -87,6 +87,21 @@ pub fn signals(data: &[u8]) {
             Some(text)
         );
     }
+    if let Ok(profile) = text.parse::<feanorfs_common::queue_contract::CodingProfile>() {
+        assert_eq!(
+            format!(
+                "{}:{}:{}",
+                profile.harness, profile.coding_agent, profile.model
+            ),
+            text
+        );
+    }
+    if let Some(event) = feanorfs_common::queue_contract::QueueEvent::parse(text) {
+        assert_eq!(event.encode().ok().as_deref(), Some(text));
+    }
+    if let Some(reply) = feanorfs_common::coordination_contract::WorkerReply::parse(text) {
+        assert_eq!(reply.encode().ok().as_deref(), Some(text));
+    }
     if let Some(baseline) = GitBaseline::parse(text) {
         assert_eq!(baseline.encode(), text);
     }

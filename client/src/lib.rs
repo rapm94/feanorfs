@@ -30,9 +30,9 @@ pub mod workspace_path;
 pub use agent::{inbox, send_message, signals_since};
 pub use api::ApiClient;
 pub use commands::{
-    do_cat, do_hydrate, do_pull_only, do_push_only, do_status, do_sync, prune_ignored, CatResult,
-    HydrateResult, MirrorState, PruneIgnoredResult, PullResult, PushResult, StatusResult,
-    SyncResult,
+    do_cat, do_hydrate, do_pull_only, do_push_only, do_status, do_sync, prune_ignored,
+    AgentActivity, AgentActivityRow, CatResult, HydrateResult, MirrorState, PruneIgnoredResult,
+    PullResult, PushResult, StatusResult, SyncResult,
 };
 pub use conflict_artifacts::{resolve_artifact, ArtifactRole};
 pub use conflicts::{resolve_conflict, ResolveKeep};

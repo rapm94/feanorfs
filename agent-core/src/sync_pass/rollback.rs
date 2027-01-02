@@ -285,8 +285,7 @@ async fn recover_activating_materialization(
             match state {
                 BackupRecoveryState::Missing | BackupRecoveryState::AlreadyRestored => {}
                 BackupRecoveryState::DestinationMissing => {
-                    let restored = restore_backup_no_follow(&anchors, path).await?;
-                    restored.sync_all()?;
+                    restore_backup_no_follow(&anchors, path).await?;
                 }
                 BackupRecoveryState::DestinationOccupied => {
                     return Err(crate::agent::continuous::retryable_volatility_failure(
@@ -706,8 +705,7 @@ pub(crate) async fn rollback_materialization(
         #[cfg(unix)]
         {
             remove_created_descendants_for_backup(anchors, &item.path, downloads).await?;
-            let restored = restore_backup_no_follow(anchors, &item.path).await?;
-            restored.sync_all()?;
+            restore_backup_no_follow(anchors, &item.path).await?;
             continue;
         }
         #[cfg(windows)]

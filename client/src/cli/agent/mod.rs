@@ -53,6 +53,8 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> Result<
             name,
             capabilities,
             ephemeral,
+            child_exit,
+            verify,
             jail,
             readonly,
             command,
@@ -62,6 +64,8 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> Result<
                 name,
                 capabilities,
                 ephemeral,
+                child_exit,
+                verify,
                 jail,
                 readonly,
                 command,
@@ -191,6 +195,7 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> Result<
             for_agent,
             summary,
             verification,
+            inspected,
             timeout,
             hook,
         } => {
@@ -199,14 +204,100 @@ pub async fn run(current_dir: &Path, action: AgentAction, json: bool) -> Result<
                 for_agent,
                 summary,
                 verification,
+                inspected,
                 timeout,
                 hook,
                 json,
             )
             .await?
         }
-        AgentAction::Coordinate { for_agent, watch } => {
-            coordination::coordinate(current_dir, for_agent, watch, json).await?
+        AgentAction::Coordinate {
+            for_agent,
+            watch,
+            enable,
+            disable,
+        } => {
+            if enable || disable {
+                feanorfs_agent_core::claim::set_auto_coordinate(
+                    &control_workspace_root(current_dir)?,
+                    enable,
+                )?;
+                if json {
+                    output_json(&serde_json::json!({"auto_coordinate":enable}))?;
+                } else if enable {
+                    println!(
+                        "Automatic coordination enabled while this computer watches the workspace."
+                    );
+                } else {
+                    println!("Automatic coordination disabled on this computer.");
+                }
+            } else {
+                coordination::coordinate(current_dir, for_agent, watch, json).await?
+            }
+        }
+        AgentAction::Review {
+            request,
+            apply,
+            reject,
+        } => {
+            crate::cli::coordination::run_review(
+                current_dir,
+                feanorfs_agent_core::review::ReviewInput {
+                    request,
+                    apply,
+                    reject,
+                },
+                json,
+            )
+            .await?
+        }
+        AgentAction::Queue {
+            for_agent,
+            task,
+            description,
+            paths,
+            target,
+            require,
+            harness,
+            coding_agent,
+            model,
+            cancel,
+            wait,
+        } => {
+            crate::cli::coordination::run_queue(
+                current_dir,
+                feanorfs_agent_core::queue::QueueInput {
+                    agent: for_agent,
+                    task,
+                    description,
+                    paths,
+                    target,
+                    require,
+                    harness,
+                    coding_agent,
+                    model,
+                    cancel,
+                    wait_seconds: wait.unwrap_or_default(),
+                },
+                json,
+            )
+            .await?
+        }
+        AgentAction::Workers {
+            for_agent,
+            request,
+            wait,
+        } => {
+            crate::cli::coordination::run_workers(
+                current_dir,
+                feanorfs_agent_core::workers::WorkersInput {
+                    agent: for_agent,
+                    request,
+                    wait_seconds: wait.unwrap_or_default(),
+                },
+                json,
+            )
+            .await?
         }
         AgentAction::Capabilities { for_agent, set } => {
             coordination::capabilities(current_dir, for_agent, set, json).await?

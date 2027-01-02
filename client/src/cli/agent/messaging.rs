@@ -211,8 +211,8 @@ pub(super) async fn send(current_dir: &Path, json: bool, args: SendSignalArgs) -
         let kind_name = AgentMessageKind::from(args.kind).as_str();
         println!(
             "Sent {kind_name} signal {} to '{}' (about {}).",
-            &result.message_id[..8],
-            args.recipient,
+            result.message_id,
+            super::terminal_line(result.routed_to.as_deref().unwrap_or(&args.recipient)),
             &result.about_snapshot[..8]
         );
     }

@@ -519,11 +519,9 @@ pub async fn apply_resolution_job(
 /// (must still be active for this attempt), verification freshness, and the
 /// conflict registry record (still pending with a matching fingerprinted
 /// sidecar) before building the publication. Then: plan → durable journal →
-/// record `PublicationUncertain` (durable) → single CAS. On any in-process
-/// failure nothing was published: the journal is deleted and the record is
-/// reverted to `Active` so the retry loop (or a later apply) starts clean.
-/// A crash after the journal/state but before the CAS is recovered on the
-/// next store load (fails closed to `Stale` when the CAS did not win).
+/// record `PublicationUncertain` (durable) → single CAS. Only a definitive
+/// rejection returns the record to `Active`. A crash or lost reply leaves
+/// evidence for the next recovery pass to check against the published head.
 async fn publish_once(ctx: &SyncCtx<'_>, job_id: &str) -> Result<String> {
     let store = ResolutionStore::open(ctx.base)?;
     let job = store.load_job(job_id)?;
@@ -683,13 +681,10 @@ async fn publish_once(ctx: &SyncCtx<'_>, job_id: &str) -> Result<String> {
 
     match engine.commit_resolution_publication(&planned).await {
         Ok(head) => Ok(head),
-        Err(error) => {
-            // In-process failure: the CAS did not win (or never ran), so
-            // nothing was published. Drop the journal and revert to Active
-            // so a retry (or a later apply) starts from a clean pre-CAS
-            // state. A crash before this revert is recovered on load.
-            let _ = tokio::fs::remove_file(dir.join(PUBLICATION_PENDING_JOURNAL_FILE)).await;
-            if let Err(revert_error) = store.update(|state| {
+        Err(error) if error.is::<crate::snapshot::LostCas>() || error.is::<StalePublication>() => {
+            // Only a definite rejection permits a new attempt. Persist the
+            // transition before dropping the evidence for the old attempt.
+            store.update(|state| {
                 let record = ResolutionStore::find_mut(state, job_id)?;
                 assert_state_transition(
                     record.assignment_state,
@@ -697,13 +692,13 @@ async fn publish_once(ctx: &SyncCtx<'_>, job_id: &str) -> Result<String> {
                 )?;
                 record.assignment_state = ResolutionAssignmentState::Active;
                 Ok(())
-            }) {
-                tracing::warn!(
-                    "failed to revert publication-uncertain state for {job_id}: {revert_error}"
-                );
-            }
+            })?;
+            let _ = tokio::fs::remove_file(dir.join(PUBLICATION_PENDING_JOURNAL_FILE)).await;
             Err(error)
         }
+        // A dropped reply can follow an accepted swap. Recovery must inspect
+        // the recorded head before another apply can touch the candidate.
+        Err(error) => Err(error),
     }
 }
 
@@ -936,6 +931,12 @@ async fn remove_job_dir(ctx: &SyncCtx<'_>, job: &PersistedResolutionJob) {
 /// the number of uncertain records fully recovered.
 pub async fn recover_uncertain_publications(ctx: &SyncCtx<'_>) -> Result<usize> {
     let store = ResolutionStore::open(ctx.base)?;
+    if store.load()?.jobs.is_empty() {
+        return Ok(0);
+    }
+    // A publisher may have moved an active job to uncertain since the cheap
+    // empty check. Classify journals under the same lock used to sweep them.
+    let _lock = SyncLock::acquire(ctx.base)?;
     let state = store.load()?;
     let uncertain: Vec<String> = state
         .jobs
@@ -949,10 +950,6 @@ pub async fn recover_uncertain_publications(ctx: &SyncCtx<'_>) -> Result<usize> 
         .filter(|record| record.assignment_state != ResolutionAssignmentState::PublicationUncertain)
         .map(|record| record.job.job_id.clone())
         .collect();
-    if uncertain.is_empty() && sweep.is_empty() {
-        return Ok(0);
-    }
-    let _lock = SyncLock::acquire(ctx.base)?;
     let mut recovered = 0;
     for job_id in uncertain {
         if recover_one_uncertain(ctx, &job_id).await? {

@@ -84,9 +84,12 @@ succeed.
 
 This is the short delivery rule, not a second lifecycle or JSON reference.
 
-- Admit only a direct `request` whose recipient exactly equals the configured
-  agent. Exclude broadcasts, nonrequests, duplicates, and completed request
-  IDs from runner execution; normal `agent inbox` reads still return broadcasts.
+- Admit direct requests and winning `ffqueue1` pickups for registered tasks.
+  Only the local winner projects a pickup as direct. Ignore ordinary
+  broadcasts, duplicate requests and completed IDs.
+- The queue matches all filters against one approved local profile. Keep the
+  original ID through pickup, acknowledgement, terminal reply and recovery.
+  On `resume: true`, verify the saved checkpoint or block without inference.
 - Invoke only the operator-configured fixed local command, one request at a
   time. Require one terminal `result` or `blocked` to the requester with
   `reply_to` set to the request ID and `about_snapshot` set to the snapshot
@@ -115,6 +118,12 @@ feanorfs agent send <recipient> --kind <request|status|result|blocked> [options]
   --about <snapshot-id>      Snapshot the request/result concerns; defaults to current head
   --reply-to <message-id>    Signal snapshot being answered
   --from <agent-name>        Explicit sender; otherwise FEANORFS_AGENT or human
+
+feanorfs agent workers [--request <id> [--wait <seconds>]]
+feanorfs agent queue [<task> [<description>]] [--to <worker>] [--require <capability>]
+  --harness <name> --coding-agent <role> --model <id>   Optional exact filters
+  --path <relative-file>     Repeat for each requested file
+  --cancel <id>              Only for an unclaimed request, without a task
 
 feanorfs agent inbox [options]
   --for <agent-name>         Recipient; defaults to FEANORFS_AGENT or human

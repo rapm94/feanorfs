@@ -509,6 +509,51 @@ FeanorFS's agent workspaces provide **data isolation, not process sandboxing.**
 
 ### Opt-in OS write-boundary controls
 
+### Fixed verification commands
+
+`agent run --verify` and `agent runner setup --verify` materialize authenticated
+snapshot inputs in a disposable private directory. Credential-like components
+(`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and `id_ed25519`)
+are omitted. The host can restrict unattended inputs further via `--verify-path`.
+The host passes an allowlist of build environment variables. Selected file
+bytes and executable intent on Unix are checked again after the command exits.
+This detects persistent changes. A checker can modify and restore a file or
+access other paths with its OS permissions. A crash can leave private plaintext
+in the state directory. A successful check is evidence from a trusted host.
+
+`--verify-for` expires local launch permission. `agent runner stop` cancels
+supervised execution. Neither operation revokes a copied workspace key or
+erases previously disclosed data. Use a separate workspace, independent key,
+restricted OS account and isolated execution environment for another trust
+domain. Treat build scripts, toolchains and test fixtures as executable code.
+
+### Native worker drafts
+
+`agent runner init` enables fixed path checks. Any participant can request
+an advertised task. `--opencode` also authorizes paid requests, limited to
+four attempts per local account per rolling hour. The model sees task instructions
+and paths. Keep secrets out of both. For existing files, the local operator
+must also grant `--edit-path FILE` after inspecting each file. Every workspace
+participant can then request processing of those exact bytes at that path.
+The remote provider may receive the **entire approved file**. Content changes
+require fresh approval. Reconfiguring replaces all grants.
+
+The worker copies just the requested inputs from the authenticated snapshot
+into a private temporary directory. It configures OpenCode for literal file
+reads and edits and denies other tools, including the shell. The executable,
+its installation and the provider account are trusted. Directory isolation
+does not confine a process. Session storage, private checkpoints and copies
+left by a crash may retain plaintext after a decision. A draft in the
+mirror is readable by workspace members. Review the full diff locally before
+applying it. A digest binds the reviewed data and grants no identity assurance.
+
+`--approve-common` permits running the reviewed source tree with the local
+Rust toolchain and dependency cache. Offline Cargo mode does not confine
+test programs or build scripts. Use a separate OS security boundary for
+untrusted code.
+
+### Write confinement
+
 `feanorfs agent run --jail` and `--readonly` add a child-side write boundary
 through macOS Seatbelt (`sandbox-exec`) or Linux Landlock. `--jail` allows
 writes only under `$FEANORFS_AGENT_DIR`, temporary directories, and any shared

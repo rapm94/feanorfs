@@ -689,3 +689,282 @@ async fn agent_run_finishes_claimed_work_when_its_command_exits_cleanly() {
         .filter(|item| item.id.ends_with(":runner"))
         .all(|item| item.stage == LifecycleStage::Done));
 }
+
+#[tokio::test]
+async fn first_run_and_resume_report_one_machine_readable_outcome() {
+    let fx = fixture("run-report").await;
+    let args = [
+        "--json",
+        "agent",
+        "run",
+        "fresh",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--version",
+    ];
+    let result: Value = fx.json(&args);
+    assert_eq!(result["outcome"], "completed");
+    assert_eq!(result["completed_claims"], 0);
+    assert_eq!(result["child_exit"], 0);
+    assert!(result["settled_snapshot"].is_string());
+    let dir = feanorfs_agent_core::agent_dir(&fx.workspace, "fresh").unwrap();
+    std::fs::write(dir.join("resume.txt"), b"keep me").unwrap();
+    let refused = fx.cli(&[
+        "agent",
+        "run",
+        "fresh",
+        "--verify",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--version",
+    ]);
+    assert!(!refused.status.success());
+    let status: Value = fx.json(&["--json", "status"]);
+    assert_eq!(status["agent_activity"]["agents"][0]["state"], "stopped");
+    let result: Value = fx.json(&args);
+    assert_eq!(result["outcome"], "completed");
+    assert_eq!(
+        std::fs::read(fx.workspace.join("resume.txt")).unwrap(),
+        b"keep me"
+    );
+    let status: Value = fx.json(&["--json", "agent", "status", "fresh"]);
+    assert_eq!(status["live"]["outcome"], "completed");
+    let status: Value = fx.json(&["--json", "status"]);
+    assert_eq!(status["agent_activity"]["agents"][0]["state"], "completed");
+    let mcp = fx.mcp(&[call("agent", json!({"op":"status","name":"fresh"}))]);
+    assert_eq!(
+        mcp[0]["result"]["structuredContent"]["live"]["outcome"], "completed",
+        "{mcp:?}"
+    );
+}
+
+#[tokio::test]
+async fn covered_claim_stays_pending_when_the_controller_died_before_refresh() {
+    let fx = fixture("stale-covered-claim").await;
+    let args = [
+        "--json",
+        "agent",
+        "claim",
+        "lib.rs",
+        "--for",
+        "stale",
+        "--timeout",
+        "0",
+    ];
+    assert_eq!(fx.cli(&args).status.code(), Some(3));
+    let _: Value = fx.json(&["--json", "agent", "coordinate"]);
+    assert_eq!(fx.cli(&args).status.code(), Some(0));
+    assert!(fx.cli(&["agent", "spawn", "stale"]).status.success());
+    let status = feanorfs_agent_core::build_status(
+        "stale",
+        true,
+        feanorfs_common::ContinuousPhase::RefreshingRemote,
+        None,
+        None,
+        None,
+        false,
+        0,
+        None,
+        None,
+        None,
+    );
+    feanorfs_agent_core::write_continuous_status(&fx.workspace, "stale", &status).unwrap();
+    let result = fx.cli(&args);
+    assert_eq!(result.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["outcome"], "pending");
+}
+
+#[tokio::test]
+async fn partial_agent_state_is_never_reinitialized_by_run() {
+    let fx = fixture("run-partial").await;
+    let root = feanorfs_agent_core::paths::agent_root(&fx.workspace, "partial").unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("preserve"), b"keep").unwrap();
+    let result = fx.cli(&[
+        "agent",
+        "run",
+        "partial",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--version",
+    ]);
+    assert!(!result.status.success());
+    assert!(!root.join("worktree").exists());
+    assert_eq!(std::fs::read(root.join("preserve")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn pending_scope_does_not_count_as_ephemeral_completion() {
+    let fx = fixture("run-pending-proposal").await;
+    assert_eq!(
+        fx.cli(&[
+            "agent",
+            "claim",
+            "lib.rs",
+            "--for",
+            "waiting",
+            "--timeout",
+            "0"
+        ])
+        .status
+        .code(),
+        Some(3)
+    );
+    let run = fx.cli(&[
+        "--json",
+        "agent",
+        "run",
+        "waiting",
+        "--ephemeral",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--version",
+    ]);
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["child_exit"], 0);
+    assert_eq!(report["outcome"], "pending");
+    assert_eq!(run.status.code(), Some(3));
+    assert!(feanorfs_agent_core::agent_dir(&fx.workspace, "waiting")
+        .unwrap()
+        .is_dir());
+}
+
+#[tokio::test]
+async fn failed_child_retains_ephemeral_tree_and_exit_code() {
+    let fx = fixture("run-failed").await;
+    let result = fx.cli(&[
+        "--json",
+        "agent",
+        "run",
+        "failed",
+        "--ephemeral",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--invalid-option",
+    ]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(report["child_exit"], 2);
+    assert!(feanorfs_agent_core::agent_dir(&fx.workspace, "failed")
+        .unwrap()
+        .is_dir());
+}
+
+#[tokio::test]
+async fn pinned_check_closes_claim_with_exact_evidence_and_rejects_stale_results() {
+    let fx = fixture("run-verified").await;
+    assert_eq!(
+        fx.cli(&["agent", "claim", "src/**", "--for", "ci", "--timeout", "0"])
+            .status
+            .code(),
+        Some(3)
+    );
+    let before = fx.head();
+    let pass: feanorfs_common::CoordinatePass = fx.json(&["--json", "agent", "coordinate"]);
+    assert_eq!(pass.accepted.len(), 1);
+    let result: Value = fx.json(&[
+        "--json",
+        "agent",
+        "run",
+        "ci",
+        "--verify",
+        "--",
+        env!("CARGO_BIN_EXE_feanorfs"),
+        "--version",
+    ]);
+    assert_eq!(result["outcome"], "verified", "{result:?}");
+    assert_eq!(result["completed_claims"], 1);
+    let work: Value = fx.json(&["--json", "agent", "work", "status"]);
+    let proposal = &work["tasks"][0]["proposals"][0];
+    assert_eq!(proposal["inspected_snapshot"], result["inspected_snapshot"]);
+    assert_eq!(result["inspected_snapshot"], result["settled_snapshot"]);
+    assert_eq!(proposal["verification"]["status"], "passed");
+    std::fs::write(fx.workspace.join("changed"), b"new").unwrap();
+    assert!(fx.cli(&["sync", "--no-watch"]).status.success());
+    assert_eq!(
+        fx.cli(&[
+            "agent",
+            "claim",
+            "changed",
+            "--for",
+            "new",
+            "--timeout",
+            "0"
+        ])
+        .status
+        .code(),
+        Some(3)
+    );
+    let _: Value = fx.json(&["--json", "agent", "coordinate"]);
+    assert!(!fx
+        .cli(&[
+            "agent",
+            "done",
+            "--for",
+            "new",
+            "--verification",
+            "passed",
+            "--inspected",
+            &before
+        ])
+        .status
+        .success());
+    let response = fx.mcp(&[call("work", json!({"op":"done","agent":"new","verification_status":"passed","inspected_snapshot":before}))]);
+    assert!(
+        response[0]["error"].is_object() || response[0]["result"]["isError"] == true,
+        "{response:?}"
+    );
+    assert_eq!(
+        fx.cli(&[
+            "agent",
+            "claim",
+            "changed",
+            "--for",
+            "other",
+            "--timeout",
+            "0"
+        ])
+        .status
+        .code(),
+        Some(3)
+    );
+    let pass: feanorfs_common::CoordinatePass = fx.json(&["--json", "agent", "coordinate"]);
+    assert_eq!(pass.waiting.len(), 1);
+}
+
+#[tokio::test]
+async fn local_watcher_coordinates_only_after_explicit_consent() {
+    let fx = fixture("watch-consent").await;
+    assert!(!feanorfs_agent_core::claim::auto_coordinate_enabled(&fx.workspace).unwrap());
+    std::fs::write(fx.workspace.join("auto-coordinate"), b"human").unwrap();
+    assert!(!feanorfs_agent_core::claim::auto_coordinate_enabled(&fx.workspace).unwrap());
+    let setting: Value = fx.json(&["--json", "agent", "coordinate", "--enable"]);
+    assert_eq!(setting["auto_coordinate"], true);
+    assert_eq!(
+        fx.cli(&["agent", "claim", "a", "--for", "worker", "--timeout", "0"])
+            .status
+            .code(),
+        Some(3)
+    );
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_feanorfs"))
+        .arg("sync")
+        .current_dir(&fx.workspace)
+        .env("FEANORFS_HOME", &fx.state_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let claimed = fx.cli(&["agent", "claim", "a", "--for", "worker", "--timeout", "10"]);
+    let _ = watch.kill();
+    let _ = watch.wait();
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let setting: Value = fx.json(&["--json", "agent", "coordinate", "--disable"]);
+    assert_eq!(setting["auto_coordinate"], false);
+    assert!(!feanorfs_agent_core::claim::auto_coordinate_enabled(&fx.workspace).unwrap());
+}

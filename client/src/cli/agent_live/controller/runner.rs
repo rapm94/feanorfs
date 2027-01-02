@@ -235,6 +235,25 @@ impl ControllerCore {
         }
     }
 
+    /// A check starts before the live loop can service scheduled lock retries.
+    /// Wait only for inbound work. Never publish edits or retry a launched check.
+    pub(in crate::cli::agent_live) async fn refresh_before_check(&mut self) {
+        for attempt in 0..=super::LOCK_RETRIES {
+            if !self.pending_remote || self.pending_local || self.attention.is_some() {
+                break;
+            }
+            self.do_refresh().await;
+            let Some(retry_at) = self.retry_at else {
+                break;
+            };
+            if self.lock_failures == 0 || attempt == super::LOCK_RETRIES {
+                break;
+            }
+            tokio::time::sleep_until(retry_at).await;
+            self.retry_at = None;
+        }
+    }
+
     /// Inbound: bring the shared worktree and the agent worktree current.
     pub(in crate::cli::agent_live) async fn do_refresh(&mut self) {
         if self.attention.is_some() {
@@ -268,11 +287,27 @@ impl ControllerCore {
         }
         // 2. Agent worktree refresh with safe defaults; never --replace.
         let (base, db, api, agent) = (&self.base, &self.db, &self.api, &self.agent);
-        let result = match &self.owner {
-            Owner::Interactive(lock) => refresh_agent_continuous(base, db, api, agent, lock).await,
-            Owner::Runner(ownership) => {
-                refresh_agent_runner_owned(base, db, api, agent, ownership).await
+        // The watcher may take the sync lock between the two passes. Retry
+        // just the unstarted refresh instead of resyncing the whole folder.
+        let mut retries = 0;
+        let result = loop {
+            let result = match &self.owner {
+                Owner::Interactive(lock) => {
+                    refresh_agent_continuous(base, db, api, agent, lock).await
+                }
+                Owner::Runner(ownership) => {
+                    refresh_agent_runner_owned(base, db, api, agent, ownership).await
+                }
+            };
+            if retries == 3
+                || !result
+                    .as_ref()
+                    .is_err_and(feanorfs_agent_core::lock::is_lock_contention)
+            {
+                break result;
             }
+            retries += 1;
+            tokio::time::sleep(super::LOCK_BACKOFF.delay(retries)).await;
         };
         match result {
             Ok(refreshed) => {
@@ -298,6 +333,22 @@ impl ControllerCore {
         }
     }
 
+    /// True only after a successful exit probe with no outbound work.
+    pub(in crate::cli::agent_live) fn needs_inbound_window(
+        &self,
+        deactivate: bool,
+        max_passes: u32,
+    ) -> bool {
+        deactivate
+            && max_passes > super::STOP_PASSES
+            && matches!(self.owner, Owner::Interactive(_))
+            && self.pending_remote
+            && !self.pending_local
+            && self.deferred_count == 0
+            && self.attention.is_none()
+            && self.offline_failures == 0
+    }
+
     /// One bounded attempt to reconcile remaining local work, in at most
     /// `max_passes` land or refresh passes.
     ///
@@ -313,11 +364,18 @@ impl ControllerCore {
             self.set_phase(ContinuousPhase::Stopping);
         }
 
-        let deadline = tokio::time::Instant::now() + budget;
+        let mut deadline = tokio::time::Instant::now() + budget;
         if self.attention.is_none() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(remaining, self.probe_authoritative_state()).await {
-                Ok(Ok(probe)) => self.apply_probe(probe),
+                Ok(Ok(probe)) => {
+                    self.apply_probe(probe);
+                    // Only a successful exit probe can grant one additional
+                    // inbound window. Never renew it on later head changes.
+                    if self.needs_inbound_window(deactivate, max_passes) {
+                        deadline += budget;
+                    }
+                }
                 Ok(Err(error)) => {
                     // A failed final probe means the current remote state is
                     // unknown. Never report the previously observed snapshot

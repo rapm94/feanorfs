@@ -1683,6 +1683,33 @@ async fn invocation_contract_and_child_published_terminal_complete() {
 }
 
 #[tokio::test]
+async fn result_on_an_equivalent_signal_snapshot_has_one_terminal() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner().await;
+    let request = send_request(&fixture, AGENT, "check unchanged inputs").await;
+    let temp = tempfile::tempdir().unwrap();
+    let record_path = temp.path().join("invocations.ndjson");
+    let child = spawn_worker(&fixture, "publish_signal_result", &record_path, None);
+    wait_for_records(&record_path, 1).await;
+    wait_for_idle(&fixture.store()).await;
+    let output = stop_worker(&fixture, child).await;
+    assert!(output.status.success());
+    let replies = terminals_after(&fixture, &request.message_id).await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].kind, AgentMessageKind::Result);
+    assert_eq!(replies[0].about_snapshot, request.about_snapshot);
+    assert_eq!(
+        fixture
+            .store()
+            .status()
+            .unwrap()
+            .last_terminal_message_id
+            .as_deref(),
+        Some(replies[0].message_id.as_str())
+    );
+}
+
+#[tokio::test]
 async fn generic_blocked_fallback_never_leaks_process_output() {
     let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
     let fixture = setup_runner().await;
@@ -3538,7 +3565,11 @@ async fn interactive_pending_scope_change_record_blocks_republish_across_restart
         .wait_with_output_bounded(Duration::from_secs(60))
         .await
         .expect("second interactive agent run exits");
-    assert!(output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "ambiguous scope must block completion"
+    );
     assert_eq!(
         scope_change_messages(&fixture, &intent).await.len(),
         1,
@@ -3781,7 +3812,8 @@ fn runner_child_helper() {
     output.flush().unwrap();
 
     match std::env::var("FEANORFS_RUNNER_TEST_MODE").unwrap().as_str() {
-        "publish_result" => publish_result(&invocation),
+        "publish_result" => publish_result(&invocation, false),
+        "publish_signal_result" => publish_result(&invocation, true),
         "no_terminal" => {
             println!("{SECRET_OUTPUT}");
             eprintln!("{SECRET_OUTPUT}");
@@ -3841,12 +3873,20 @@ fn runner_child_helper() {
     }
 }
 
-fn publish_result(invocation: &RunnerInvocation) {
+fn publish_result(invocation: &RunnerInvocation, use_signal: bool) {
     let cli = std::env::var_os("FEANORFS_RUNNER_TEST_CLI").unwrap();
     let profile = std::env::var_os("FEANORFS_RUNNER_TEST_PROFILE").unwrap();
-    let status = Command::new(cli)
+    let mut command = Command::new(cli);
+    command
         .args(["agent", "send"])
-        .arg(&invocation.message.from)
+        .arg(&invocation.message.from);
+    if use_signal {
+        // The request is itself a signal, with the same files as its parent.
+        command
+            .arg("--about")
+            .arg(&invocation.message.about_snapshot);
+    }
+    let status = command
         .args(["--kind", "result", "--reply-to"])
         .arg(&invocation.message.message_id)
         .args(["--from"])
@@ -3882,4 +3922,659 @@ fn runner_descendant_helper() {
         std::fs::write(path, std::process::id().to_string()).unwrap();
     }
     std::thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fixed_verifier_runs_in_a_private_snapshot_and_never_approves_drift() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    for (script, expected) in [
+        (
+            r#"test "$(cat seed.txt)" = seed && test ! -f .env && test ! -f private.txt && test -z "$FEANORFS_WORKSPACE_ROOT" && echo build > generated.txt"#,
+            AgentMessageKind::Result,
+        ),
+        (
+            "rm seed.txt && echo changed > seed.txt",
+            AgentMessageKind::Blocked,
+        ),
+        ("echo secret-output >&2; exit 1", AgentMessageKind::Blocked),
+    ] {
+        let fixture = setup_runner_workspace().await;
+        write_workspace_file(fixture.root(), ".env", b"private").await;
+        write_workspace_file(fixture.root(), "private.txt", b"out of scope").await;
+        push(&fixture._server.api, &fixture.client.db, fixture.root()).await;
+        let setup = run_cli(
+            fixture.root(),
+            &[
+                "agent",
+                "runner",
+                "setup",
+                AGENT,
+                "--verify",
+                "--verify-path",
+                "seed.txt",
+                "--verify-for",
+                "600",
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
+            ],
+        )
+        .await;
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let store = fixture.store();
+        let status = store.status().unwrap();
+        assert!(status.verify);
+        assert!(status.verification_expires_at_ms.is_some());
+        assert_eq!(status.verification_path_count, Some(1));
+        assert!(!serde_json::to_string(&status).unwrap().contains("seed.txt"));
+        store.set_enabled(true).unwrap();
+        let request = send_request(&fixture, AGENT, "ignored; exit 1").await;
+        let record = tempfile::tempdir().unwrap();
+        let child = spawn_worker(&fixture, "unused", &record.path().join("record"), None);
+        wait_for_idle(&store).await;
+        let _ = stop_worker(&fixture, child).await;
+        let replies = terminals_after(&fixture, &request.message_id).await;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].kind, expected, "{replies:?}");
+        assert_eq!(
+            replies[0].reply_to.as_deref(),
+            Some(request.message_id.as_str())
+        );
+        if expected == AgentMessageKind::Result {
+            assert_eq!(replies[0].about_snapshot, request.about_snapshot);
+        }
+        assert!(!replies[0].body.contains("secret-output"));
+        assert!(!fixture.root().join("generated.txt").exists());
+        assert_eq!(
+            std::fs::read(fixture.root().join("seed.txt")).unwrap(),
+            b"seed"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn advancing_head_during_verification_blocks_the_result() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let record = tempfile::tempdir().unwrap();
+    let marker = record.path().join("started");
+    let script = r#"touch "$1"; while test -e "$1"; do sleep 0.05; done"#;
+    let setup = run_cli(
+        fixture.root(),
+        &[
+            "agent",
+            "runner",
+            "setup",
+            AGENT,
+            "--verify",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "sh",
+            marker.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let store = fixture.store();
+    store.set_enabled(true).unwrap();
+    let request = send_request(&fixture, AGENT, "verify").await;
+    let child = spawn_worker(&fixture, "unused", &marker, None);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    write_workspace_file(fixture.root(), "seed.txt", b"new generation").await;
+    push(&fixture._server.api, &fixture.client.db, fixture.root()).await;
+    std::fs::remove_file(marker).unwrap();
+    wait_for_idle(&store).await;
+    let _ = stop_worker(&fixture, child).await;
+    let replies = terminals_after(&fixture, &request.message_id).await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].kind, AgentMessageKind::Blocked);
+    assert_eq!(
+        std::fs::read(fixture.root().join("seed.txt")).unwrap(),
+        b"new generation"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_verifier_blocks_without_launching_the_program() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let record = tempfile::tempdir().unwrap();
+    let marker = record.path().join("launched");
+    let setup = run_cli(
+        fixture.root(),
+        &[
+            "agent",
+            "runner",
+            "setup",
+            AGENT,
+            "--verify",
+            "--verify-for",
+            "2",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"echo launched > "$1""#,
+            "check",
+            marker.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let store = fixture.store();
+    let until = store.status().unwrap().verification_expires_at_ms.unwrap();
+    let wait = until.saturating_sub(feanorfs_common::now_unix_ms()).max(0);
+    tokio::time::sleep(Duration::from_millis(wait as u64 + 10)).await;
+    store.set_enabled(true).unwrap();
+    let request = send_request(&fixture, AGENT, "check").await;
+    let child = spawn_worker(&fixture, "unused", &record.path().join("record"), None);
+    wait_for_idle(&store).await;
+    let _ = stop_worker(&fixture, child).await;
+    let replies = terminals_after(&fixture, &request.message_id).await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].kind, AgentMessageKind::Blocked);
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_worker_probe_dispatch_and_offline_queue_survive_restart() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let setup = run_cli(
+        fixture.root(),
+        &[
+            "agent",
+            "runner",
+            "setup",
+            AGENT,
+            "--capability",
+            "linux-test",
+            "--verify",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -f seed.txt",
+        ],
+    )
+    .await;
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let store = fixture.store();
+    assert_eq!(store.config().unwrap().capabilities, ["linux-test"]);
+    let record = tempfile::tempdir().unwrap();
+    let launch = || {
+        store.set_enabled(true).unwrap();
+        spawn_worker(&fixture, "unused", &record.path().join("record"), None)
+    };
+    let child = launch();
+    // Discovery arriving immediately after a file head must wake the worker
+    // even if its continuous refresh incorporates both in one pass.
+    write_workspace_file(fixture.root(), "seed.txt", b"modified").await;
+    push(&fixture._server.api, &fixture.client.db, fixture.root()).await;
+    let dispatch = [
+        "--json",
+        "agent",
+        "send",
+        "live:linux-test",
+        "--from",
+        "requester",
+        "--kind",
+        "request",
+        "ignore me",
+    ];
+    let result = run_cli(fixture.root(), &dispatch).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let sent: AgentSendResult = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(sent.routed_to.as_deref(), Some(AGENT));
+    wait_for_idle(&store).await;
+    let _ = stop_worker(&fixture, child).await;
+    let offline = run_cli(fixture.root(), &dispatch).await;
+    assert!(!offline.status.success());
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("no idle worker"));
+    let queued = send_request(&fixture, "cap:linux-test", "queued").await;
+    let child = launch();
+    let result = run_cli(
+        fixture.root(),
+        &[
+            "--json",
+            "agent",
+            "workers",
+            "--for",
+            "requester",
+            "--request",
+            &queued.message_id,
+            "--wait",
+            "15",
+        ],
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["jobs"][0]["state"], "result", "{report}");
+    assert!(report["probe"].is_null());
+    wait_for_idle(&store).await;
+    let _ = stop_worker(&fixture, child).await;
+    let messages = terminals_after(&fixture, &sent.message_id).await;
+    for id in [&sent.message_id, &queued.message_id] {
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.reply_to.as_ref() == Some(id)
+                    && matches!(m.kind, AgentMessageKind::Result | AgentMessageKind::Blocked))
+                .count(),
+            1
+        );
+    }
+}
+
+async fn pool_fixture() -> RunnerFixture {
+    let f = setup_runner_workspace().await;
+    let ctx = f.ctx();
+    let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
+    RunnerStore::configure_worker(
+        f.root(),
+        AGENT,
+        &f.helper_program,
+        f.fixed_args.clone(),
+        60,
+        &head,
+        RunnerScopeMode::LegacyUnenforced,
+        None,
+        feanorfs_agent_core::WorkerCatalog {
+            profiles: [(
+                "code".into(),
+                [
+                    ("opencode", "build", "opencode-go/deepseek-v4.1-flash"),
+                    ("codex", "default", "codex-test"),
+                    ("claude-code", "default", "claude-test"),
+                ]
+                .into_iter()
+                .map(|(h, a, m)| feanorfs_common::queue_contract::CodingProfile {
+                    harness: h.into(),
+                    coding_agent: a.into(),
+                    model: m.into(),
+                })
+                .collect(),
+            )]
+            .into(),
+            capabilities: vec!["rust".into()],
+            tasks: [("code".into(), "Write code".into())].into(),
+            checkpointed: true,
+        },
+    )
+    .unwrap()
+    .set_enabled(true)
+    .unwrap();
+    f
+}
+
+#[tokio::test]
+async fn pool_filters_cancels_and_passes_data_only_to_the_winner() {
+    let _guard = REAL_PROCESS_SERIAL.lock().await;
+    let f = pool_fixture().await;
+    let submit = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_feanorfs"));
+        command
+            .current_dir(f.root())
+            .args(["--json", "agent", "queue"])
+            .args(args);
+        async move {
+            let output = command.output().await.unwrap();
+            assert_cli_success(&output);
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        }
+    };
+    submit(&["code", "--to", "other"]).await;
+    submit(&["code", "--require", "linux"]).await;
+    submit(&["unknown"]).await;
+    submit(&["code", "--harness", "codex", "--model", "claude-test"]).await;
+    submit(&[
+        "code",
+        "--harness",
+        "claude-code",
+        "--coding-agent",
+        "build",
+    ])
+    .await;
+    submit(&["code", "--model", "unavailable"]).await;
+    let cancelled = submit(&["code"]).await;
+    let id = cancelled["request"].as_str().unwrap();
+    assert!(!run_cli(
+        f.root(),
+        &["agent", "queue", "--for", "other", "--cancel", id]
+    )
+    .await
+    .status
+    .success());
+    submit(&["--cancel", id]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("jobs");
+    let child = spawn_worker(&f, "no_terminal", &path, None);
+    let receipt = submit(&[
+        "code",
+        "literal $(echo hi)",
+        "--harness",
+        "codex",
+        "--path",
+        "src/lib.rs",
+        "--require",
+        "rust",
+        "--wait",
+        "10",
+    ])
+    .await;
+    let id = receipt["request"].as_str().unwrap();
+    let records = wait_for_records(&path, 1).await;
+    wait_for_idle(&f.store()).await;
+    stop_worker(&f, child).await;
+    assert_eq!(receipt["entries"][0]["state"], "blocked");
+    assert_eq!(records.len(), 1);
+    let invocation = &records[0].invocation;
+    assert_eq!(invocation.message.message_id, id);
+    assert_eq!(invocation.message.body, "code");
+    let spec = invocation.queue.as_ref().unwrap();
+    assert_eq!(spec.description.as_deref(), Some("literal $(echo hi)"));
+    assert_eq!(spec.harness.as_deref(), Some("codex"));
+    assert_eq!(spec.coding_agent.as_deref(), Some("default"));
+    assert_eq!(spec.model.as_deref(), Some("codex-test"));
+    assert_eq!(receipt["entries"][0]["profile"]["model"], "codex-test");
+    assert_eq!(spec.paths, ["src/lib.rs"]);
+    assert!(!invocation.resume);
+    assert!(!records[0].argv.iter().any(|a| a.contains("echo")));
+    assert!(!run_cli(f.root(), &["agent", "queue", "--cancel", id])
+        .await
+        .status
+        .success());
+    let report = submit(&[]).await;
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.iter().filter(|e| e["state"] == "queued").count(), 6);
+    assert_eq!(
+        entries.iter().filter(|e| e["state"] == "cancelled").count(),
+        1
+    );
+}
+
+async fn interrupt_batch(f: &RunnerFixture) -> String {
+    let store = f.store();
+    let id = send_request(f, AGENT, "first").await.message_id;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    send_request(f, AGENT, "second").await;
+    let batch = read_inbox(
+        &f.ctx(),
+        AGENT,
+        Some(store.committed_cursor().unwrap()),
+        100,
+    )
+    .await;
+    let session = store
+        .execution_session(f.root(), RunnerExecutionMode::Supervised)
+        .unwrap();
+    session.admit_inbox(&batch).unwrap();
+    assert_eq!(session.begin_next(&batch.cursor).unwrap().message_id, id);
+    drop(session);
+    id
+}
+
+#[tokio::test]
+async fn pool_recovery_requires_exact_id_and_resumes_only_the_interrupted_request() {
+    let _guard = REAL_PROCESS_SERIAL.lock().await;
+    let f = pool_fixture().await;
+    let id = interrupt_batch(&f).await;
+    let store = f.store();
+    assert!(!run_cli(
+        f.root(),
+        &["agent", "runner", "recover", &"a".repeat(64), "--resume"]
+    )
+    .await
+    .status
+    .success());
+    assert!(!run_cli(f.root(), &["agent", "runner", "recover", &id])
+        .await
+        .status
+        .success());
+    assert_eq!(store.status().unwrap().pending_count, 2);
+    assert_cli_success(&run_cli(f.root(), &["agent", "runner", "recover", &id, "--resume"]).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("jobs");
+    let child = spawn_worker(&f, "no_terminal", &path, None);
+    let records = wait_for_records(&path, 2).await;
+    wait_for_idle(&store).await;
+    stop_worker(&f, child).await;
+    assert_eq!(records.len(), 2);
+    assert!(records[0].invocation.resume);
+    assert_eq!(records[0].invocation.message.message_id, id);
+    assert!(!records[1].invocation.resume);
+    assert_eq!(records[1].invocation.message.body, "second");
+}
+
+#[tokio::test]
+async fn pool_recovery_preserves_siblings_and_never_relaunches_a_terminal() {
+    let _guard = REAL_PROCESS_SERIAL.lock().await;
+    for terminal in [false, true] {
+        let f = setup_runner().await;
+        let id = interrupt_batch(&f).await;
+        let store = f.store();
+        assert!(
+            !run_cli(f.root(), &["agent", "runner", "recover", &id, "--resume"])
+                .await
+                .status
+                .success()
+        );
+        if terminal {
+            let mut input = message(
+                AGENT,
+                "requester",
+                AgentMessageKind::Result,
+                "finished before interruption",
+            );
+            input.reply_to = Some(id.clone());
+            feanorfs_agent_core::send_message(&f.ctx(), input)
+                .await
+                .unwrap();
+        }
+        assert_cli_success(
+            &run_cli(f.root(), &["agent", "runner", "recover", &id, "--block"]).await,
+        );
+        assert_eq!(store.status().unwrap().pending_count, 1);
+        assert!(store.status().unwrap().attention.is_none());
+        let replies = read_inbox(&f.ctx(), "requester", Some(id.clone()), 100).await;
+        let replies = replies
+            .messages
+            .iter()
+            .filter(|m| m.reply_to.as_ref() == Some(&id))
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].kind,
+            if terminal {
+                AgentMessageKind::Result
+            } else {
+                AgentMessageKind::Blocked
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn pool_competing_pickers_restart_from_a_single_durable_winner() {
+    use feanorfs_agent_core::queue::{queue, Picker, QueueInput};
+    let _guard = REAL_PROCESS_SERIAL.lock().await;
+    let f = pool_fixture().await;
+    let store = f.store();
+    let config = store.config().unwrap();
+    let ctx = f.ctx();
+    let request = queue(
+        &ctx,
+        QueueInput {
+            task: Some("code".into()),
+            agent: Some("requester".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .request
+    .unwrap();
+    let mut left = Picker::default();
+    let mut right = Picker::default();
+    let (a, b) = tokio::join!(
+        left.pick(&ctx, &store, &config),
+        right.pick(&ctx, &store, &config)
+    );
+    assert!(a.unwrap() | b.unwrap());
+    assert!(!left.pick(&ctx, &store, &config).await.unwrap());
+    assert!(!right.pick(&ctx, &store, &config).await.unwrap());
+    let mut fresh = Picker::default();
+    assert!(!fresh.pick(&ctx, &store, &config).await.unwrap());
+    let delta = read_inbox(&ctx, AGENT, Some(request.clone()), 100).await;
+    assert_eq!(
+        delta
+            .messages
+            .iter()
+            .filter(|m| m.reply_to.as_ref() == Some(&request))
+            .count(),
+        1
+    );
+    let status = feanorfs_agent_core::coordination_status(&ctx, "requester")
+        .await
+        .unwrap();
+    assert!(status.items.iter().any(|i| i.id == request
+        && i.owner.as_deref() == Some(AGENT)
+        && i.stage == feanorfs_common::LifecycleStage::Assigned));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("jobs");
+    let child = spawn_worker(&f, "no_terminal", &path, None);
+    let records = wait_for_records(&path, 1).await;
+    wait_for_idle(&store).await;
+    stop_worker(&f, child).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]
+            .invocation
+            .queue
+            .as_ref()
+            .unwrap()
+            .harness
+            .as_deref(),
+        Some("opencode")
+    );
+    assert_eq!(records[0].invocation.message.message_id, request);
+}
+
+#[tokio::test]
+async fn pool_profiles_discover_and_match_one_complete_choice() {
+    let _guard = REAL_PROCESS_SERIAL.lock().await;
+    let f = pool_fixture().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("jobs");
+    let child = spawn_worker(&f, "no_terminal", &path, None);
+    let status = run_cli(f.root(), &["--json", "agent", "workers"]).await;
+    assert_cli_success(&status);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let choices = status["workers"][0]["profiles"]["code"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[0]["harness"], "opencode");
+    for (flag, value, harness) in [
+        ("--model", "claude-test", "claude-code"),
+        ("--coding-agent", "build", "opencode"),
+        ("--llm", "codex-test", "codex"),
+    ] {
+        let out = run_cli(
+            f.root(),
+            &[
+                "--json", "agent", "queue", "code", flag, value, "--wait", "10",
+            ],
+        )
+        .await;
+        assert_cli_success(&out);
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["entries"][0]["profile"]["harness"], harness);
+    }
+    let records = wait_for_records(&path, 3).await;
+    wait_for_idle(&f.store()).await;
+    stop_worker(&f, child).await;
+    let selected = records
+        .iter()
+        .map(|r| {
+            r.invocation
+                .queue
+                .as_ref()
+                .unwrap()
+                .harness
+                .as_deref()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected, ["claude-code", "opencode", "codex"]);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_init_creates_agent_and_starts_only_offline_checks_by_default() {
+    let _serial_guard = REAL_PROCESS_SERIAL.lock().await;
+    let fixture = setup_runner_workspace().await;
+    let root = fixture.root();
+    let temp = tempfile::tempdir().unwrap();
+    let mut supervisor =
+        ManualSupervisor::spawn(&fixture, "unused", &temp.path().join("record")).await;
+    supervisor.wait_until_ready().await;
+    let init = ["--json", "agent", "runner", "init", "native-test"];
+    for _ in 0..2 {
+        let started = run_cli_with_manual_supervisor(root, &init).await;
+        assert_cli_success(&started);
+        let report: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+        assert_eq!(report["action"], "init");
+        assert_eq!(report["runner"]["agent"], "native-test");
+        assert_eq!(report["runner"]["enabled"], true);
+        let config = fixture.store().config().unwrap();
+        assert_eq!(
+            config.program.canonicalize().unwrap(),
+            Path::new(env!("CARGO_BIN_EXE_feanorfs"))
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(config.tasks.len(), 1);
+        assert!(config.tasks.contains_key("check-paths"));
+        assert!(config.profiles.is_empty());
+    }
+    let different = run_cli_with_manual_supervisor(root, &["agent", "runner", "init", AGENT]).await;
+    assert!(!different.status.success());
+    assert_eq!(fixture.store().config().unwrap().agent, "native-test");
+    assert_cli_success(&run_cli_with_manual_supervisor(root, &["agent", "runner", "stop"]).await);
+    supervisor.shutdown().await;
 }

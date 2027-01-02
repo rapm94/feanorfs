@@ -32,6 +32,7 @@ pub mod hub_contract;
 pub mod integrator_contract;
 pub mod invite;
 pub mod mesh_contract;
+pub mod queue_contract;
 #[cfg(feature = "coordination")]
 pub mod resolution_contract;
 pub mod sealed_envelope;
@@ -48,7 +49,7 @@ pub mod work_contract;
 pub use agent_contract::{
     encode_agent_message, parse_agent_message, AgentCleanResult, AgentInboxQuery, AgentInboxResult,
     AgentListEntry, AgentListOfflineResult, AgentListResult, AgentMessage, AgentMessageInput,
-    AgentMessageKind, AgentMessagePayload, AgentSendResult, ContinuousAgentStatus,
+    AgentMessageKind, AgentMessagePayload, AgentRunOutcome, AgentSendResult, ContinuousAgentStatus,
     ContinuousAttention, ContinuousPhase, LogEntry, LogResult, SpawnResult, UndoResult,
     AGENT_INBOX_DEFAULT_LIMIT, AGENT_INBOX_MAX_LIMIT, AGENT_MESSAGE_DISCRIMINATOR,
     AGENT_MESSAGE_MAX_BODY_BYTES, AGENT_MESSAGE_MAX_ENCODED_BYTES, AGENT_NAME_MAX_BYTES,

@@ -414,9 +414,9 @@ async fn activate_prepared_downloads(
         #[cfg(unix)]
         if !backups.is_empty() {
             let moved = || backups.iter().map(|item| item.path.clone());
-            sync_parent_directories(&anchors.base, moved()).await?;
             sync_parent_directories(&anchors.stage, moved().map(|path| format!("backup/{path}")))
                 .await?;
+            sync_parent_directories(&anchors.base, moved()).await?;
         }
 
         let mut cache_entries = Vec::with_capacity(prepared.len());

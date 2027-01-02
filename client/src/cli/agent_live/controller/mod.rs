@@ -61,8 +61,9 @@ const LOCK_BACKOFF: ExponentialBackoff =
 const LOCK_RETRIES: u32 = 12;
 /// Bounded final-reconciliation budget on exit/flush.
 const FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(30);
-/// Passes a final flush may take to settle while newer heads keep arriving.
-const SETTLE_PASSES: u32 = 4;
+/// Consecutive remote publications can each invalidate an inbound refresh.
+/// Bound catch-up by both the pass count and a fixed wall-clock deadline.
+const SETTLE_PASSES: u32 = 12;
 /// Passes after SIGTERM or Ctrl+C: land the last edits once. Every further pass
 /// would only chase newer heads and delay the exit the user asked for.
 const STOP_PASSES: u32 = 1;
@@ -254,7 +255,7 @@ pub async fn spawn_runner_controller(
     // Preparation is the readiness handshake: config, API, authoritative
     // probe, and watcher installation all complete before the runner can
     // launch a configured child.
-    let runtime = prepare_controller(
+    let mut runtime = prepare_controller(
         workspace_root.to_path_buf(),
         agent.to_string(),
         Owner::Runner(ownership),
@@ -268,7 +269,8 @@ pub async fn spawn_runner_controller(
         // published, so a runner waking on channel closure can report the
         // actual controller error deterministically.
         let generation_liveness = generation_tx.clone();
-        let result = run_controller_loop(runtime, shutdown, control_rx, generation_tx, None).await;
+        let result =
+            run_controller_loop(&mut runtime, shutdown, control_rx, generation_tx, None).await;
         let state = ControllerTaskState {
             finished: true,
             error: result.err().map(|error| bounded_detail(&error)),
@@ -437,21 +439,21 @@ pub(super) async fn prepare_controller(
 
 /// The single controller loop shared by interactive and runner owners.
 pub(super) async fn run_controller_loop(
-    runtime: ControllerRuntime,
+    runtime: &mut ControllerRuntime,
     mut shutdown: watch::Receiver<bool>,
     mut control_rx: mpsc::Receiver<Control>,
     generation_tx: watch::Sender<u64>,
     mut child: Option<&mut InteractiveChild>,
 ) -> Result<LiveFinalOutcome> {
     let ControllerRuntime {
-        mut core,
-        mut fs_rx,
+        core,
+        fs_rx,
         burst_dirty,
         _watcher,
     } = runtime;
 
     let mut pending_flush: Option<oneshot::Sender<LiveFinalOutcome>> = None;
-    let mut generation: u64 = 1;
+    let mut notified_head = None;
     // Register before entering the loop so a service-manager/user SIGTERM
     // cannot take the default process-exit path and orphan the already
     // admitted interactive process group.
@@ -480,11 +482,18 @@ pub(super) async fn run_controller_loop(
         if let Some(tx) = pending_flush.take() {
             // Runner flush: include every queued filesystem generation before
             // the authoritative probe and bounded reconcile.
-            watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+            watcher::capture_event_burst(core, fs_rx, burst_dirty, false).await;
             let outcome = core
                 .flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, false)
                 .await;
             let _ = tx.send(outcome);
+        }
+        // Refresh, land and flush also acknowledge heads. A signal arriving
+        // during one of them may never reach the long-poll branch below.
+        // Notify on the reconciled head regardless of how we learned it.
+        if core.observed_head != notified_head {
+            notified_head.clone_from(&core.observed_head);
+            generation_tx.send_modify(|value| *value = value.saturating_add(1));
         }
         if burst_dirty.swap(false, Ordering::AcqRel) && core.attention.is_none() {
             core.mark_local_dirty();
@@ -512,7 +521,7 @@ pub(super) async fn run_controller_loop(
                 // Child exited: drain the final burst and make one bounded
                 // final reconciliation attempt. A held change first gets a
                 // bounded chance to be accepted; a signal ends that wait.
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                watcher::capture_event_burst(core, fs_rx, burst_dirty, false).await;
                 core.await_scope(FINAL_FLUSH_BUDGET, async {
                     tokio::select! {
                         () = &mut terminate_signal => {}
@@ -537,7 +546,7 @@ pub(super) async fn run_controller_loop(
                 if let Some(child) = child.as_deref_mut() {
                     child.terminate().await;
                 }
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                watcher::capture_event_burst(core, fs_rx, burst_dirty, false).await;
                 let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, STOP_PASSES, true).await;
                 outcome.child_exit = Some(143);
                 return Ok(outcome);
@@ -548,7 +557,7 @@ pub(super) async fn run_controller_loop(
                 if let Some(child) = child.as_deref_mut() {
                     child.terminate().await;
                 }
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+                watcher::capture_event_burst(core, fs_rx, burst_dirty, false).await;
                 let mut outcome = core.flush_local(FINAL_FLUSH_BUDGET, STOP_PASSES, true).await;
                 outcome.child_exit = Some(130);
                 return Ok(outcome);
@@ -566,7 +575,7 @@ pub(super) async fn run_controller_loop(
                 core.held = None;
             }
             Some(()) = fs_rx.recv() => {
-                watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, true).await;
+                watcher::capture_event_burst(core, fs_rx, burst_dirty, true).await;
                 core.resume_after_resolution().await;
             }
             observation = core.observer.observe(HEAD_WAIT_WINDOW), if !waiting => {
@@ -575,8 +584,6 @@ pub(super) async fn run_controller_loop(
                         if observed.changed {
                             // Any new head may carry an accepted scope.
                             core.release_hold();
-                            generation = generation.saturating_add(1);
-                            let _ = generation_tx.send(generation);
                             let Some(head) = observed.head else {
                                 core.observed_head = None;
                                 core.observed_tree = None;
@@ -585,7 +592,7 @@ pub(super) async fn run_controller_loop(
                                 continue;
                             };
                             let previous_head = core.observed_head.clone();
-                            match load_tree_root(&core, &head).await {
+                            match load_tree_root(core, &head).await {
                                 Ok(tree) => {
                                     let tree_changed = core.observed_tree.as_deref() != Some(&tree);
                                     core.observed_head = Some(head.clone());
@@ -634,7 +641,7 @@ pub(super) async fn run_controller_loop(
     }
 
     // Shutdown: drain and make one bounded final reconcile attempt.
-    watcher::capture_event_burst(&mut core, &mut fs_rx, &burst_dirty, false).await;
+    watcher::capture_event_burst(core, fs_rx, burst_dirty, false).await;
     if let Some(tx) = pending_flush.take() {
         let outcome = core
             .flush_local(FINAL_FLUSH_BUDGET, SETTLE_PASSES, false)

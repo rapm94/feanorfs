@@ -491,6 +491,23 @@ async fn sync_once(
     // The snapshot may briefly show a conflict resolved since; the next pass
     // corrects it.
     drop(guard);
+    if result.head.is_some()
+        && feanorfs_agent_core::claim::auto_coordinate_enabled(current_dir).unwrap_or(false)
+    {
+        // This watcher's normal head observation wakes up on both claims and
+        // releases. A failed coordination pass must not fail the file sync.
+        let coordinate = async {
+            let config = crate::load_config(current_dir)?;
+            let ctx = crate::SyncCtx::from_config(api, db, current_dir, &config)?;
+            crate::coordinate_pass(&ctx, "human").await
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), coordinate).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!("automatic coordination deferred until the next sync");
+        }
+    }
     println!(
         "Sync complete. Uploaded {}, Downloaded {} (lazy: {}), Local Deletes {}, Remote Deletes {}.",
         result.uploads,

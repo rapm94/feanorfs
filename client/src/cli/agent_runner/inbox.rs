@@ -172,23 +172,30 @@ pub(super) async fn resolve_next_admission(
     }
 }
 
+pub(super) struct RunnerBatch {
+    pub inbox: feanorfs_common::AgentInboxResult,
+    pub tasks: std::collections::BTreeMap<String, feanorfs_common::queue_contract::TaskSpec>,
+}
+
 pub(super) async fn read_runner_inbox(
     workspace_root: &Path,
     workspace_config: &feanorfs_client::Config,
     db: &feanorfs_client::ClientDb,
     api: &feanorfs_client::ApiClient,
     store: &RunnerStore,
-) -> anyhow::Result<feanorfs_common::AgentInboxResult> {
+) -> anyhow::Result<RunnerBatch> {
     let runner = store.config()?;
     let cursor = store.committed_cursor()?;
     let ctx = feanorfs_client::SyncCtx::from_config(api, db, workspace_root, workspace_config)?;
-    feanorfs_agent_core::inbox(
+    let mut inbox = feanorfs_agent_core::inbox(
         &ctx,
         AgentInboxQuery {
-            recipient: runner.agent,
+            recipient: runner.agent.clone(),
             after: Some(cursor),
             limit: AGENT_INBOX_MAX_LIMIT,
         },
     )
-    .await
+    .await?;
+    let tasks = feanorfs_agent_core::queue::project_picks(&ctx, store, &runner, &mut inbox).await?;
+    Ok(RunnerBatch { inbox, tasks })
 }

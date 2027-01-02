@@ -23,6 +23,7 @@ struct StableEndpoint {
     hostname: String,
     fingerprint: String,
     port: u16,
+    configured_ip: Option<IpAddr>,
 }
 
 pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<ApiClient> {
@@ -64,8 +65,9 @@ pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<Ap
                     let own = own_addresses(stable.port);
                     // The race dials a numeric URL host as is, so one this
                     // machine no longer owns would time out every time.
-                    let outdated = url_ip(&config.server_url)
-                        .is_some_and(|ip| own.iter().all(|address| address.ip() != ip));
+                    let outdated = stable.configured_ip.is_some_and(|ip| {
+                        ip.is_ipv4() && own.iter().all(|address| address.ip() != ip)
+                    });
                     let url = if outdated {
                         format!("https://{address}")
                     } else {
@@ -79,6 +81,14 @@ pub(crate) async fn open(workspace: &Path, config: &Config) -> anyhow::Result<Ap
     }
 
     let original = ApiClient::from_config_direct(workspace, config).await?;
+    // A forwarded port or VPN address can work even where .local never
+    // resolves. Authenticate the configured HTTPS route before starting a
+    // blocking lookup. Keep the saved address on success and fall through
+    // to stable-name discovery when the route has gone stale.
+    if stable.configured_ip.is_some() && probe(&original).await {
+        return Ok(original);
+    }
+
     let direct = ApiClient::new_with_tls(
         &stable.url,
         config.server_password.as_deref(),
@@ -152,10 +162,6 @@ fn same_machine_address_in(
         .ok()
         .filter(|port| *port != 0 && *port == stable.port)?;
     Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-}
-
-fn url_ip(url: &str) -> Option<IpAddr> {
-    reqwest::Url::parse(url).ok()?.host_str()?.parse().ok()
 }
 
 /// This machine's addresses, for a hub that just authenticated over loopback.
@@ -323,9 +329,11 @@ fn stable_endpoint(config: &Config) -> Option<StableEndpoint> {
     }
     let expected = hub_mdns_hostname(ca);
     let current = url.host_str()?;
+    // URL host strings retain the brackets around IPv6 literals.
+    let configured_ip = current.trim_matches(['[', ']']).parse::<IpAddr>().ok();
     let eligible = current.eq_ignore_ascii_case(&expected)
         || current.eq_ignore_ascii_case("localhost")
-        || current.parse::<IpAddr>().is_ok();
+        || configured_ip.is_some();
     if !eligible || url.set_host(Some(&expected)).is_err() {
         return None;
     }
@@ -335,6 +343,7 @@ fn stable_endpoint(config: &Config) -> Option<StableEndpoint> {
         hostname: expected,
         fingerprint: hub_ca_fingerprint(ca),
         port,
+        configured_ip,
     })
 }
 
@@ -602,14 +611,82 @@ mod tests {
     }
 
     #[test]
-    fn numeric_private_hub_gets_ca_bound_stable_candidate() {
-        let candidate = stable_endpoint(&config("https://192.168.1.13:3030", Some("ca")))
-            .expect("stable endpoint");
-        assert_eq!(
-            candidate.url,
-            format!("https://{}:3030", hub_mdns_hostname("ca"))
+    fn numeric_private_hubs_keep_the_ca_bound_fallback() {
+        let fallback = format!("https://{}:3030", hub_mdns_hostname("ca"));
+        for address in ["127.0.0.1", "100.64.1.13", "192.168.1.13", "::1"] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            let url = format!("https://{}", SocketAddr::new(ip, 3030));
+            let candidate = stable_endpoint(&config(&url, Some("ca"))).unwrap();
+            assert_eq!(candidate.configured_ip, Some(ip));
+            assert_eq!(candidate.url, fallback);
+            assert_eq!(candidate.fingerprint, hub_ca_fingerprint("ca"));
+        }
+        for name in ["https://localhost:3030", &fallback] {
+            let candidate = stable_endpoint(&config(name, Some("ca"))).unwrap();
+            assert!(candidate.configured_ip.is_none());
+            assert_eq!(candidate.url, fallback);
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_numeric_hub_connects_without_waiting_for_discovery() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let address = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut options = feanorfs_server::ServeOptions {
+            data_dir: data.path().to_path_buf(),
+            bind_ip: address.ip(),
+            port: address.port(),
+            token: Some("token".into()),
+            ..Default::default()
+        };
+        let identity = feanorfs_server::prepare_tls(&mut options).unwrap().unwrap();
+        let numeric = config(
+            &format!("https://{address}"),
+            identity.public_ca_pem.as_deref(),
         );
-        assert_eq!(candidate.fingerprint, hub_ca_fingerprint("ca"));
+        let server = tokio::spawn(feanorfs_server::run_http_server(options));
+        let direct = ApiClient::from_config_direct(workspace.path(), &numeric)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !probe(&direct).await {
+                assert!(!server.is_finished(), "test hub stopped before readiness");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("loopback TLS hub did not become ready");
+
+        // The hub has no managed identity in the client profile and does not
+        // advertise mDNS, just like an HTTPS connection through an SSH forward.
+        let selected = tokio::time::timeout(PROBE_TIMEOUT * 2, open(workspace.path(), &numeric))
+            .await
+            .expect("a working numeric URL must not wait for discovery")
+            .unwrap();
+        assert!(probe(&selected).await);
+
+        let mut wrong_token = numeric.clone();
+        wrong_token.server_password = Some("wrong-token".into());
+        let mut wrong_ca = numeric;
+        let other = tempfile::tempdir().unwrap();
+        wrong_ca.tls_ca_pem = feanorfs_server::prepare_tls(&mut feanorfs_server::ServeOptions {
+            data_dir: other.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap()
+        .public_ca_pem;
+        for invalid in [wrong_token, wrong_ca] {
+            let client = ApiClient::from_config_direct(workspace.path(), &invalid)
+                .await
+                .unwrap();
+            assert!(!probe(&client).await);
+        }
+        server.abort();
     }
 
     #[test]

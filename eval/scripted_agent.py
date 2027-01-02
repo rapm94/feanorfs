@@ -84,12 +84,12 @@ def claim(paths, timeout):
 
 
 def finish(timeout):
-    ff("agent", "done", "--verification", "passed", "--summary", "scripted edits applied",
+    ff("agent", "done", "--verification", "skipped", "--summary", "scripted edits applied",
        "--timeout", str(int(timeout)))
 
 
 def main():
-    scenario = json.load(open(sys.argv[1], encoding="utf-8"))
+    scenario = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     name = os.environ["FEANORFS_AGENT"]
     agent = next(a for a in scenario["agents"] if a["name"] == name)
     timeout = float(os.environ.get("FEANORFS_EVAL_STEP_TIMEOUT", "120"))
@@ -97,9 +97,22 @@ def main():
 
     claim(agent["scope"], timeout)
     for index, edit in enumerate(agent["edits"]):
-        # Choose again after a blocked wait: the files may have moved on.
+        # A successful guard can also have blocked while the worktree
+        # refreshed. Re-evaluate the whole choice before using its path.
         chosen = choose(edit)
-        while (guard := ff("agent", "guard", "--claim", chosen["path"], check=False)).returncode == 2:
+        deadline = time.monotonic() + timeout
+        while True:
+            guard = ff("agent", "guard", "--claim", chosen["path"], check=False)
+            if guard.returncode == 0:
+                approved_path = chosen["path"]
+                chosen = choose(edit)
+                if chosen["path"] == approved_path:
+                    break
+                if time.monotonic() >= deadline:
+                    raise SystemExit("edit target changed repeatedly during claim")
+                continue
+            if guard.returncode != 2 or time.monotonic() >= deadline:
+                raise SystemExit(f"guard failed or timed out: {guard.stderr.strip()}")
             counters["guard_blocks"] += 1
             if "claim deadlocked" in guard.stderr:
                 finish(timeout)

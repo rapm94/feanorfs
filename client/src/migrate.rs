@@ -345,6 +345,7 @@ async fn publish_journaled_rekey(
         let id = snapshots.prepare_rekeyed_view(files, "migrate").await?;
         journal.publication.as_mut().unwrap().candidate_id = Some(id);
         write_journal(base, journal).await?;
+        migration_failpoint(base, "before_head_publish").await?;
     }
     let publication = journal.publication.as_ref().unwrap();
     snapshots

@@ -13,7 +13,23 @@ use super::ownership::RunnerIdentity;
 use super::session::RunnerExecutionSession;
 use super::store::{validate_message, validate_session_id, RunnerStore};
 
-const RUNNER_INVOCATION_SCHEMA_VERSION: u32 = 2;
+/// Local registration. Empty tasks preserve direct-only delivery.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerCatalog {
+    pub capabilities: Vec<String>,
+    pub tasks: std::collections::BTreeMap<String, String>,
+    pub profiles: feanorfs_common::queue_contract::TaskProfiles,
+    pub checkpointed: bool,
+}
+impl From<Vec<String>> for WorkerCatalog {
+    fn from(capabilities: Vec<String>) -> Self {
+        Self {
+            capabilities,
+            ..Self::default()
+        }
+    }
+}
+
 /// Trusted runner configuration. Unlike [`RunnerStatus`], this exposes argv.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,11 +39,23 @@ pub struct RunnerConfig {
     pub fixed_args: Vec<String>,
     pub timeout_secs: u64,
     pub configured_at_ms: i64,
+    /// Opt in to answering encrypted discovery probes for these capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tasks: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profiles: feanorfs_common::queue_contract::TaskProfiles,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpointed: bool,
     /// Accepted-work enforcement level. Pre-enforcement state migrates to
     /// [`RunnerScopeMode::LegacyUnenforced`]; enforced runners never claim
     /// accepted scope they did not verify.
     #[serde(default)]
     pub scope_mode: RunnerScopeMode,
+    /// Opt-in ordinary command against a pinned disposable snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::agent::VerificationAccess>,
 }
 
 /// Accepted-work enforcement level for one configured runner.
@@ -217,6 +245,13 @@ pub struct RunnerStatus {
     pub last_terminal_message_id: Option<String>,
     pub attention: Option<RunnerAttention>,
     pub scope_mode: RunnerScopeMode,
+    /// Opt-in ordinary command against a pinned disposable snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_path_count: Option<usize>,
     /// Bounded typed waiting state (admission or scope amendment). Never a
     /// reason to stop; the runner re-attempts on the next head change.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +285,8 @@ pub struct RunnerAdmission {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerLaunch {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
     pub message_id: String,
     pub session_id: String,
     pub reply_cursor: String,
@@ -263,6 +300,12 @@ pub struct RunnerLaunch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerInvocation {
+    /// A recovery handler must use its recorded checkpoint, never start over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
+    #[cfg(feature = "coordination")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<feanorfs_common::queue_contract::TaskSpec>,
     pub schema_version: u32,
     pub session_id: String,
     pub agent: String,
@@ -274,6 +317,9 @@ pub struct RunnerInvocation {
 }
 
 impl RunnerInvocation {
+    /// Version of the local, bounded stdin document, independent of wire signals.
+    pub const SCHEMA_VERSION: u32 = 2;
+
     pub fn new(launch: &RunnerLaunch, agent: &str, message: AgentMessage) -> Result<Self> {
         validate_name(agent)?;
         validate_session_id(&launch.session_id)?;
@@ -294,7 +340,10 @@ impl RunnerInvocation {
             );
         }
         Ok(Self {
-            schema_version: RUNNER_INVOCATION_SCHEMA_VERSION,
+            schema_version: Self::SCHEMA_VERSION,
+            resume: launch.resume,
+            #[cfg(feature = "coordination")]
+            queue: None,
             session_id: launch.session_id.clone(),
             agent: agent.to_string(),
             message,

@@ -39,9 +39,13 @@ pub mod objects;
 pub mod paths;
 mod prepared_tree;
 #[cfg(feature = "coordination")]
+pub mod queue;
+#[cfg(feature = "coordination")]
 pub mod resolution;
 #[cfg(feature = "coordination")]
 pub mod resolution_protocol;
+#[cfg(feature = "coordination")]
+pub mod review;
 mod signal_index;
 pub mod snapshot;
 mod snapshot_diff;
@@ -52,6 +56,8 @@ pub mod tunnel;
 mod upload_registry;
 #[cfg(feature = "coordination")]
 pub mod work;
+#[cfg(feature = "coordination")]
+pub mod workers;
 pub mod workspace_layout;
 pub mod workspace_read;
 pub mod workspace_state_registry;
@@ -71,12 +77,12 @@ pub use agent::{
     RunnerAttention, RunnerConfig, RunnerExecutionMode, RunnerExecutionSession, RunnerInvocation,
     RunnerLaunch, RunnerOwnership, RunnerPhase, RunnerProcessMetadata, RunnerScopeMode,
     RunnerStatus, RunnerStore, RunnerWorkWait, RunnerWorkWaitKind, ScopeChangePublishState,
-    ScopeChangeRequestKey, ACCEPTED_WORK_SCHEMA_VERSION,
+    ScopeChangeRequestKey, WorkerCatalog, ACCEPTED_WORK_SCHEMA_VERSION,
 };
 pub use api::{ApiClient, MIN_SUPPORTED_SERVER_VERSION};
 pub use build_share::{share_build_folders, BuildShareResult};
 #[cfg(feature = "coordination")]
-pub use claim::{bounded_wait, claim_scope, coordinate_pass, finish_work};
+pub use claim::{bounded_wait, claim_scope, coordinate_pass, finish_work, finish_work_at};
 pub use conflict_artifacts::{resolve_artifact, ArtifactRole};
 pub use conflicts::{resolve_conflict, ResolveKeep};
 #[cfg(feature = "coordination")]
@@ -457,6 +463,21 @@ impl Workspace {
             .block_on(coordination::coordination_status(&self.ctx()?, &agent))
     }
 
+    /// Submit, inspect or cancel work on the shared queue.
+    pub fn queue(&self, input: queue::QueueInput) -> Result<queue::QueueReport> {
+        self.rt.block_on(queue::queue(&self.ctx()?, input))
+    }
+
+    /// Preview or decide a queued code draft using its exact review digest.
+    pub fn review(&self, input: review::ReviewInput) -> Result<review::ReviewReport> {
+        self.rt.block_on(review::review(&self.ctx()?, input))
+    }
+
+    /// Discover running workers or follow one request to its terminal reply.
+    pub fn workers(&self, input: workers::WorkersInput) -> Result<workers::WorkersReport> {
+        self.rt.block_on(workers::workers(&self.ctx()?, input))
+    }
+
     /// Announces an agent's capability set (when `input.announce` is set)
     /// and returns the capability roster.
     pub fn capabilities(&self, input: CapabilitiesInput) -> Result<CapabilityRoster> {
@@ -485,12 +506,13 @@ impl Workspace {
     /// settles and completes every task it holds.
     pub fn done(&self, input: DoneInput) -> Result<DoneResult> {
         let agent = coordination::agent_identity(input.agent.as_deref());
-        self.rt.block_on(claim::finish_work(
+        self.rt.block_on(claim::finish_work_at(
             &self.ctx()?,
             &agent,
             input.summary.as_deref(),
             input.verification_status,
             claim::bounded_wait(input.wait_seconds),
+            input.inspected_snapshot.as_deref(),
         ))
     }
 

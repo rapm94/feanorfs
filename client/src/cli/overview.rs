@@ -20,7 +20,7 @@ use feanorfs_agent_core::local::{
     ClientDb, DEFAULT_IGNORES,
 };
 use feanorfs_agent_core::{
-    agent_identity, find_workspace_state, global_state_root, read_continuous_status, runner_status,
+    agent_identity, find_workspace_state, global_state_root, live_continuous_status, runner_status,
     validate_name, workspace_is_configured, workspace_state_path, RunnerAttention, RunnerPhase,
 };
 use feanorfs_client::{
@@ -655,18 +655,23 @@ async fn probe_agents(
 
     let mut agents = Vec::with_capacity(names.len());
     for name in names {
-        let (active, phase, attention) = match read_continuous_status(workspace, &name) {
+        let (active, phase, attention) = match live_continuous_status(workspace, &name) {
             Ok(Some(status)) => {
-                let alive = status.active
-                    && status
-                        .owner_pid
-                        .is_none_or(feanorfs_agent_core::lock::pid_alive);
+                let label = status
+                    .outcome
+                    .map_or(status.phase.as_str(), |value| value.as_str());
                 let attention = status
                     .attention
                     .map(|att| format!("{}: {}", att.reason, att.detail));
-                (alive, Some(status.phase.as_str().to_string()), attention)
+                (status.active, Some(label.to_owned()), attention)
             }
-            Ok(None) => (false, None, None),
+            Ok(None) => {
+                let interrupted = feanorfs_agent_core::read_continuous_status(workspace, &name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|saved| saved.active);
+                (false, interrupted.then(|| "interrupted".to_owned()), None)
+            }
             Err(error) => {
                 warnings.push(format!("agent '{name}' status unavailable: {error:#}"));
                 (false, None, None)

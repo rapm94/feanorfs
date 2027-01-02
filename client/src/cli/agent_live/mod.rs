@@ -32,3 +32,33 @@ pub use controller::{spawn_runner_controller, LiveFinalOutcome, RunnerController
 pub use feanorfs_agent_core::live_reconciliation_health;
 pub use interactive::run_agent_interactive_with_run_options;
 pub use jail::{AgentJailMode, InteractiveRunOptions};
+
+/// Pass only the host settings needed for ordinary build tools. A checker
+/// still runs as the invoking OS user, with that user's filesystem access.
+pub(super) fn checker_environment(command: &mut tokio::process::Command) {
+    command.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SystemRoot",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}

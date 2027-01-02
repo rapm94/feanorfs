@@ -177,7 +177,18 @@ async fn manifest_admission_middleware(
     {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    limited_body_middleware(state.manifest_requests, request, next).await
+    // The global authenticated permit bounds the queue. Give contenders
+    // a short FIFO turn without extracting a third manifest body. Returning
+    // every loser immediately makes a burst of writers race on every retry.
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        state.manifest_requests.acquire_owned(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = next.run(request).await;
+    Ok(response.map(|body| body_holding_permit(body, permit)))
 }
 
 async fn limited_body_middleware(

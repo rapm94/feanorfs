@@ -35,6 +35,8 @@ pub enum AgentJailMode {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InteractiveRunOptions {
     pub ephemeral: bool,
+    pub json: bool,
+    pub verify: bool,
     pub jail: AgentJailMode,
 }
 

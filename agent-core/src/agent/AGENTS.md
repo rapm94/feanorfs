@@ -8,6 +8,7 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 
 - `diff.rs` — three-way snapshot comparison and land candidate construction.
 - `spawn.rs` — synchronized workspace copy with cleanup guard.
+- `candidate.rs` — trusted fixed-check input selection, authenticated materialization, post-execution validation and local launch expiry.
 - `land.rs` + `land/` — conflict-gated land orchestration, head publication, and guarded materialization.
 - `refresh.rs` — preserve/replace refresh semantics.
 - `runner/` (`mod.rs`, `contract.rs`, `store.rs`, `admission.rs`, `ownership.rs`, `session.rs`, `test_hooks.rs`, `tests.rs`) — durable body-free runner admission/execution state, generation-bound stores, lease-owning execution sessions, a read-only spawned-process identity for exact local orphan cleanup, configured-runner removal, and mutation guards.
@@ -16,6 +17,12 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 - `check.rs` and `tests.rs` — preview surface and name validation tests.
 
 ## Local Contracts
+
+- Hold interactive ownership through claim completion and ephemeral removal. Manual replacement and cleanup refuse a live owner. Create the worktree root exclusively before arming rollback.
+- Verification uses an authenticated format-v3 tree without conflicts. Skip credential-like paths, honor local input selection, preserve executable intent and recheck anchored inputs. Discard new outputs. Never register the candidate as a mirror.
+- Persist the operator's ordered task profiles. Keep queue arguments out of argv. Preserve the request ID across pickup and explicit checkpoint continuation. Recovery requires the exact execution lease, ambiguous ID and original reply cursor. Preserve other pending requests.
+- Persist canonical discovery capabilities with runner configuration. An absent set keeps legacy runners silent. Never infer liveness from a stored advertisement.
+- Keep the ordinary command policy local and optional. Old runner records use the protocol adapter. Refuse policy changes with admitted or ambiguous work and disclose only counts and expiry in status.
 
 - Head compare-and-swap is land commit point. Every clean landed blob is uploaded, authenticated back through the object cache, and fsynced before CAS; publication still precedes activation in the main worktree.
 - Preserve `after-stage`, `after-cas`, and `after-materialize` fault boundaries. Activation uses the shared rollback/journal materializer so a retry can complete a committed land without structural partial state.
@@ -33,7 +40,9 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 - Land and spawn run a sync pass that publishes only its own scan. If the folder differs afterwards they fail as retryable volatility instead of adopting unpublished edits as the land gate or the agent base.
 - A land adds exactly its landed paths to the last-synced view. Never record a fresh folder scan there: unsynced edits would read as agreed and the next pass would replace them.
 - Folder changes after land gating must divert rather than overwrite.
+- Prepare refresh snapshots before materializing any path and advance the base ref only after materialization succeeds. Ordinary refreshes retain a private manifest, while explicit replacement preserves its pre-operation parent.
 - Conflict content is surfaced, never auto-merged into working files.
+- On a definite land CAS conflict, stagger up to eight total attempts and skip the final unused recomputation. Never retry an uncertain publication as a definite conflict.
 - One scope filter (`scope.rs::filter_diff_by_scope`) guards every land diff,
   CAS-retry recomputes included. A conflict it holds back keeps the agent base
   on the local working copy: against the committed head, the agent's side would

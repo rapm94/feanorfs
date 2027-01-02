@@ -140,13 +140,12 @@ pub(in crate::cli) use installation::schtasks;
 use migration::plist_program_argument;
 #[cfg(unix)]
 use platform::capture_owned_identity;
+pub(crate) use platform::cleanup_residual_runner_group;
 #[cfg(all(test, unix))]
 use platform::parse_process_elapsed;
 #[cfg(all(test, unix))]
 use platform::runner_process_group_exists;
-use platform::{
-    cleanup_residual_runner_group, process_command_line, process_executable, process_start_epoch,
-};
+use platform::{process_command_line, process_executable, process_start_epoch};
 #[cfg(test)]
 use platform::{runner_process_start_matches, terminate_verified_runner_group};
 #[cfg(test)]

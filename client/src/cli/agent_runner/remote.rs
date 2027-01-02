@@ -3,6 +3,7 @@
 use super::super::agent_live::{LiveFinalOutcome, RunnerControllerHandle};
 use super::cycle::{should_stop, wait_interruptible, CycleOutcome, CONTROL_POLL, RUNNER_BACKOFF};
 use super::process::ProcessOutcome;
+use feanorfs_agent_core::agent::VerificationCandidate;
 use feanorfs_agent_core::messages::HeadConditionalSendResult;
 use feanorfs_agent_core::{RunnerExecutionMode, RunnerExecutionSession, RunnerLaunch, RunnerStore};
 use feanorfs_common::{
@@ -21,7 +22,7 @@ pub(super) enum TerminalReadOutcome {
     NeedsAttention,
 }
 
-enum RemoteOutcome<T> {
+pub(super) enum RemoteOutcome<T> {
     Completed(T),
     Interrupted,
 }
@@ -82,7 +83,22 @@ pub(super) async fn complete_request(
     } else {
         None
     };
+    let expected_result_snapshot = if outcome == ProcessOutcome::CheckPassed {
+        match expected_result_snapshot.as_deref() {
+            Some(id)
+                if VerificationCandidate::same_tree(&ctx, &request.about_snapshot, id)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                Some(request.about_snapshot.clone())
+            }
+            _ => None,
+        }
+    } else {
+        expected_result_snapshot
+    };
     complete_request_with_remote(
+        Some(&ctx),
         store,
         session,
         agent,
@@ -129,6 +145,7 @@ pub(super) fn cancellation_completion_deadline(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn complete_request_with_remote<Read, ReadFuture, Send, SendFuture>(
+    ctx: Option<&feanorfs_client::SyncCtx<'_>>,
     store: &RunnerStore,
     session: &RunnerExecutionSession<'_>,
     agent: &str,
@@ -148,15 +165,46 @@ where
     Send: FnMut(String, AgentMessageInput) -> SendFuture,
     SendFuture: Future<Output = anyhow::Result<HeadConditionalSendResult>>,
 {
-    let settled = |batch: &feanorfs_common::AgentInboxResult| {
+    let fixed_command = store.status()?.verify;
+    let candidate = ctx.filter(|_| {
+        fixed_command
+            && outcome == ProcessOutcome::CheckPassed
+            && expected_result_snapshot.is_some()
+    });
+    let settled = async |batch: &feanorfs_common::AgentInboxResult| {
         if batch.cursor_reset {
             return Some(delivery_unknown(session, launch));
         }
-        match session.observe_terminals_at_snapshot(
-            request,
-            &batch.messages,
-            expected_result_snapshot.as_deref(),
-        ) {
+        let mut terminals = batch.messages.iter().filter(|message| {
+            message.from == agent
+                && message.to == request.from
+                && message.reply_to.as_deref() == Some(request.message_id.as_str())
+                && matches!(
+                    message.kind,
+                    AgentMessageKind::Result | AgentMessageKind::Blocked
+                )
+        });
+        let reply = terminals.next()?;
+        // A fixed checker cannot publish its own result. Ambiguous replies
+        // must never trigger another publication or select an arbitrary winner.
+        if fixed_command || reply.about_workspace.is_some() || terminals.next().is_some() {
+            return Some(delivery_unknown(session, launch));
+        }
+        let mut expected = expected_result_snapshot.as_deref();
+        if let (AgentMessageKind::Result, Some(id), Some(ctx)) = (reply.kind, expected, ctx) {
+            if reply.about_snapshot != id {
+                // A concurrent status or probe changes the snapshot ID without
+                // changing its files. Authenticate both trees before accepting it.
+                let comparison = VerificationCandidate::same_tree(ctx, &reply.about_snapshot, id);
+                match await_remote(store, mode, shutdown, cancellation_deadline, comparison).await {
+                    RemoteOutcome::Completed(Ok(true)) => expected = Some(&reply.about_snapshot),
+                    RemoteOutcome::Completed(Ok(false)) => {}
+                    _ => return Some(delivery_unknown(session, launch)),
+                }
+            }
+        }
+        match session.observe_terminals_at_snapshot(request, std::slice::from_ref(reply), expected)
+        {
             Ok(Some(_)) => Some(Ok(CycleOutcome::Completed)),
             Ok(None) => None,
             Err(_) => Some(delivery_unknown(session, launch)),
@@ -175,14 +223,13 @@ where
     let TerminalReadOutcome::Batch(terminal_read) = terminal_read else {
         return Ok(CycleOutcome::NeedsAttention);
     };
-    if let Some(outcome) = settled(&terminal_read) {
+    if let Some(outcome) = settled(&terminal_read).await {
         return outcome;
     }
 
     let body = outcome.blocked_body().to_string();
-    // A fallback is always blocked. It names the exact final settled snapshot
-    // only when reconciliation proved one; otherwise it retains the request's
-    // snapshot without claiming that later file work settled.
+    // Ordinary agent commands still require their own terminal. Only a
+    // successfully checked, unchanged candidate may promote this to result.
     let about = expected_result_snapshot
         .clone()
         .unwrap_or_else(|| request.about_snapshot.clone());
@@ -200,15 +247,27 @@ where
         if expected_head.is_empty() {
             return delivery_unknown(session, launch);
         }
-        let publication = send(expected_head.clone(), fallback.clone());
+        let mut reply = fallback.clone();
+        if let Some(ctx) = candidate {
+            // Validate every retry against its own CAS parent. A newer tree
+            // never inherits the green result, including after a lost race.
+            if VerificationCandidate::same_tree(ctx, &request.about_snapshot, &expected_head)
+                .await
+                .unwrap_or(false)
+            {
+                reply.kind = AgentMessageKind::Result;
+                reply.body = "verified: fixed command passed on selected inputs from the requested snapshot (credential paths excluded)".into();
+            }
+        }
+        let publication = send(expected_head.clone(), reply.clone());
         match await_remote(store, mode, shutdown, cancellation_deadline, publication).await {
             RemoteOutcome::Completed(Ok(HeadConditionalSendResult::Sent(sent))) => {
                 let published = AgentMessage {
                     message_id: sent.message_id,
                     from: agent.to_string(),
                     to: request.from.clone(),
-                    kind: AgentMessageKind::Blocked,
-                    body,
+                    kind: reply.kind,
+                    body: reply.body,
                     about_snapshot: sent.about_snapshot,
                     reply_to: Some(request.message_id.clone()),
                     created_at_ms: feanorfs_common::now_unix_ms(),
@@ -242,7 +301,7 @@ where
         let TerminalReadOutcome::Batch(reread) = reread else {
             return Ok(CycleOutcome::NeedsAttention);
         };
-        if let Some(outcome) = settled(&reread) {
+        if let Some(outcome) = settled(&reread).await {
             return outcome;
         }
         if attempt == FALLBACK_CAS_ATTEMPTS
@@ -327,7 +386,7 @@ where
     unreachable!("terminal read attempts are non-zero")
 }
 
-async fn await_remote<T>(
+pub(super) async fn await_remote<T>(
     store: &RunnerStore,
     mode: RunnerExecutionMode,
     shutdown: &tokio::sync::watch::Receiver<bool>,

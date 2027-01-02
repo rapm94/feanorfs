@@ -211,29 +211,32 @@ where
     V: TraversalVisitor,
 {
     let mut pending = vec![(root.to_string(), 0_usize)];
-    let mut seen = std::collections::HashSet::new();
+    // A queued ID can also be reached through a different, higher-priority
+    // edge. Keep both stack positions for DFS order and charge its ID once.
+    let mut discovered = std::collections::HashMap::from([(root.to_string(), false)]);
     let mut visited = 0_usize;
     let mut loaded_edges = 0_usize;
     let mut id_bytes = 0_usize;
 
     while let Some((id, depth)) = pending.pop() {
-        // Node budget: visited ids plus queued ids stay under the cap. The +1
-        // accounts for the popped id, which is no longer on the frontier but
-        // will be visited unless a cheaper budget trips first.
-        if seen.len().saturating_add(pending.len()).saturating_add(1) > budgets.node_budget {
+        if discovered.len() > budgets.node_budget {
             return Ok(TraversalOutcome::Exhausted {
                 reason: TraversalExhaustion::NodeBudget,
                 visited,
             });
         }
+        let already_visited = discovered
+            .get_mut(&id)
+            .context("unregistered traversal entry")?;
+        if *already_visited {
+            continue;
+        }
+        *already_visited = true;
         if depth > budgets.depth_budget {
             return Ok(TraversalOutcome::Exhausted {
                 reason: TraversalExhaustion::DepthBudget,
                 visited,
             });
-        }
-        if !seen.insert(id.clone()) {
-            continue;
         }
         id_bytes = id_bytes.saturating_add(id.len());
         if id_bytes > budgets.byte_budget {
@@ -263,18 +266,16 @@ where
         }
         visited = visited.saturating_add(1);
         let child_depth = depth.saturating_add(1);
-        match parent_order {
-            ParentOrder::FirstFirst => {
-                pending.extend(
-                    snapshot
-                        .parents
-                        .iter()
-                        .rev()
-                        .map(|id| (id.clone(), child_depth)),
-                );
+        let mut parents = snapshot.parents;
+        if parent_order == ParentOrder::FirstFirst {
+            parents.reverse();
+        }
+        for parent in parents {
+            if !*discovered.entry(parent.clone()).or_default() {
+                pending.push((parent, child_depth));
             }
-            ParentOrder::LastFirst => {
-                pending.extend(snapshot.parents.iter().map(|id| (id.clone(), child_depth)));
+            if discovered.len() > budgets.node_budget {
+                break;
             }
         }
     }
@@ -413,6 +414,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(last_first, vec!["a0", "a2", "a1"]);
+    }
+
+    #[tokio::test]
+    async fn a_shared_parent_costs_one_node_and_only_its_first_visit_checks_depth() {
+        let dag = HashMap::from([
+            ("head".to_string(), snapshot(&["branch", "base"])),
+            ("branch".to_string(), snapshot(&["base"])),
+            ("base".to_string(), snapshot(&[])),
+        ]);
+        for (order, depth_budget) in [(ParentOrder::FirstFirst, 2), (ParentOrder::LastFirst, 1)] {
+            let budgets = TraversalBudgets {
+                node_budget: 3,
+                depth_budget,
+                ..TraversalBudgets::unlimited()
+            };
+            let (outcome, seen) = collect(&dag, "head", budgets, order).await.unwrap();
+            assert_eq!(outcome, TraversalOutcome::Complete { visited: 3 });
+            assert_eq!(seen.len(), 3);
+        }
     }
 
     #[tokio::test]

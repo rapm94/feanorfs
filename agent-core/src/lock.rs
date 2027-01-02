@@ -126,12 +126,18 @@ fn write_pid_ts(file: &mut File) -> Result<()> {
 /// already-open contender and a newly-created file. Stale diagnostics are
 /// overwritten only after ownership is won; closing the file releases it.
 pub(crate) fn try_acquire_lock_file(path: &Path, label: &str) -> Result<File> {
-    let mut file = crate::fs_util::open_private_persistent(path)?;
+    let mut file = try_acquire_persistent_lock(path, label)?;
+    write_pid_ts(&mut file)?;
+    Ok(file)
+}
+
+/// Kernel-only lock for short critical sections with no PID diagnostic
+/// consumer. Preserve the inode and typed contention without dirtying the
+/// file on every read of an existing workspace.
+pub(crate) fn try_acquire_persistent_lock(path: &Path, label: &str) -> Result<File> {
+    let file = crate::fs_util::open_private_persistent(path)?;
     match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => {
-            write_pid_ts(&mut file)?;
-            Ok(file)
-        }
+        Ok(()) => Ok(file),
         Err(error)
             if error.kind() == std::io::ErrorKind::WouldBlock
                 || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
@@ -199,7 +205,7 @@ pub async fn try_acquire_sync_lock(base: &Path, wait: Duration) -> Result<SyncLo
         match SyncLock::acquire(base) {
             Ok(g) => return Ok(g),
             Err(e) => {
-                if std::time::Instant::now() >= deadline {
+                if !is_lock_contention(&e) || std::time::Instant::now() >= deadline {
                     return Err(e);
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;

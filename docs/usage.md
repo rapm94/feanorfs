@@ -493,7 +493,7 @@ Log verbosity can be tuned via `RUST_LOG` (see [Environment](#environment) below
 | `update` | Check the official stable release; `--apply` replaces a standalone binary after checksum verification |
 | `serve` | Run a blob hub |
 | `migrate` | Upgrade legacy workspaces to format v3 encrypted snapshots |
-| `agent` | Isolated agent workspaces (`spawn`, `run`, `claim`, …) |
+| `agent` | Isolated agent workspaces (`run`, `status`, `next`, `claim`, `done`, …) |
 | `conflicts` | List and resolve sync conflicts (`keep`, `show`) |
 | `peer` | Read, search, diff, and watch linked workspaces without a checkout |
 | `fleet` / `flow` | Build or join a cross-workspace fleet manifest, or render its flow graph |
@@ -982,8 +982,7 @@ Update every computer that syncs the folder: an older release protects its whole
 The everyday loop is **claim, edit, exit**:
 
 ```bash
-feanorfs agent spawn <NAME>              # once: create the agent's own copy
-feanorfs agent run <NAME> -- <COMMAND>   # start the agent in it
+feanorfs agent run <NAME> -- <COMMAND>   # create or reuse a private worktree
 
 # the agent, inside that run:
 feanorfs agent claim <PATH>...           # waits until the paths are yours
@@ -996,9 +995,11 @@ and completes the work. `feanorfs agent done --verification passed --summary
 '<s>'` does the same by hand (it waits for the edits to land first); call it
 outside `agent run`, or to report checks you actually ran.
 
-Claims need a decision: run `feanorfs agent coordinate --watch` on one machine
-to accept non-overlapping scope automatically for `human`; overlapping claims
-wait their turn, and nothing is rejected without you.
+To accept non-overlapping claims for `human` on one machine, use
+`feanorfs agent coordinate --enable` in a watched folder. The setting is local
+and persists until `feanorfs agent coordinate --disable`. A sync pass applies
+the policy. For a foreground coordinator use `feanorfs agent coordinate --watch`.
+Overlapping claims stay pending. Only an explicit decision can reject them.
 
 Agents that each hold a file and claim the other's would wait forever, so one
 of them, always the one whose name sorts last, is told at once (exit 4, or a
@@ -1024,9 +1025,9 @@ host whose skill differs from the new binary's as partially configured, and
 ```bash
 feanorfs agent                    # list agents (one-line state when online)
 feanorfs agent spawn <NAME> [--no-sync] [--replace]
-feanorfs agent run <NAME> [--capability <CAP>...] [--ephemeral] [--jail|--readonly] -- <COMMAND> [ARGS...]
+feanorfs agent run <NAME> [--capability <CAP>...] [--ephemeral] [--verify] [--child-exit] [--jail|--readonly] -- <COMMAND> [ARGS...]
 feanorfs agent claim <PATH>...               # claim scope and wait for the decision
-feanorfs agent done [--verification passed] [--summary <S>]
+feanorfs agent done [--inspected <SNAPSHOT>] [--verification passed] [--summary <S>]
 feanorfs agent status [NAME]      # list all, or preview one agent
 feanorfs agent next [--for <NAME>]           # what is in flight + the next command per actor
 ```
@@ -1034,13 +1035,35 @@ feanorfs agent next [--for <NAME>]           # what is in flight + the next comm
 | Subcommand | Description |
 |---|---|
 | `spawn` | Copy-on-write clone on APFS, byte copy elsewhere, with server base hashes; top-level `node_modules/`, `.venv/`, `.next/`, and `target/` are cloned only where that copies no data; other ignored paths are left out |
-| `run` | Run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
+| `run` | By default run a command in the agent dir with continuous reconciliation for the command's lifetime — data isolation only, never process isolation. Sets `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and the absolute shared control root in `FEANORFS_WORKSPACE_ROOT`. `--capability` announces a machine capability; `--jail` confines child writes to the agent worktree, temp dirs, and any shared `CARGO_TARGET_DIR`; `--readonly` denies writes; `--ephemeral` removes the worktree only after a clean settled run. When the command exits 0 with every edit settled, it finishes the agent's claimed work as `agent done` would (verification `skipped`). |
 | `claim` | Claim the paths you are about to edit and wait for the coordinator's decision. Exits 0 when held or accepted, 3 when still pending, 4 when you and another agent wait for each other's scope (run `done`, then claim again), 1 when rejected. |
 | `done` | Wait for your edits to land, then settle and complete every task you hold. `agent run` does this on a clean exit. |
 | `status` | List all agents (enriched when server reachable; names-only offline). Use `agent status <NAME>` to preview one agent's changes. |
 | `next` | One lifecycle over work intent, integrator offers, conflicts, and resolution jobs, with the exact next command (and MCP call) for each actor. The loop above does not need it; run it when asked for something or when work is waiting on you. |
 
 **Isolation caveat:** data isolation only — see [threat-model.md](threat-model.md). When running untrusted or parallel agent commands locally, pass `feanorfs agent run --jail <name> -- <command>` to confine child filesystem writes to `$FEANORFS_AGENT_DIR`, temp directories, and any shared `CARGO_TARGET_DIR` (or `--readonly` to deny filesystem writes), enforced via macOS Seatbelt or Linux Landlock and failing closed on unsupported platforms as defense in depth.
+
+### Completion and recovery
+
+`feanorfs --json agent run worker -- <command>` writes one report to stdout.
+Child output goes to stderr in JSON mode. On a zero child exit, `completed` and
+`verified` return 0, `pending` returns 3, `blocked` returns 4, and `ambiguous`
+returns 5. A failing command returns its own code. Read `outcome` to disambiguate
+overlapping codes. `--child-exit` preserves child-only exit codes for wrappers.
+`--ephemeral` removes a worktree only after confirmed completion.
+
+Run `feanorfs --json agent run check --verify -- cargo test --locked` to check
+a settled snapshot in a disposable directory. A failed command, changed input,
+conflict or different file tree prevents verification. Message-only heads may
+advance. Added build outputs are discarded. For a check performed elsewhere,
+`agent done --inspected <full-id> --verification passed --summary <text>`
+pins the caller's report. Omitting `--inspected` retains the legacy self-report.
+
+For a pending run, inspect `agent status <name>`, restore connectivity and
+resolve outstanding claims or conflicts. Use `agent land <name>` to publish
+preserved edits after review. Use `agent next --for <name>` to check delivery
+before `agent done --for <name>`. Never replay a command solely because its
+acknowledgement was lost. Preserve incomplete worktree state for manual repair.
 
 ### Continuous active agents
 
@@ -1081,14 +1104,18 @@ reconciliation attempt, then prints the honest outcome:
 
 ```text
 Agent 'worker' settled (snapshot <64-hex>).        # everything reconciled
-Agent 'worker' finished with changes that have not landed: … # work preserved; run it again
+Agent 'worker' stopped before reconciliation was confirmed. … # inspect the retained worktree
 Agent 'worker' needs attention (pending_conflicts) # explicit resolution required
 ```
 
 An interactive controller stops with its child, including after an offline
 final attempt. If the child leaves changes outside the agent's accepted scope,
-the controller first waits up to 30 seconds for them to be accepted. Run `agent run` again after connectivity returns to reconcile
-the preserved work. An enabled configured runner continues retrying only while
+the controller first waits up to 30 seconds for them to be accepted.
+Final reconciliation has a 30-second budget. If the exit probe confirms that
+only inbound changes remain, it allows up to 60 seconds total to catch up.
+SIGTERM and Ctrl+C retain a single bounded pass.
+Inspect `agent status` and `agent next` when connectivity returns. Review the
+preserved edits before landing them. Avoid replaying an already completed command. An enabled configured runner continues retrying only while
 its worker/controller remains active.
 
 An active controller rechecks a conflict pause when the shared head or local
@@ -1140,6 +1167,8 @@ feanorfs agent guard <PATH>... [--for <NAME>] [--require-scope] [--hook]
 | `hibernate` | Remove regeneratable build artifacts from one dormant agent worktree without deleting its snapshots. |
 | `prune` | Hibernate every agent idle for at least `--idle-minutes` (default 30). |
 | `send` | Publish one encrypted signal tied to a snapshot; sender defaults to `FEANORFS_AGENT`, then `human`. `--about-workspace <ALIAS>` names a foreign peer workspace. |
+| `workers` | Probe live workers, inspect their available task profiles or follow a full request ID with `--request ID --wait 60`. |
+| `queue` | List shared work, submit a named task with optional paths and routing filters, or cancel your unclaimed request with `--cancel ID`. |
 | `inbox` | Read signals addressed to you (or `*` broadcasts); pass `--after` the previous cursor for new-signal deltas; a reset cursor means older signals may have been missed |
 | `notify` | Record and route a bounded WIP summary to downstream consumers (`--downstream`) or upstream providers (`--upstream`); `--about-workspace` defaults to the local workspace. |
 | `ask` | Ask one target, or every upstream/downstream peer, a bounded question; `--wait` waits up to 300 seconds for an answer. |
@@ -1217,16 +1246,72 @@ local runner. See [agent communication](agent-communication.md#local-runner-deli
 for the delivery sequence and [agent API](agent-api.md#agent-runner-cli-only-current-projection)
 for its current JSON projection.
 
-Run the controller from the configured workspace root:
+In a trusted format-v3 mirror, run `feanorfs agent runner init NAME` once per
+machine. Choose distinct names. This creates a missing agent, configures the
+installed CLI itself and starts supervision. It offers the offline `check-paths`
+task by default. Repeat init with the full desired option set to reconfigure
+an idle worker. Repeating an approval can reuse the same local Rust tools
+and Cargo cache. Explicit `CARGO_HOME` takes precedence. Pending jobs,
+attention and a different worker block replacement.
+No Python interpreter or worker script is required.
+
+- Add `--opencode` to allow paid new-file drafts through signed-in OpenCode Go
+  with DeepSeek V4.1 Flash. Enable a claim coordinator on one machine with
+  `feanorfs agent coordinate --enable`. Install rustfmt for Rust drafts.
+- To allow the remote model to **read and edit existing files**, inspect the
+  synced local copies first. Run `feanorfs agent runner init NAME --opencode --edit-path src/main.rs`
+  on each authorized worker. Repeat `--edit-path` for up to four exact files.
+  Each approval binds its path and bytes. Changed files need fresh local
+  approval. Omit the option on the next init to revoke access.
+- Use `feanorfs agent workers` to see live tasks. Any participant can request
+  `feanorfs agent queue edit "Rewrite the greeting to handle empty names" --path src/main.rs --wait 300`.
+  OpenCode works on the named files in a disposable directory. Repeat
+  `--path` for a coordinated edit. Use `code` for new files.
+  Inspect every diff with `feanorfs agent review ID` and run the printed
+  apply or reject command. Wait for sync before testing.
+- To enable offline FeanorFS tests, review the synced `source/` tree and compare
+  `feanorfs agent runner source` on both hosts. Add `--approve-common TREE_ID`
+  to init on each test host. Only that tree may run. See the
+  [two-machine walkthrough](../eval/README.md#shared-worker-pool).
+
+To configure a custom command instead, run these controls at the workspace root.
 
 ```bash
-feanorfs agent runner setup <agent> [--timeout <seconds>] -- <program> [args...]
+feanorfs agent runner setup <agent> [--timeout <seconds>] [--capability <name>] [--verify] -- <program> [args...]
 feanorfs agent runner start [--foreground]
 feanorfs agent runner stop
 feanorfs agent runner status
+feanorfs agent runner recover <request-id> [--block | --resume]
 feanorfs agent runner reset --discard-pending
 feanorfs agent runner remove --discard-pending
 ```
+
+For shared pickup add `--capability NAME` and repeat `--task NAME=DESCRIPTION`.
+For a protocol adapter, optionally repeat `--profile TASK=HARNESS:AGENT:MODEL`
+in local preference order. Only register profiles your adapter implements.
+`--checkpointed` opts a trusted adapter into explicit checkpoint recovery.
+Enforced work-intent admission remains separate from the queue.
+See the [shared queue examples](remote-offload.md#shared-queue).
+
+Repeat `--capability NAME` to advertise a runner at startup and opt it into
+encrypted discovery. From another computer in the workspace run
+`feanorfs agent workers`, then `feanorfs agent send live:NAME --kind request "check"`.
+Track the full returned ID with `feanorfs agent workers --request ID --wait 60`.
+Use `cap:NAME` to queue work even when the runner is offline. See the
+[remote offload walkthrough](remote-offload.md).
+
+For an ordinary command use `feanorfs agent runner setup ci --verify -- cargo test --locked`.
+The checker gets no invocation on stdin. The runner produces a correlated
+`result` only for a successful, unchanged selection from the requested tree.
+The default protocol mode described below still needs an explicit terminal reply.
+
+With `--verify`, repeat `--verify-path src/**` (quote globs in a shell) or
+`--verify-path Cargo.toml` to restrict the files projected into the check.
+An empty selection after filtering an explicit allowlist fails closed.
+`--verify-for 3600` allows new launches for one hour from setup (1–604800
+seconds). Expiry prevents a new launch. Stop the runner to cancel active work.
+The policy limits files supplied to a trusted command. The worker host retains
+its ordinary workspace key and OS permissions. See [threat model](threat-model.md).
 
 Before the first `setup`, the workspace must already be a configured
 format-v3 workspace with a current snapshot head, and `<agent>` must be a
@@ -1290,12 +1375,13 @@ child ran.
 ##### What the runner executes
 
 The runner reads the normal agent inbox, so an operator can still read
-broadcasts with `agent inbox`. For execution, however, it admits only a
-`request` whose recipient exactly equals the configured agent. Broadcasts,
-other message kinds, duplicate request IDs, and already-completed request IDs
-are ignored by the runner. Accepted requests run one at a time.
+broadcasts with `agent inbox`. It admits direct requests and its own winning
+queue pickups. Ordinary broadcasts, other message kinds, duplicate IDs and
+already completed request IDs are ignored. Accepted requests run one at a
+time. Task instructions and paths are input data. They never select a shell
+command or grant write access.
 
-For each accepted request, the runner refreshes the agent worktree and starts a
+In default protocol mode, the runner refreshes the agent worktree and starts a
 fresh child with the fixed configured executable and arguments. The child runs
 in that agent's worktree, inherits the normal environment plus
 `FEANORFS_AGENT`, `FEANORFS_AGENT_DIR`, and `FEANORFS_WORKSPACE_ROOT`, and
@@ -1335,8 +1421,8 @@ reasons:
 |---|---|---|
 | `cursor_reset` | The bounded inbox delta may have omitted older signals. | Inspect the agent worktree, stop the supervised runner, then reset with explicit discard. |
 | `pending_overflow` | A bounded direct-request queue could not admit the batch. | Inspect, stop, then reset with explicit discard. |
-| `ambiguous_execution` | A persisted `launching` or `running` execution was found after its worker/session stopped, so it may already have run. | Inspect, stop, then reset with explicit discard; do not relaunch it. |
-| `delivery_unknown` | The runner could not establish a correlated terminal result or blocked delivery. | Inspect, stop, then reset with explicit discard; do not retry it automatically. |
+| `ambiguous_execution` | A persisted `launching` or `running` execution was found after its worker/session stopped, so it may already have run. | Inspect the worktree and run `agent runner recover ID`. |
+| `delivery_unknown` | The runner could not establish a correlated terminal result or blocked delivery. | Reconcile the reply with `agent runner recover ID`. |
 | `preparation_failed` | Local refresh/preparation failed before the child launch. No child was started, but the pending request and cursor checkpoint remain preserved. | Repair or inspect local workspace/agent state, stop the runner, then run `reset --discard-pending` (or remove with explicit discard) if the request should be abandoned; there is no automatic replay. |
 
 Generic child failures do not automatically require attention when the runner
@@ -1344,6 +1430,13 @@ can publish and observe its generic `blocked` fallback. In contrast, only a
 persisted `launching` or `running` execution becomes
 `ambiguous_execution` after interruption; an idle worker can be restarted by
 the supervisor.
+
+`recover ID` holds the execution lease and checks for a unique terminal
+reply before acting. With no reply, repeat with `--block` to close only this
+request, or `--resume` for a locally authorized checkpoint-only continuation.
+The latter must block if no matching draft exists. An enabled supervisor
+restarts after successful recovery. A stopped runner still needs `start`.
+Never assume that a missing reply means the command did no work.
 
 `reset --discard-pending` is available only when the runner is stopped. It
 reads the current workspace head, advances the runner cursor to that head, and
@@ -1561,7 +1654,7 @@ feanorfs conflicts keep <path> --local | --cloud | --both | --file <reconciled>
 ### Reconciliation protocol (LLM harnesses)
 
 1. `feanorfs --json agent land <name>` — read `conflicts[]` with `original_file`, `local_file`, `cloud_file`, `hint`.
-2. Optional: `feanorfs agent land <name> --propose` writes `<path>.proposed` via diff3 (text only; never auto-applied).
+2. Deprecated compatibility option `feanorfs agent land <name> --propose` writes `<path>.proposed` via diff3 (text only; never auto-applied).
 3. Reconcile locally — human or agent writes a candidate file.
 4. **Verify** in a spawned agent workspace: `agent spawn verify` → copy candidate → `agent run verify -- <tests>`.
 5. Only a green run earns `feanorfs conflicts keep <path> --file <candidate>`.

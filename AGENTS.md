@@ -1,6 +1,6 @@
 # FEANORFS KNOWLEDGE BASE
 
-**Status:** pre-1.0 (v0.12.x). Format-v3 encrypted Merkle snapshots over an
+**Status:** pre-1.0 (see `Cargo.toml` for the workspace version). Format-v3 encrypted Merkle snapshots over an
 opaque hub; Rustls transport with capability-pinned private CAs, mesh and
 relay reachability; one supervisor login service; agent coordination
 (`ffmsg1` signals, `ffwork1` work intent, `ffint1` integrator assignment,
@@ -36,8 +36,8 @@ products wait on founder credentials ([TODO.md](TODO.md) F1).
 2. **Storage:** Blake3 ciphertext-addressed blobs; `feanorfs serve` keeps opaque heads/manifests in SQLite, the embedded `LocalHub` in lock-protected JSON.
 3. **E2EE:** ChaCha20-Poly1305 with a deterministic SIV-style nonce (required for CAS stability). Format ≥2 rejects non-AEAD blobs; unmigrated v1 decrypts via legacy XOR until `feanorfs migrate`, and removing that path requires approved field evidence (`doctor --migration-report`). Clients re-hash downloaded ciphertext before decrypting.
 4. **Lazy hydration:** `--lazy` writes 0-byte placeholders; `hydrate`/`cat` fetch bytes.
-5. **Agents:** `agent spawn` clones a worktree with one base snapshot ref; land commits through head CAS; conflicts persist in encrypted tree entries plus private artifacts. Agent workspaces isolate data, not processes.
-6. **Coordination:** signals are no-file-change snapshots; reducers project work intent, integrator assignment, and resolution; `agent next` derives one lifecycle with prefilled actions; `agent guard` checks writes; `cap:<capability>` routes requests.
+5. **Agents:** `agent run` creates a missing worktree or reuses an existing one. `agent spawn` remains explicit preparation. Land uses head CAS and preserves conflicts. Only confirmed completion permits ephemeral cleanup. A fixed `--verify` command checks a filtered snapshot in a private directory. Worktree isolation does not confine processes.
+6. **Coordination:** signals are no-file-change snapshots; reducers project work intent, integrator assignment, and resolution; `agent workers` discovers authorized task profiles and follows requests; `agent queue` routes shared or targeted work by conditional pickup; `agent next` derives one lifecycle with prefilled actions; `agent guard` checks writes; `cap:<capability>` routes requests.
 7. **History:** `log` walks reachable parents; `undo` appends a two-parent snapshot; complete reachability manifests drive server and local GC, each extending its ancestors' accepted closures, cut at a recorded `history-floor` where the hub already pruned older history, at the oldest snapshots past the manifest limits, and at older file versions past 1 GiB per workspace.
 8. **Lifecycle:** one supervisor job (`com.feanorfs.agent`) spawns the private hub, the shared multiplexed workspace watcher (`service watch-all`, opt-out via `FEANORFS_MULTIPLEX_WATCHER=0`), configured runners, and the tray. Workers receive only canonical paths; keys, tokens, invites, and passphrases never appear in argv, environment, logs, or discovery.
 9. **Pairing and reachability:** SPAKE2 + AEAD pairing (`fnp1` LAN, `fnp2` relay rendezvous); signed mesh candidates race ahead of mDNS; the opaque relay forwards inner TLS only.
@@ -70,7 +70,7 @@ scripts/       installers, packaging, smoke tests
 | Local state, scanning, disk accounting | [local/](agent-core/src/local/), [state/](agent-core/src/state/), [disk.rs](agent-core/src/disk.rs), [workspace_read.rs](agent-core/src/workspace_read.rs) |
 | Workspace-state identity and retirement | [workspace_state_registry/](agent-core/src/workspace_state_registry/), [workspace_layout/](agent-core/src/workspace_layout/) |
 | Agents and continuous reconciliation | [agent/](agent-core/src/agent/), [agent_live/](client/src/cli/agent_live/) |
-| Signals, fleet, and coordination | [messages.rs](agent-core/src/messages.rs), [fleet.rs](agent-core/src/fleet.rs), [work/](agent-core/src/work/), [integrator/](agent-core/src/integrator/), [resolution/](agent-core/src/resolution/), [resolution_protocol.rs](agent-core/src/resolution_protocol.rs), [coordination.rs](agent-core/src/coordination.rs) |
+| Signals, fleet, and coordination | [messages.rs](agent-core/src/messages.rs), [workers.rs](agent-core/src/workers.rs), [queue.rs](agent-core/src/queue.rs), [fleet.rs](agent-core/src/fleet.rs), [work/](agent-core/src/work/), [integrator/](agent-core/src/integrator/), [resolution/](agent-core/src/resolution/), [resolution_protocol.rs](agent-core/src/resolution_protocol.rs), [coordination.rs](agent-core/src/coordination.rs) |
 | Conflicts | [conflicts/](agent-core/src/conflicts/), [conflict_artifacts.rs](agent-core/src/conflict_artifacts.rs), [tree_reconcile.rs](agent-core/src/tree_reconcile.rs) |
 | Transport, TLS, mesh, relay | [api/](agent-core/src/api/), [mesh/](agent-core/src/mesh/), [tunnel.rs](agent-core/src/tunnel.rs), [tls.rs](server/src/tls.rs), [endpoint.rs](client/src/endpoint.rs) |
 | Lifecycle, pairing, recovery | [supervisor/](client/src/cli/supervisor/), [start.rs](client/src/cli/start.rs), [pair.rs](client/src/cli/pair.rs), [recovery.rs](client/src/recovery.rs), [server/src/recovery.rs](server/src/recovery.rs) |
@@ -102,7 +102,7 @@ scripts/       installers, packaging, smoke tests
 - **DO NOT** sync on every raw filesystem event; use adaptive debounce (120 ms quiet settle, 500 ms max burst cap).
 - **DO NOT** download bytes during a `--lazy` sync.
 - **DO NOT** add a hub endpoint when objects, manifests, and head CAS already express the operation.
-- **DO NOT** send file contents or the E2EE key to a remote LLM (`--summarize` gets paths and metadata only).
+- Never send credentials or the E2EE key to a model. Keep `--summarize` limited to paths and metadata. Remote coding may read only exact files and versions explicitly approved for that provider by the user and pinned locally via `--edit-path`. Queue requests alone confer no access.
 - **DO NOT** merge concurrent edits.
 - **DO NOT** honor `.gitignore` or grow `DEFAULT_IGNORES` into a framework denylist ([docs/sync-scope.md](docs/sync-scope.md)).
 
@@ -222,13 +222,18 @@ When the user requests a durable behavior change, record it here or in the relev
 - Relay deployment must reuse `feanorfs serve --relay`, run non-root with a read-only-capable runtime, persist protected identity outside the container layer, terminate public TLS before internal HTTP, omit capability-bearing request paths from logs, and publish SBOM/provenance without claiming that a default hosted relay exists.
 - Keep exactly one authoritative open-work list at root `TODO.md`, split by founder and AI ownership with dependencies and acceptance evidence. Remove shipped, speculative, trigger-only, or superseded tasks instead of preserving them as backlog history.
 
+- Support mixed coding harnesses across machines. Advertise only locally authorized task profiles and keep worker selection independent of the harness, agent role and model. Never silently substitute a requested model.
+- Develop FeanorFS across Mac and Fedora through the shared queue in a dedicated mirror. Allow nested source paths for any text language. Keep code generation separate from locally approved tests on reviewed snapshots. See [the worker pool](eval/README.md#shared-worker-pool).
+- Use native `agent runner init` in trusted mirrors. For existing-file edits let OpenCode use only approved files in a disposable copy. Describe the change in ordinary language and review its diff with `agent review` before applying. Setup, dispatch, review and offline worker checks must run without Python.
+- For a real coding trial use the build under test and prefer OpenCode Go with DeepSeek V4.1 Flash. Keep model usage opt-in, preserve the signed-in account and report failed runs separately. See [the source trial](eval/README.md#develop-feanorfs-with-feanorfs).
+
 ## Open Work
 
 The sole authoritative open-work list is [TODO.md](TODO.md). It separates founder-owned credentials, decisions, infrastructure, and field evidence from AI-owned implementation and verification. Shipped and speculative work does not remain in the TODO.
 
 ## Child DOX Index
 
-Direct children own durable crate or automation boundaries; subdirectories inside crates share files at the top level and do not merit separate AGENTS.md.
+Direct children own crate or automation boundaries. Follow each child's index for more specific contracts, including the agent engine and local storage.
 
 | Child | Purpose |
 | :--- | :--- |
@@ -243,4 +248,4 @@ Direct children own durable crate or automation boundaries; subdirectories insid
 | [scripts/](scripts/AGENTS.md) | Installers, native packaging, and product/release smoke tests. |
 | [test-support/](test-support/AGENTS.md) | Dev-only process-wide test profile isolation. |
 
-`eval/` (multi-agent evaluation harness; see [eval/README.md](eval/README.md)) and `fuzz/` (cargo-fuzz targets over `common/tests/fuzz/properties.rs`) are small tool directories documented by their READMEs and file headers; they carry no separate AGENTS.md.
+`eval/` (source transfer, real agents, scripted scenarios and scale, see [eval/README.md](eval/README.md)) and `fuzz/` (cargo-fuzz targets over `common/tests/fuzz/properties.rs`) are small tool directories documented by their READMEs and file headers. They carry no separate AGENTS.md.

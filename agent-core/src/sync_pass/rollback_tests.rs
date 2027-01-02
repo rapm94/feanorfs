@@ -201,3 +201,32 @@ async fn recovery_keeps_an_original_that_already_equals_the_download() {
         recover_case(hydrated, Destination::RestoredBeforeBackupUnlink).await;
     }
 }
+
+#[tokio::test]
+async fn backup_retry_retains_both_the_original_and_a_new_local_file() {
+    use crate::sync_pass::materialize::unix::backup_original_no_follow;
+    let base = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir_in(base.path()).unwrap();
+    let path = "nested/input";
+    fs::create_dir(base.path().join("nested")).await.unwrap();
+    let local = base.path().join(path);
+    fs::write(&local, b"saved original").await.unwrap();
+    let anchors = open_materialization_anchors(base.path(), stage.path())
+        .await
+        .unwrap();
+    backup_original_no_follow(&anchors, path).await.unwrap();
+    fs::write(&local, b"new work").await.unwrap();
+    assert!(backup_original_no_follow(&anchors, path).await.is_err());
+    assert!(restore_backup_no_follow(&anchors, path).await.is_err());
+    assert_eq!(fs::read(&local).await.unwrap(), b"new work");
+    assert_eq!(
+        fs::read(stage.path().join("backup").join(path))
+            .await
+            .unwrap(),
+        b"saved original"
+    );
+    fs::remove_file(&local).await.unwrap();
+    fs::remove_dir(base.path().join("nested")).await.unwrap();
+    restore_backup_no_follow(&anchors, path).await.unwrap();
+    assert_eq!(fs::read(&local).await.unwrap(), b"saved original");
+}

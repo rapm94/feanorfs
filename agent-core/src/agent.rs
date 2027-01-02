@@ -1,3 +1,4 @@
+mod candidate;
 mod check;
 pub mod continuous;
 mod diff;
@@ -22,6 +23,7 @@ use tokio::fs;
 use crate::api::ApiClient;
 use crate::local::ClientDb;
 use crate::paths::{agent_base_ref, agent_dir, agent_root, agents_dir, validate_name};
+pub use candidate::{VerificationAccess, VerificationCandidate};
 pub use check::check_agent;
 pub use continuous::{
     bounded_detail, build_status, classify_continuous_error, land_agent_continuous,
@@ -38,7 +40,7 @@ pub use runner::{
     RunnerConfig, RunnerExecutionMode, RunnerExecutionSession, RunnerInvocation, RunnerLaunch,
     RunnerOwnership, RunnerPhase, RunnerProcessMetadata, RunnerScopeMode, RunnerStatus,
     RunnerStore, RunnerWorkWait, RunnerWorkWaitKind, ScopeChangePublishState,
-    ScopeChangeRequestKey,
+    ScopeChangeRequestKey, WorkerCatalog,
 };
 #[cfg(feature = "coordination")]
 pub use scope::resolve_request_admission;
@@ -94,7 +96,15 @@ pub async fn list_agents(base: &Path) -> Result<Vec<String>> {
 
 pub async fn clean_agent(base: &Path, _db: &ClientDb, name: &str) -> Result<()> {
     validate_name(name)?;
-    let _runner_lifecycle = runner::RunnerLifecycleLock::acquire_async(base).await?;
+    let lifecycle = runner::RunnerLifecycleLock::acquire_async(base).await?;
+    let _owner = if crate::paths::agent_state_dir(base, name)?.try_exists()? {
+        Some(
+            ContinuousOwnerLock::try_acquire_locked(base, name, &lifecycle)?
+                .context("stop the active agent before cleanup")?,
+        )
+    } else {
+        None
+    };
     clean_agent_locked(base, name).await
 }
 

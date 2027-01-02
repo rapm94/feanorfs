@@ -123,6 +123,43 @@ async fn run_status(current_dir: &Path, json: bool) -> anyhow::Result<()> {
     } else {
         println!("\nMirror state: {}", result.mirror_state);
     }
+    let activity = &result.agent_activity;
+    if activity.auto_coordinate == Some(true) {
+        println!("Automatic coordination enabled on this computer while watching.");
+    }
+    for agent in &activity.agents {
+        let snapshot = agent
+            .settled_snapshot
+            .as_deref()
+            .map(|id| format!(" at {}", &id[..8]))
+            .unwrap_or_default();
+        println!(
+            "  {}  {}{}",
+            terminal_line(&agent.name),
+            agent.state,
+            snapshot
+        );
+        if matches!(
+            agent.state,
+            "interrupted" | "pending" | "blocked" | "ambiguous"
+        ) {
+            println!("    Inspect the worktree and claims with `feanorfs agent status` and `feanorfs agent next`.");
+        }
+    }
+    if let Some(runner) = &activity.runner {
+        println!(
+            "Runner {}  {:?}  {} queued",
+            terminal_line(&runner.agent),
+            runner.phase,
+            runner.pending_count
+        );
+        if runner.attention.is_some() {
+            println!("    Inspect `feanorfs agent runner status` before retrying.");
+        }
+    }
+    if activity.incomplete {
+        println!("Some agent activity is unavailable or truncated.");
+    }
     if result.offline_backlog > 0 {
         println!(
             "  {} local change(s) waiting to sync when online.",
@@ -286,7 +323,7 @@ async fn run_sync(
             );
         }
     } else {
-        let result = commands::do_sync(
+        match commands::do_sync(
             &api,
             &db,
             current_dir,
@@ -294,19 +331,26 @@ async fn run_sync(
             config.encryption_password.as_deref(),
             lazy,
         )
-        .await?;
-        if json {
-            output_json(&result)?;
-        } else {
-            println!(
-                "Sync complete. Uploaded {}, Downloaded {} (lazy: {}), Local Deletes {}, Remote Deletes {}.",
-                result.uploads,
-                result.downloads,
-                result.placeholders,
-                result.deletes_local,
-                result.deletes_remote
-            );
-            print_large_file_notice(result.large_file_count, &result.large_file_examples);
+        .await
+        {
+            Ok(result) if json => output_json(&result)?,
+            Ok(result) => {
+                println!(
+                    "Sync complete. Uploaded {}, Downloaded {} (lazy: {}), Local Deletes {}, Remote Deletes {}.",
+                    result.uploads,
+                    result.downloads,
+                    result.placeholders,
+                    result.deletes_local,
+                    result.deletes_remote
+                );
+                print_large_file_notice(result.large_file_count, &result.large_file_examples);
+            }
+            // An agent may own the lock at startup. The watcher registers
+            // before its initial pass and already waits and retries there.
+            Err(error) if !no_watch && feanorfs_agent_core::lock::is_lock_contention(&error) => {
+                tracing::debug!("Sync lock busy at startup, deferring to watcher");
+            }
+            Err(error) => return Err(error),
         }
         if !no_watch {
             watch::run_watch(

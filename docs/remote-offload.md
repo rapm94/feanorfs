@@ -25,14 +25,14 @@ Use the long `fnp2-…` capability when the host is off the LAN. `start` keeps
 the folder's workspace ID, key, refs, and history; run it from the mirror on
 both machines.
 
-## 2. Spawn one agent worktree per task
+## 2. Prepare an unattended runner
 
-Worktrees live only on the remote host, so the laptop stays a normal checkout:
+A one-off `agent run` creates a missing worktree automatically. For a configured
+runner, prepare its worktree on the remote host first.
 
 ```bash
 cd ~/work/app
 feanorfs agent spawn api-fix
-feanorfs agent spawn web-build
 feanorfs agent status
 ```
 
@@ -45,8 +45,9 @@ copying gigabytes. Set `FEANORFS_NO_SEED_CACHES=1` to disable it.
 
 ## 3. Announce the host capability
 
-Capabilities are how the laptop routes work by role instead of hostname. The
-announcement replaces the sender's complete set:
+For a persistent worker, skip the manual announcement and configure
+`--capability` in step 4. For interactive work the following command
+replaces the sender's complete set.
 
 ```bash
 feanorfs agent capabilities --for api-fix --set rust-build --set linux
@@ -61,16 +62,22 @@ several advertise it.
 Interactive, for a one-off command:
 
 ```bash
-feanorfs agent run api-fix --capability rust-build -- cargo test
+feanorfs agent run api-fix --verify -- cargo test --locked
 ```
 
 Or configure the unattended runner once, then start it under the supervisor:
 
 ```bash
-feanorfs agent runner setup api-fix -- cargo test
+feanorfs agent runner setup api-fix --capability rust-build --capability linux --task "check=Run the locked test suite" --verify -- cargo test --locked
 feanorfs agent runner start
 feanorfs agent runner status
 ```
+
+`--verify` runs the locally configured command on selected inputs from the
+requested snapshot. It ignores the request text and reports only a generic
+correlated result or block. Without this flag the command is a protocol
+adapter that must read a request on stdin and send its own reply.
+Use a trusted host and command. A project build can execute code as the host user.
 
 The runner stays disabled until `setup` is followed by `start`; `start`
 registers it with the workspace supervisor. `agent run` and an enabled runner
@@ -92,15 +99,84 @@ for fully isolated agent builds.
 ## 5. Send work from the laptop
 
 ```bash
-feanorfs agent send cap:rust-build --kind request \
-  "Run cargo test --locked and report the failing test names"
-feanorfs agent inbox --for human
-feanorfs agent next --for human
+feanorfs agent workers
+feanorfs agent send live:rust-build --kind request "Check this snapshot"
+feanorfs agent workers --request <full-request-id> --wait 120
 ```
 
+Discovery, dispatch, status and results travel through FeanorFS. The
+requester needs no SSH session. `live:` requires one idle response within
+three seconds. For delivery after a restart or reconnection, send to
+`cap:rust-build` or the explicit name instead. Choose one delivery strategy
+per task. When a wait expires, follow the original ID again. A request
+interrupted during execution can require inspection on the worker.
+
 The request is an encrypted `ffmsg1` signal tied to the current snapshot. It
-wakes the runner; nothing is applied to your files until the agent's edits are
-landed and the shared view advances.
+wakes the enabled runner. Build products from a verification check are discarded.
+Inspect the correlated reply and its full `about_snapshot` before using it.
+
+### Shared queue
+
+In the shared folder, discover the tasks that each operator enabled. Use one
+submission per job. These commands illustrate independent requests.
+
+```bash
+feanorfs agent workers
+feanorfs agent queue check --wait 120
+feanorfs agent queue check --require linux
+feanorfs agent queue check --to api-fix
+feanorfs agent queue
+feanorfs agent queue --cancel <waiting-request-id>
+```
+
+Workers compete for eligible tasks through the encrypted workspace head.
+The first successful conditional pickup owns that request. A named target
+can be offline. Until pickup the original sender can cancel. After pickup
+inspect the original ID, even if a machine disappears. Check the worker's
+local `agent runner status` for [recovery](usage.md#agent-runner).
+
+For native drafts, run `feanorfs agent runner init NAME --opencode` locally
+on each authorized worker, then follow the [native review workflow](usage.md#agent-runner).
+For existing files, explicitly authorize sharing each reviewed version with the
+remote model by adding `--edit-path FILE` to init. Use `agent queue edit` to
+request changes in a private copy and `agent queue code` to draft new files.
+Inspect the completed result with `feanorfs agent review ID` before applying.
+
+For other profiles, the operator can configure a trusted adapter that
+understands the [runner invocation](agent-api.md#child-invocation-and-terminal-reply).
+This example assumes the adapter supports both profiles and is already
+installed outside the mirror. Register only the profiles authorized here.
+
+```bash
+feanorfs agent runner setup api-fix --capability linux \
+  --task "code=Implement a change in the requested files" \
+  --profile code=opencode:default:opencode-go/deepseek-v4.1-flash \
+  --profile code=codex:default:codex-model-id \
+  -- /absolute/path/to/trusted-adapter
+feanorfs agent runner start
+```
+
+Replace `codex-model-id` with a supported local model ID. A Claude Code host
+could offer `--profile code=claude-code:default:sonnet` alone. Other computers
+do not need that harness. An installed executable or a signed-in account alone
+never advertises a profile.
+
+```bash
+feanorfs agent queue code "Write a Rust path parser" --path src/parser.rs --harness codex --wait 120
+feanorfs agent queue code "Write a Rust range helper" --path src/ranges.rs --coding-agent default --model opencode-go/deepseek-v4.1-flash
+```
+
+`--to` selects the worker. `--coding-agent` selects the role inside the harness.
+`--model` (alias `--llm`) is an exact ID. All supplied filters must match the
+same profile. Without filters, the winning worker uses its first local profile.
+No match leaves the request queued. FeanorFS never installs a missing tool,
+substitutes a different model after failure, or transports provider credentials.
+Use a trusted workspace. The adapter controls access to files, tools and paid
+accounts. For the [Mac and Fedora trial](../eval/README.md#shared-worker-pool),
+one native CLI command configures and starts each worker. Queue Rust
+drafts with `--require rustfmt`. Review the changes before authorizing
+`test-common` on either machine. A draft result alone says nothing about
+whether Cargo passed.
 
 ## 6. Observe and resolve
 

@@ -157,12 +157,13 @@ pub(super) async fn call_tool(
         "work_done" => {
             let input: feanorfs_common::DoneInput = parse_params(tool, params)?;
             let agent = agent_identity(input.agent.as_deref());
-            let result = feanorfs_client::finish_work(
+            let result = feanorfs_agent_core::finish_work_at(
                 &ctx,
                 &agent,
                 input.summary.as_deref(),
                 input.verification_status,
                 feanorfs_client::bounded_wait(input.wait_seconds),
+                input.inspected_snapshot.as_deref(),
             )
             .await?;
             Ok(serde_json::to_value(result)?)
@@ -174,6 +175,27 @@ pub(super) async fn call_tool(
                 feanorfs_client::guard_paths(&ctx, &agent, &input.paths, input.require_scope)
                     .await?;
             Ok(serde_json::to_value(result)?)
+        }
+        "agent_review" => {
+            let input: feanorfs_agent_core::review::ReviewInput = parse_params(tool, params)?;
+            anyhow::ensure!(
+                input.apply.is_none() && input.reject.is_none(),
+                "review decisions require the local CLI"
+            );
+            let mut report = feanorfs_agent_core::review::review(&ctx, input).await?;
+            // Workspace content and local approval stay out of the model context.
+            report.diffs.clear();
+            Ok(serde_json::to_value(report)?)
+        }
+        "agent_queue" => {
+            let input = parse_params(tool, params)?;
+            let report = feanorfs_agent_core::queue::queue(&ctx, input).await?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "agent_workers" => {
+            let input = parse_params(tool, params)?;
+            let report = feanorfs_agent_core::workers::workers(&ctx, input).await?;
+            Ok(serde_json::to_value(report)?)
         }
         "agent_capabilities" => {
             let input: feanorfs_common::CapabilitiesInput = parse_params(tool, params)?;
@@ -644,6 +666,7 @@ async fn build_mcp_human_answer(
 }
 pub(super) fn compact_sync_status(status: StatusResult) -> Value {
     json!({
+        "agent_activity": status.agent_activity,
         "mirror_state": status.mirror_state,
         "reported_at_ms": status.reported_at_ms,
         "continuous": status.continuous,

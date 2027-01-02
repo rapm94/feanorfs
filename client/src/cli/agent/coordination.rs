@@ -42,11 +42,13 @@ pub(super) async fn claim(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn done(
     current_dir: &Path,
     for_agent: Option<String>,
     summary: Option<String>,
     verification: Option<String>,
+    inspected: Option<String>,
     timeout: u64,
     hook: bool,
     json: bool,
@@ -63,6 +65,7 @@ pub(super) async fn done(
             agent: for_agent,
             summary,
             verification,
+            inspected,
             wait: feanorfs_client::bounded_wait(Some(timeout)),
             hook,
         },

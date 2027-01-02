@@ -38,7 +38,6 @@ anyhow = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-mdns-sd = { workspace = true }
 constant_time_eq = { workspace = true }
 tokio-util = { workspace = true }
 if-addrs = { workspace = true }
@@ -54,8 +53,15 @@ atomic-write-file = "0.3"
 fs2 = "0.4"
 hyper-util = { workspace = true }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mdns-sd = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 dns-sd-native = { workspace = true }
+
+# Shared address-selection tests still construct portable service records.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mdns-sd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

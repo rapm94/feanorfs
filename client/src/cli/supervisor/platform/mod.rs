@@ -233,7 +233,7 @@ pub(super) fn terminate_verified_runner_group(
     false
 }
 
-pub(super) fn cleanup_residual_runner_group(workspace: &Path) -> anyhow::Result<()> {
+pub(crate) fn cleanup_residual_runner_group(workspace: &Path) -> anyhow::Result<()> {
     let Some(metadata) = feanorfs_agent_core::runner_process_metadata(workspace)? else {
         return Ok(());
     };

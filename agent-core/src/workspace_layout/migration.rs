@@ -374,6 +374,11 @@ pub(super) fn migrate_agent_layouts(state: &Path) -> Result<()> {
             continue;
         }
         let staging = root.join("worktree.migrating");
+        // Missing worktree alone is not evidence of a legacy checkout.
+        // Leave partial modern state intact, including a removed worktree.
+        if !root.join(LEGACY_STATE_DIR).join("base-snapshot").is_file() && !staging.is_dir() {
+            continue;
+        }
         private_dir(&staging)?;
         let children = fs::read_dir(&root)?
             .filter_map(std::result::Result::ok)
@@ -445,18 +450,48 @@ pub(super) struct MigrationLock {
 
 impl MigrationLock {
     fn acquire(path: &Path) -> Result<Self> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        Self::acquire_with_timeout(path, Duration::from_secs(10))
+    }
+
+    fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<Self> {
+        let deadline = std::time::Instant::now() + timeout;
         loop {
-            match crate::lock::try_acquire_lock_file(path, "workspace state migration") {
+            match crate::lock::try_acquire_persistent_lock(path, "workspace state migration") {
                 Ok(file) => return Ok(Self { _file: file }),
                 Err(error) if crate::lock::is_lock_contention(&error) => {
                     if std::time::Instant::now() >= deadline {
-                        bail!("workspace state migration is already running");
+                        // Retain the typed cause. A busy peer is retryable,
+                        // even after the initial bounded wait expires.
+                        return Err(error).context("workspace state migration is already running");
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_timeout_remains_retryable_contention() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("migration.lock");
+        fs::write(&path, "existing diagnostic").unwrap();
+        let owner = MigrationLock::acquire(&path).unwrap();
+        let error = MigrationLock::acquire_with_timeout(&path, Duration::ZERO)
+            .err()
+            .expect("migration lock must remain exclusive");
+        assert!(crate::lock::is_lock_contention(&error));
+        assert!(matches!(
+            crate::agent::classify_continuous_error(&error),
+            crate::agent::ContinuousErrorClass::Retryable
+        ));
+        drop(owner);
+        MigrationLock::acquire_with_timeout(&path, Duration::ZERO).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "existing diagnostic");
     }
 }

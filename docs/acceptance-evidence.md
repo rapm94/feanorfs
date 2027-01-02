@@ -1,9 +1,206 @@
-# Acceptance Evidence Matrix (AI-2 / AI-5 / AI-6)
+# Acceptance evidence
 
-Generated 2026-08-21 against commit lineage after `4454333`. Secret-free.
-Companion script: `scripts/acceptance-matrix.sh` prints current local-cell
-status. The maintainer marks TODO.md boxes only after executing the listed
-procedure in the required environment.
+[TODO.md](../TODO.md) owns outstanding work. Each record applies to its
+stated build and environment. Older rows are historical, including scripts
+and counts from the original 2026-08-21 matrix.
+
+## Isolated OpenCode edits, 2027-01-02
+
+The Mac ran OpenCode v2.6.6 and Fedora ran v1.19.6, both with
+`opencode-go/deepseek-v4.1-flash` via the native FeanorFS queue. Local
+operators pinned only `portable_unicode.rs` and `worker_discovery.rs` under
+`source/common/tests/`. Each job staged just its requested file.
+
+- The Mac split one combined test into separate path and Unicode tests.
+  Fedora changed two regions of the existing whitespace test. Neither
+  request provided line numbers. Both mirrors retained the original bytes
+  until each diff was reviewed and applied.
+- The first Fedora run was stopped and reported blocked after repeated
+  tool denials. A loopback fixture reproduced the v1 volume-relative path
+  spelling and verified that an outside read stayed denied. A fresh Fedora
+  request completed after the fix.
+- MCP returned metadata only and refused an apply request. After acceptance
+  a request against changed bytes was blocked before inference using the
+  previous local grant.
+
+## Native worker review, 2027-01-02
+
+The Mac and x86-64 Fedora used supervised native workers in a dedicated
+format-v3 workspace. The Mac hosted the TLS hub over Tailscale. Local setup
+used an administrative connection. Jobs ran through the FeanorFS queue.
+
+- Four OpenCode Go requests used `opencode-go/deepseek-v4.1-flash`.
+  The Mac drafted invalid-request-ID coverage and Fedora drafted profile
+  length coverage. Review applied both existing-file edits. The Mac also
+  proposed a line replacement in a disposable file. A concurrent change
+  prevented application and survived rejection. Wrong digest and repeated
+  approval attempts failed.
+- Fedora drafted a new Rust path test. Its first approval exposed an
+  incorrect missing-file check. After the fix the same draft applied without
+  another model call.
+- Six open path checks split five to Fedora and one to the Mac. Named and
+  capability-targeted requests reached the intended hosts. All eight jobs
+  produced exactly one pickup and one terminal. An unmatched task cancelled
+  before pickup.
+- The 596-file reviewed copy matched by path, bytes and executable intent.
+  Offline `feanorfs-common` tests passed on both hosts, 235 tests apiece,
+  on tree `6abfb254bfa609f382f2cecc2eb8d85f352122bc6c9e1b84574ada801d6a48e9`.
+
+These runs measured two hosts on the same LAN. They did not exercise a
+reboot or an interruption during paid inference.
+
+## Persistent Fedora worker, 2027-01-01
+
+Two development builds from this checkout ran on macOS and x86-64 Fedora.
+The Mac hosted a dedicated TLS hub on its Tailscale address. Both machines
+were on the same LAN. SSH was used for installation, inspection and fault
+injection. All discovery, requests, progress, file transfers and replies in
+the [persistent worker trial](../eval/README.md#shared-worker-pool)
+used FeanorFS directly. Both CLI and MCP requested work.
+
+- The Mac recorded 14 requests, each with a single matching terminal.
+  Eleven returned results. Two unknown tasks and one deliberately incorrect
+  path expectation returned blocks. No conflicts or pending requests remained.
+- Two OpenCode Go runs used `opencode-go/deepseek-v4.1-flash` on Fedora
+  with fixed synthetic prompts. Each produced ten Rust path assertions and
+  completed one claim. Both computers checked all twenty assertions against
+  the Rust path predicate. The repeatable run also compared input and output
+  SHA-256 digests and took 16.47 seconds for the model job including the
+  idle probe.
+- A paused runner did not answer discovery. Live dispatch refused it.
+  A capability request queued while it was paused completed once after
+  the process was killed and the supervisor restarted it. The idle worker
+  also recovered from a separate 25-second hub outage.
+- An early discovery probe immediately after a file sync missed its deadline.
+  Refresh had acknowledged a head without notifying the runner. After the
+  fix all five immediate sync-and-dispatch attempts checked the updated
+  data (five through nine cases) in 4.76–6.39 seconds each.
+
+The trial did not cover a reboot, WAN latency, a crash during paid model
+execution, or multiple physical workers contending for the same capability.
+Uncertain execution still needs operator inspection.
+
+## Fedora messaging and coding trial
+
+On 2027-01-01 a Mac and a separate x86-64 Fedora computer on the same LAN
+ran the [two-host exercise](../eval/README.md#two-host-messaging) with
+development builds from this checkout. The Mac hosted a temporary native
+TLS hub. Direct Tailscale transport took 5.27 seconds and the SSH reverse
+forward took 3.76 seconds in one run each. Both runs verified two checksum
+results and four cursor checks with no conflicts. The second request used
+the advertised capability after an edit and a deletion. This does not
+measure WAN or relay performance.
+
+The local two-profile rehearsal took 162.3 seconds with the earlier build
+and 4.8 seconds after probing the pinned numeric HTTPS address before mDNS.
+The regression test separately reproduces the delay on an unadvertised
+TLS listener.
+
+## Developing FeanorFS through FeanorFS — local macOS, 2027-01-01
+
+The source restore at `d4fdfccf` included 86 modified files and three new
+source files. Two initially empty profiles received all 580 files through
+a loopback hub, with identical bytes and executable intent for 25 executable
+files. Two Codex coding agents ported work-scope overlap and three-way conflict
+classification in separate worktrees. A third worktree integrated the planner
+and evaluation changes. The trial used a debug build of the uncommitted
+Rust engine, followed by a fresh release-profile build of the same engine.
+
+The [source trial](../eval/README.md#develop-feanorfs-with-feanorfs) used
+OpenCode 2.6.6 and OpenCode Go DeepSeek V4.1 Flash on one Apple Silicon Mac.
+The installed build ran two agents on separate profiles with 592 source
+files. Each completed one accepted claim. During editing, one agent's
+syntax error surfaced in the other agent's test run. Both subsequently
+passed. The two expected files converged with zero additional changes,
+conflicts or missing expectations. The fixed checker verified the settled
+snapshot `a93465155a571fb526047b52f0518b7a59e33b501065eb0de59cf002b2120cc0`.
+Elapsed time was 91.11 seconds, including 7.971 seconds for setup. OpenCode
+reported 595,808 tokens including cache traffic. No price was established.
+
+Earlier attempts with a separate OpenCode database failed authentication.
+The normal account worked. One run landed both files but failed the output
+checks because of a shortened test name and a whitespace-sensitive assertion
+check. The corrected trial requires both named tests to execute and counts
+confirmed claims. A separate release-build run passed in 51.711 seconds.
+These runs demonstrate local integration. Independent host behavior and
+long-term productivity remain unmeasured.
+
+## Autonomous development and recovery — local macOS, 2027-01-01
+
+These checks used a development build from the 0.13.1 workspace, a loopback
+hub and isolated test profiles. Each scripted machine has its own checkout,
+profile and watcher on the same host. No provider credentials or paid models
+were used.
+
+| Check | Evidence | Limit |
+|---|---|---|
+| Completion and status | `coordination_cli` exercises first run, reuse, partial state, nonzero child exits, pinned completion, stale reports and watcher consent. `agent_runner` covers ordinary commands, modified inputs, expiry and moving heads. | A passing fixed check covers the selected inputs and the program the operator configured. It does not isolate a process from its host. |
+| Preservation and recovery (AI-10) | The macOS rollback tests cover replaced destinations, retained backups and interrupted restores. All 47 `negotiation` tests passed, including edits before and after the rekey CAS, fresh-client decryption and retention of an older journal without a source binding. Snapshot tests exercise a competing writer. | Deterministic interruption points do not establish power-loss safety, every possible interleaving, Linux directory durability or Windows behavior. No independent review of these changes was performed. |
+| Scripted evaluation | All 17 FeanorFS scenarios converged, with zero missing expectations, conflicts or failed agents. Sixteen passed acceptance. `semantic-units` correctly failed and earned zero credit. In the Git worktree comparison, nine scenarios passed unassisted. Six merges were aborted and eight expected strings were missing from the integrated results. | Aborted branches are recoverable. A missing string in the integration result does not demonstrate irreversible data loss. |
+| Outstanding platform checks | Installed supervisor restarts, native dialog generation changes, Windows descendant cleanup and dropped uploads require the corresponding operating systems and installers. | No signed release, mixed-version field pair, physical LAN latency, cross-NAT reliability or long unattended soak is certified by these tests. |
+
+The final single-job run recorded 16 verified FeanorFS tasks in 86.708
+summed wall seconds, including setup and the intentionally unsuccessful task.
+That works out to 664.30 scripted tasks per hour for this fixture mix.
+Real model productivity remains unmeasured. The rename case
+also passed four consecutive repeats after a guard-wait regression was fixed.
+A successful guard can have waited for a peer, so the script now re-reads
+the dependency before choosing which call to write.
+
+The 32-agent workload exposed several failures during development. One
+run converged with every expected edit but three pending workers. Another
+received an HTTP 500 before one worker could edit. Its cause was unconfirmed.
+A later run had five failed workers during migration lock contention and
+manifest saturation. These runs earned zero credit. Separate regressions
+exercise an actual SQLite writer lock, a permanent SQL error, ordered
+publication, and a migration timeout that must remain retryable.
+
+Another 32-worker run converged with every file but timed out waiting for
+one worker to finish after an upload error. The isolated regression
+`failed_refresh_upload_cannot_turn_peer_files_into_local_edits` failed before
+the repair and passed afterward. It rejects the snapshot upload, checks
+that no peer bytes reached the agent prematurely, retries the refresh and
+checks that the only remaining local change is the agent's own edit.
+
+The full workspace run reported 1,849 passed, 19 ignored and zero failed.
+After the last refresh ordering change, 87 tests passed and four were
+ignored across `continuous_agents`, `coordination_cli`,
+`download_materialization` and `negotiation`. The 107 server tests and six
+Python evaluator tests passed separately. These counts overlap.
+
+### Disjoint work on one loopback hub
+
+The host ran arm64 macOS 27.2.1. The debug build used Rust 1.100.1
+and two Tokio workers per process. Each row represents one successful scenario with a separate
+watcher and profile for each agent. The 2–16 rows preceded the final refresh
+repair. The 32-agent rerun followed it. In all five rows every mirror
+converged, the exact output test passed, and the counts for missing edits,
+human interventions, failed workers and unresolved conflicts were zero.
+
+| Agents | End to end (s) | Final sync passes (s) |
+|---:|---:|---:|
+| 2 | 4.198 | 0.224 |
+| 4 | 7.785 | 0.357 |
+| 8 | 19.180 | 1.060 |
+| 16 | 46.283 | 1.527 |
+| 32 | 149.825 | 3.112 |
+
+End-to-end time includes setup and verification. The final sync column times
+two explicit passes over every mirror after stopping the watchers. It cannot
+establish live LAN latency or a percentile. The 32-agent result is a single
+successful rerun after the failures above. Sustained reliability is unmeasured.
+
+To reproduce the local checks, use a locked debug build and the commands below.
+
+```bash
+cargo test --workspace --all-features --locked
+cargo build --locked --bin feanorfs
+python3 -m unittest discover -s eval -p 'test_*.py'
+python3 eval/check_scenarios.py
+TOKIO_WORKER_THREADS=2 FEANORFS_EVAL_STEP_TIMEOUT=300 python3 eval/run.py eval/scenarios --jobs 1 --timeout 150
+FEANORFS_EVAL_STEP_TIMEOUT=300 python3 eval/scale.py --timeout 420
+FEANORFS_EVAL_STEP_TIMEOUT=300 python3 eval/scale.py --agents 32 --timeout 420
+```
 
 ## AI-5 — portable workspace-state identity and retirement on CI
 

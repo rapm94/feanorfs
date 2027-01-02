@@ -53,6 +53,7 @@ which = { workspace = true }
 rpassword = { workspace = true }
 unicode-normalization = { workspace = true }
 diffy = { workspace = true }
+tempfile = { workspace = true }
 libc = "0.2"
 fs2 = "0.4"
 atomic-write-file = "0.3"
@@ -87,7 +88,6 @@ windows-sys = { version = "0.61", default-features = false, features = [
 [dev-dependencies]
 feanorfs-test-support = { workspace = true }
 feanorfs-server = { workspace = true }
-tempfile = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

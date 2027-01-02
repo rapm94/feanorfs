@@ -50,9 +50,11 @@ pub struct TestServer {
     _handle: tokio::task::JoinHandle<()>,
 }
 
-/// How many of the next head swaps misbehave. Refusals are used up first.
+/// Deterministic publication faults for a single isolated hub.
 #[derive(Default)]
 pub struct SwapFaults {
+    /// Reject the next object uploads before any write.
+    pub reject_uploads: std::sync::atomic::AtomicUsize,
     /// Not applied, and answered as a lost head race.
     pub refuse: std::sync::atomic::AtomicUsize,
     /// Applied, but answered with 503, so the client cannot know.
@@ -75,6 +77,12 @@ async fn inject_swap_faults(
             .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
             .is_ok()
     };
+    if request.method() == Method::POST
+        && request.uri().path() == "/api/upload"
+        && take(&faults.reject_uploads)
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if request.method() != Method::PUT || request.uri().path() != "/api/head" {
         return next.run(request).await;
     }

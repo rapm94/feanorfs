@@ -12,7 +12,7 @@ pub use contract::{
     RunnerAdmission, RunnerAttention, RunnerConfig, RunnerExecutionMode, RunnerInvocation,
     RunnerLaunch, RunnerOwnership, RunnerPhase, RunnerProcessMetadata, RunnerScopeMode,
     RunnerStatus, RunnerWorkWait, RunnerWorkWaitKind, ScopeChangePublishState,
-    ScopeChangeRequestKey,
+    ScopeChangeRequestKey, WorkerCatalog,
 };
 #[cfg(test)]
 use ownership::RunnerLifetimeLock;

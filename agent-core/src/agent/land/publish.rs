@@ -70,7 +70,8 @@ pub(super) async fn publish_land(
     let agent_config = crate::local::load_config(input.ctx.base)?;
     let mut committed_snapshot = None;
     let agent_read_root = crate::workspace_read::WorkspaceReadRoot::open(input.agent_path)?;
-    for _ in 0..8 {
+    const MAX_ATTEMPTS: u32 = 8;
+    for attempt in 0..MAX_ATTEMPTS {
         let landed = diff.our_changes.iter().map(|change| (&change.path, change));
         let contested = diff.conflicts.iter().filter_map(|(conflict, _)| {
             let ours = conflict.ours.as_ref()?;
@@ -171,7 +172,15 @@ pub(super) async fn publish_land(
                 committed_snapshot = Some(candidate);
                 break;
             }
+            SwapHeadResult::Conflict(Some(_)) if attempt + 1 == MAX_ATTEMPTS => break,
             SwapHeadResult::Conflict(Some(_)) => {
+                // A cohort of agents publishing at once would otherwise
+                // repeatedly rebuild against the very same losing parent.
+                let stagger = blake3::hash(candidate.as_bytes()).as_bytes()[0] as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    1 + stagger * (32_u64 << attempt) / 256,
+                ))
+                .await;
                 diff = filter_diff_by_scope(
                     compute_agent_diff(input.ctx, input.name).await?,
                     input.scope,

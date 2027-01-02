@@ -1856,6 +1856,48 @@ async fn concurrent_submit_revoke_apply_single_winner() {
     assert!(ctx.db.get_conflict_record(PATH).await.unwrap().is_some());
 }
 
+#[tokio::test]
+async fn lost_swap_response_retains_journal_until_confirmed() {
+    let h = setup().await;
+    let ctx = h.ctx();
+    let (head, job) = prepared_job(&ctx, PATH).await;
+    let state = ctx.state_dir().unwrap();
+    write_candidate(&job, &state, CANDIDATE);
+    submit_resolution_result(&ctx, &job.job_id, result_for(&job, CANDIDATE))
+        .await
+        .unwrap();
+    let history = ctx.db.list_conflict_resolutions().await.unwrap().len();
+    inject_publish_crash(TestPublishCrashPoint::LostResponse);
+    let error = apply_resolution_job(&ctx, &job.job_id).await.unwrap_err();
+    clear_publish_crash();
+    assert!(error.to_string().contains("simulated lost response"));
+    let committed = head_of(&ctx).await;
+    assert_ne!(committed, head);
+    let store = ResolutionStore::open(ctx.base).unwrap();
+    assert_eq!(
+        store.load_job(&job.job_id).unwrap().assignment_state,
+        ResolutionAssignmentState::PublicationUncertain
+    );
+    let journal = job_dir(ctx.base, &job.job_id)
+        .unwrap()
+        .join(PUBLICATION_PENDING_JOURNAL_FILE);
+    assert!(journal.is_file());
+    assert!(ctx.db.get_conflict_record(PATH).await.unwrap().is_some());
+    assert_eq!(recover_uncertain_publications(&ctx).await.unwrap(), 1);
+    assert_eq!(recover_uncertain_publications(&ctx).await.unwrap(), 0);
+    assert_eq!(head_of(&ctx).await, committed);
+    assert_eq!(
+        store.load_job(&job.job_id).unwrap().assignment_state,
+        ResolutionAssignmentState::Completed
+    );
+    assert!(!journal.exists());
+    assert!(ctx.db.get_conflict_record(PATH).await.unwrap().is_none());
+    assert_eq!(
+        ctx.db.list_conflict_resolutions().await.unwrap().len(),
+        history + 1
+    );
+}
+
 /// A simulated post-CAS crash at EVERY bookkeeping boundary converges to
 /// Completed on the next load, with the conflict resolved exactly once.
 #[tokio::test]

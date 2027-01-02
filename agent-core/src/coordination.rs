@@ -116,6 +116,10 @@ impl Builder<'_> {
 /// Derives the unified lifecycle and next actions for `inputs.agent`.
 #[must_use]
 pub fn derive_coordination(inputs: CoordinationInputs) -> CoordinationStatus {
+    derive_with_queue(inputs, &[])
+}
+
+fn derive_with_queue(inputs: CoordinationInputs, messages: &[AgentMessage]) -> CoordinationStatus {
     let mut b = Builder {
         agent: &inputs.agent,
         settled: inputs.settled_snapshot.as_deref(),
@@ -158,6 +162,41 @@ pub fn derive_coordination(inputs: CoordinationInputs) -> CoordinationStatus {
         .filter(|dispatch| !offered.contains(dispatch.assignment_id.as_str()))
     {
         derive_dispatch(&mut b, dispatch);
+    }
+
+    // Keep active queue requests visible alongside work claims. A passive
+    // wait is not an edit or a decision and must not wake blocking next().
+    for request in messages {
+        let Some(spec) = crate::queue::offer(request) else {
+            continue;
+        };
+        let job = crate::workers::job(request, messages);
+        if request.from != inputs.agent
+            && job.agent != inputs.agent
+            && spec.target.as_ref() != Some(&inputs.agent)
+        {
+            continue;
+        }
+        use crate::workers::JobState;
+        let (stage, detail) = match job.state {
+            JobState::Queued => (LifecycleStage::Proposed, "queued"),
+            JobState::Picked => (LifecycleStage::Assigned, "picked up"),
+            JobState::Acknowledged => (LifecycleStage::Accepted, "acknowledged"),
+            JobState::Ambiguous => (LifecycleStage::AwaitingHuman, "ambiguous, inspect replies"),
+            _ => continue,
+        };
+        let owner = if job.agent == "*" {
+            spec.target.as_deref()
+        } else {
+            Some(job.agent.as_str())
+        };
+        b.item(
+            LifecycleKind::Task,
+            &job.request,
+            stage,
+            owner,
+            &format!("{} {detail}. Check feanorfs agent queue", spec.task),
+        );
     }
 
     let Builder {
@@ -874,19 +913,22 @@ pub async fn coordination_status(ctx: &SyncCtx<'_>, agent: &str) -> Result<Coord
         .flatten()
         .filter(|live| live.phase == feanorfs_common::ContinuousPhase::Idle && !live.pending_local)
         .and_then(|live| live.settled_snapshot);
-    Ok(derive_coordination(CoordinationInputs {
-        agent: agent.to_string(),
-        work,
-        dispatch,
-        offers,
-        jobs,
-        protocol,
-        conflicts,
-        roster,
-        settled_snapshot,
-        warnings,
-        incomplete,
-    }))
+    Ok(derive_with_queue(
+        CoordinationInputs {
+            agent: agent.to_string(),
+            work,
+            dispatch,
+            offers,
+            jobs,
+            protocol,
+            conflicts,
+            roster,
+            settled_snapshot,
+            warnings,
+            incomplete,
+        },
+        &messages,
+    ))
 }
 
 /// Upper bound for one blocking wait.

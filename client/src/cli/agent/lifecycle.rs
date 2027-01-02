@@ -148,6 +148,8 @@ pub(super) async fn agent_run(
     name: String,
     capabilities: Vec<String>,
     ephemeral: bool,
+    child_exit: bool,
+    verify: bool,
     jail: bool,
     readonly: bool,
     command: Vec<String>,
@@ -157,9 +159,6 @@ pub(super) async fn agent_run(
         anyhow::bail!("`agent run` requires a command after `--`");
     }
     feanorfs_client::agent::validate_name(&name)?;
-    if !capabilities.is_empty() {
-        crate::cli::coordination::announce_quietly(current_dir, &name, capabilities).await?;
-    }
     let workspace_root = current_dir.canonicalize().map_err(|error| {
         anyhow::anyhow!(
             "Could not resolve shared workspace root '{}': {error}",
@@ -172,11 +171,30 @@ pub(super) async fn agent_run(
             workspace_root.display()
         );
     }
-    let agent_path = feanorfs_client::agent::agent_dir(current_dir, &name)?;
-    if !agent_path.exists() {
-        anyhow::bail!(
-            "Agent workspace '{name}' not found. Run `feanorfs agent spawn {name}` first."
-        );
+    let root = feanorfs_agent_core::paths::agent_root(&workspace_root, &name)?;
+    match std::fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (config, db, api) = crate::open_workspace(&workspace_root).await?;
+            spawn_agent(
+                &workspace_root,
+                &db,
+                &api,
+                &config.workspace_id,
+                &name,
+                config.encryption_password.as_deref(),
+                false,
+                false,
+            )
+            .await?;
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            feanorfs_agent_core::verify_agent_worktree(&workspace_root, &name)?;
+        }
+        Ok(_) => anyhow::bail!("agent root must be a real directory"),
+        Err(err) => return Err(err.into()),
+    }
+    if !capabilities.is_empty() {
+        crate::cli::coordination::announce_quietly(current_dir, &name, capabilities).await?;
     }
     let jail_mode = if readonly {
         crate::cli::agent_live::AgentJailMode::ReadOnly
@@ -185,32 +203,45 @@ pub(super) async fn agent_run(
     } else {
         crate::cli::agent_live::AgentJailMode::None
     };
-    let outcome = crate::cli::agent_live::run_agent_interactive_with_run_options(
+    let report = crate::cli::agent_live::run_agent_interactive_with_run_options(
         current_dir,
         &name,
         &command,
         crate::cli::agent_live::InteractiveRunOptions {
             ephemeral,
+            verify,
+            json,
             jail: jail_mode,
         },
     )
     .await?;
     if json {
-        super::output_json(&outcome)?;
+        super::output_json(&report)?;
     } else {
-        eprintln!("{}", render_live_outcome(&name, &outcome));
-    }
-    if outcome.child_exit == Some(0)
-        && outcome.settled
-        && !outcome.offline
-        && outcome.attention.is_none()
-    {
-        crate::cli::coordination::finish_quietly(current_dir, &name).await;
-    }
-    if let Some(code) = outcome.child_exit {
-        if code != 0 {
-            std::process::exit(code);
+        eprintln!("{}", render_live_outcome(&name, &report.reconciliation));
+        if report.completed_claims > 0 {
+            eprintln!(
+                "Completed {} claimed task(s) for '{name}'.",
+                report.completed_claims
+            );
         }
+        match report.outcome {
+            feanorfs_common::AgentRunOutcome::Failed =>
+                eprintln!("The command failed. Its worktree was retained and no claims were automatically completed."),
+            feanorfs_common::AgentRunOutcome::Verified =>
+                eprintln!("Verified the snapshot with the configured check (credential paths excluded)."),
+            feanorfs_common::AgentRunOutcome::Blocked if verify && report.reconciliation.attention.is_none() =>
+                eprintln!("Verification blocked. The candidate changed or its inputs could not be confirmed."),
+            feanorfs_common::AgentRunOutcome::Pending if report.reconciliation.settled =>
+                eprintln!("Claim completion pending. Inspect `feanorfs agent next --for {name}` before retrying `agent done`."),
+            feanorfs_common::AgentRunOutcome::Ambiguous =>
+                eprintln!("Claim delivery uncertain. Check `feanorfs agent next --for {name}` before taking any action."),
+            _ => {}
+        }
+    }
+    let code = report.exit_code(child_exit);
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
@@ -230,7 +261,7 @@ fn render_live_outcome(name: &str, outcome: &crate::cli::agent_live::LiveFinalOu
         )
     } else if outcome.offline {
         format!(
-            "Agent '{name}' finished with changes that have not landed: they are preserved in its worktree. Run `feanorfs agent run {name} -- <command>` again once the hub is reachable and their scope is accepted."
+            "Agent '{name}' stopped before reconciliation was confirmed. Its worktree is preserved. Check `feanorfs agent status {name}` and `feanorfs agent next --for {name}` before publishing edits or repeating the command."
         )
     } else if outcome.settled {
         format!("Agent '{name}' settled{settled}.")

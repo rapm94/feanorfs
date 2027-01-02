@@ -253,6 +253,9 @@ pub(super) const ROUTES: &[(&str, &str, &str)] = &[
     ("agent", "status", "agent_check"),
     ("agent", "refresh", "agent_refresh"),
     ("agent", "land", "agent_land"),
+    ("agent", "review", "agent_review"),
+    ("agent", "queue", "agent_queue"),
+    ("agent", "workers", "agent_workers"),
     ("agent", "capabilities", "agent_capabilities"),
     ("work", "propose", "work_propose"),
     ("work", "decide", "work_decide"),
@@ -341,16 +344,27 @@ pub(super) fn compact_tool_list() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }
             })),
-            op_tool("agent", "Isolated agent worktrees. spawn{name}; status{name} previews changes; refresh{name} pulls untouched paths; land{name} publishes clean changes and registers conflicts; capabilities{agent?,announce?} lists who can do what or announces your machine's capabilities (route requests with send to=\"cap:<capability>\").", json!({
+            op_tool("agent", "Isolated agent worktrees. spawn{name}; status{name} previews changes; refresh{name} pulls untouched paths; land{name} publishes clean changes and registers conflicts; workers{agent?,request?,wait_seconds?} lists live workers and their tasks or follows one request. review{request} returns draft metadata only. Inspect the diff and decide locally. queue{} lists shared tasks. queue{task,description?,paths?,target?,require?,harness?,coding_agent?,model?,wait_seconds?} submits once to an eligible worker. queue{cancel} withdraws your waiting request. Send to live:<capability> for a fresh idle match. capabilities{agent?,announce?} lists who can do what or announces your machine's capabilities (route requests with send to=\"cap:<capability>\").", json!({
                 "name": { "type": "string" },
                 "agent": { "type": "string" },
+                "task": { "type": "string" },
+                "description": { "type": "string", "maxLength": 2048 },
+                "paths": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "uniqueItems": true },
+                "target": { "type": "string" },
+                "require": { "type": "string" },
+                "harness": { "type":"string", "description":"Exact task profile harness from workers" },
+                "coding_agent": { "type":"string", "description":"Agent within the harness, distinct from sender and target" },
+                "model": { "type":"string", "description":"Exact approved model ID" },
+                "cancel": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                "request": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 600 },
                 "announce": { "type": "array", "items": { "type": "string" }, "description": "capabilities: complete set to announce" },
                 "no_sync": { "type": "boolean" },
                 "replace": { "type": "boolean" },
                 "clean": { "type": "boolean" },
                 "propose": { "type": "boolean" }
             }), &[]),
-            op_tool("work", "Scope before you edit (advisory, never access control). Simplest: claim{paths} before editing (waits for the decision), done{summary?,verification_status?} when finished (waits for your edits to land, settles, completes). Fine-grained: propose{task_id,sequence,paths}; decide{proposal_message_id,kind=accept|reject|narrow|order|accept_overlap,reason?,paths?}; amend/yield/settle/complete/block{task_id,intent_message_id,sequence,…}; status; guard{paths} says whether paths are safe to write.", json!({
+            op_tool("work", "Scope before you edit (advisory, never access control). Simplest: claim{paths} before editing (waits for the decision), done{summary?,verification_status?,inspected_snapshot?} when finished (waits for your edits to land, settles, completes). Fine-grained: propose{task_id,sequence,paths}; decide{proposal_message_id,kind=accept|reject|narrow|order|accept_overlap,reason?,paths?}; amend/yield/settle/complete/block{task_id,intent_message_id,sequence,…}; status; guard{paths} says whether paths are safe to write.", json!({
                 "task_id": { "type": "string", "maxLength": 128 },
                 "agent": { "type": "string" },
                 "from": { "type": "string" },

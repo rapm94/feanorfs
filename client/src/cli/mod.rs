@@ -12,6 +12,7 @@ pub mod hydrate;
 pub mod integrate;
 pub mod integrator;
 pub mod mcp;
+mod native_worker;
 pub mod overview;
 pub mod pair;
 pub mod peer;

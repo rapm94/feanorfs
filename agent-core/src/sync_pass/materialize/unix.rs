@@ -66,7 +66,7 @@ fn open_regular_at(
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
-            access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            access | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -272,17 +272,51 @@ fn backup_original_no_follow_blocking(
     let backup_name = portable_component("backup")?;
     let backup_root = open_directory_at(&stage, &backup_name, true)?;
     let backup = open_relative_parent_at(&backup_root, relative, true)?;
-    // SAFETY: both directory descriptors and the shared final component remain valid.
-    if unsafe {
-        libc::renameat(
+    // A retry must never overwrite the sole saved copy of the original.
+    // SAFETY: both parent handles and NUL-terminated names remain live.
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
             original.parent.as_raw_fd(),
             original.final_name.as_ptr(),
             backup.parent.as_raw_fd(),
             backup.final_name.as_ptr(),
+            libc::RENAME_EXCL,
         )
-    } != 0
-    {
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            original.parent.as_raw_fd(),
+            original.final_name.as_ptr(),
+            backup.parent.as_raw_fd(),
+            backup.final_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let result = unsafe {
+        libc::linkat(
+            original.parent.as_raw_fd(),
+            original.final_name.as_ptr(),
+            backup.parent.as_raw_fd(),
+            backup.final_name.as_ptr(),
+            0,
+        )
+    };
+    if result != 0 {
         return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let saved = open_regular_at(&backup.parent, &backup.final_name, false)?;
+        backup.parent.sync_all()?;
+        unlink_regular_at(
+            &original.parent,
+            &original.final_name,
+            file_identity(&saved)?,
+        )?;
     }
     Ok(())
 }
@@ -362,8 +396,6 @@ fn inspect_backup_recovery_blocking(
     stage: std::fs::File,
     relative: &str,
 ) -> std::io::Result<BackupRecoveryState> {
-    use std::os::fd::AsRawFd as _;
-
     let backup_name = portable_component("backup")?;
     let backup_root = match open_directory_at(&stage, &backup_name, false) {
         Ok(root) => root,
@@ -395,13 +427,7 @@ fn inspect_backup_recovery_blocking(
     };
     match open_regular_at(&original.parent, &original.final_name, false) {
         Ok(current) if same_open_file(&source, &current)? => {
-            // SAFETY: remove only the redundant staged hard link.
-            if unsafe { libc::unlinkat(backup.parent.as_raw_fd(), backup.final_name.as_ptr(), 0) }
-                != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            backup.parent.sync_all()?;
+            finish_backup_restore(&base, relative, &backup, &current)?;
             Ok(BackupRecoveryState::AlreadyRestored)
         }
         Ok(_) => Ok(BackupRecoveryState::DestinationOccupied),
@@ -427,6 +453,35 @@ pub(crate) async fn inspect_backup_recovery(
         .await
         .context("join no-follow backup inspection task")?
         .context("inspect no-follow materialization backup")
+}
+
+/// Recovery may restart after linkat but before either directory flush.
+fn finish_backup_restore(
+    base: &std::fs::File,
+    relative: &str,
+    backup: &RelativeParentAt,
+    restored: &std::fs::File,
+) -> std::io::Result<()> {
+    restored.sync_all()?;
+    let mut ancestors = vec![base.try_clone()?];
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let parent = ancestors.last().expect("root descriptor retained");
+        let name = portable_component(part)?;
+        if parts.peek().is_none() {
+            if !same_open_file(restored, &open_regular_at(parent, &name, false)?)? {
+                return Err(std::io::Error::other(
+                    "restored path changed before backup cleanup",
+                ));
+            }
+            break;
+        }
+        ancestors.push(open_directory_at(parent, &name, false)?);
+    }
+    for directory in ancestors.iter().rev() {
+        directory.sync_all()?;
+    }
+    unlink_regular_at(&backup.parent, &backup.final_name, file_identity(restored)?)
 }
 
 #[cfg(unix)]
@@ -455,29 +510,13 @@ fn restore_backup_no_follow_blocking(
     {
         return Err(std::io::Error::last_os_error());
     }
-    let restored = match open_regular_at(&original.parent, &original.final_name, false) {
-        Ok(restored) => restored,
-        Err(error) => {
-            // SAFETY: remove only the entry just linked into the anchored parent.
-            unsafe {
-                libc::unlinkat(original.parent.as_raw_fd(), original.final_name.as_ptr(), 0);
-            }
-            return Err(error);
-        }
-    };
+    // A concurrent replacement belongs to the user. On any failure keep
+    // both names and let the next pass prove ownership again.
+    let restored = open_regular_at(&original.parent, &original.final_name, false)?;
     if !same_open_file(&source, &restored)? {
-        // SAFETY: same anchored destination as above.
-        unsafe {
-            libc::unlinkat(original.parent.as_raw_fd(), original.final_name.as_ptr(), 0);
-        }
         return Err(std::io::Error::other("restored backup identity changed"));
     }
-    original.parent.sync_all()?;
-    // SAFETY: the backup identity remains opened and the name is anchored.
-    if unsafe { libc::unlinkat(backup.parent.as_raw_fd(), backup.final_name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    backup.parent.sync_all()?;
+    finish_backup_restore(&base, relative, &backup, &restored)?;
     Ok(restored)
 }
 

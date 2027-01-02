@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokio::fs;
 
-use super::SyncMode;
+use super::{agreed_view, replace_paths, SyncMode};
 
 pub(crate) fn validate_cross_direction_structure(response: &SyncResponse) -> Result<()> {
     let remote_changes = response
@@ -52,22 +52,10 @@ pub(crate) async fn validate_final_candidate(
     negotiated_head: Option<&str>,
     dirty_paths: Option<&[String]>,
 ) -> Result<Option<crate::prepared_tree::PreparedTreeBundle>> {
-    let mut projected = local_files.clone();
-    if mode != SyncMode::Push {
-        for path in &response.delete_local {
-            projected.remove(path);
-        }
-        for file in &response.download_required {
-            projected.insert(file.path.clone(), file.clone());
-        }
-    }
-    projected.retain(|_, state| !state.deleted);
-    if ctx.format_version() < 3 || mode == SyncMode::Pull {
-        feanorfs_common::flat_to_tree(&projected)
-            .context("sync result contains a file/directory path collision")?;
-        return Ok(None);
-    }
-    let Some(head) = negotiated_head else {
+    let Some(head) =
+        negotiated_head.filter(|_| ctx.format_version() >= 3 && mode != SyncMode::Pull)
+    else {
+        let projected = agreed_view(local_files, response, mode);
         feanorfs_common::flat_to_tree(&projected)
             .context("sync result contains a file/directory path collision")?;
         return Ok(None);
@@ -75,16 +63,17 @@ pub(crate) async fn validate_final_candidate(
     let snapshots = crate::snapshot::SnapshotEngine::new(ctx);
     let snapshot = snapshots.load_snapshot(head).await?;
     let state = snapshots.load_state(head).await?;
-    for path in blocked {
-        match state.files.get(path) {
-            Some(file) => {
-                projected.insert(path.clone(), file.clone());
-            }
-            None => {
-                projected.remove(path);
-            }
-        }
-    }
+    let projected = if mode == SyncMode::Push {
+        // A push changes only negotiated uploads (including deletions). The
+        // rest of the head, even a remote-only path absent on disk, survives.
+        let mut files = state.files.clone();
+        replace_paths(&mut files, local_files, &response.upload_required);
+        files
+    } else {
+        let mut files = agreed_view(local_files, response, mode);
+        replace_paths(&mut files, &state.files, blocked);
+        files
+    };
     // A watcher burst names the touched paths. When no conflict override is
     // involved and the head tree carries no conflicts of its own, rebuild just
     // the changed ancestor chain instead of every tree.

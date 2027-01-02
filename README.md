@@ -4,7 +4,7 @@
 [![Security](https://github.com/rapm94/feanorfs/actions/workflows/security.yml/badge.svg)](https://github.com/rapm94/feanorfs/actions/workflows/security.yml)
 [![Release](https://github.com/rapm94/feanorfs/actions/workflows/release.yml/badge.svg)](https://github.com/rapm94/feanorfs/actions/workflows/release.yml)
 
-> **Dropbox for your uncommitted code** — end-to-end encrypted and self-hosted.
+> **An encrypted, self-hosted workspace for developers and coding agents.**
 
 FeanorFS keeps a working folder, uncommitted and gitignored files included, mirrored across your computers, and gives coding agents their own copies of it to work in. It is for developers who work on more than one machine or run several agents on one project. The hub in the middle stores only encrypted data. FeanorFS is pre-1.0.
 
@@ -61,6 +61,25 @@ feanorfs stop ~/projects/my-app   # on each computer you want to stop
 
 This ends automatic sync only. Your files, encrypted setup, hub data, and remote snapshots stay, and running `feanorfs start` in the folder resumes. `feanorfs folders` lists what a computer mirrors.
 
+## Working with agents
+
+From a mirrored folder, run a trusted tool in a named worktree. Enable automatic approval of non-overlapping claims only on the machine you choose to coordinate.
+
+```bash
+feanorfs agent coordinate --enable
+feanorfs agent run worker -- cargo fmt --all
+feanorfs --json agent run check --verify -- cargo test --locked
+feanorfs status
+```
+
+`completed` means the command succeeded and reconciliation finished. `verified` also requires a passing check on the pinned snapshot's selected inputs. Credential-like filenames are excluded from checks. The command still runs as your OS user. For pending or uncertain work, inspect `feanorfs agent next --for worker` before retrying. [Remote checks and recovery](docs/remote-offload.md).
+
+From a trusted mirror, run `feanorfs agent runner init NAME` on each machine to start a worker without Python. Add `--opencode` to allow paid OpenCode Go drafts for new files. To let the remote model read and edit an existing file in a private copy, also pass `--edit-path src/parser.rs` for the reviewed version. Review changes locally with `feanorfs agent review ID` before applying them. [Two-machine walkthrough](eval/README.md#shared-worker-pool).
+
+For shared work, run `feanorfs agent workers` to discover available tasks and coding profiles. Submit once with `feanorfs agent queue <task> --wait 120`. Add `--to`, `--require`, `--harness`, `--coding-agent` or `--model` to narrow the match. Follow the [worker setup guide](docs/remote-offload.md#shared-queue).
+
+To develop FeanorFS itself, use the [isolated source trial](eval/README.md#develop-feanorfs-with-feanorfs). It checks the source transfer before launching agents and keeps their output separate for review.
+
 ## Scope and Git
 
 FeanorFS is **not version control**: no staging, branches, tags, rebase, or merge UI. Its bounded snapshot log is for recovery and undo. Keep using Git for history:
@@ -80,7 +99,7 @@ It syncs what is on disk, **including gitignored and untracked files such as `.e
 - **No silent merges.** Concurrent edits become conflicts, with every version kept for you to choose with `feanorfs conflicts`.
 - **Undo and recovery.** `feanorfs log` lists earlier snapshots and `undo` restores one; `recovery export` saves an encrypted way back into a workspace.
 - **Health checks.** `feanorfs overview` and `doctor` show what is running and what is broken; the tray (released for Linux) runs the same health check without a terminal.
-- **Agent workspaces.** `feanorfs agent spawn` gives an agent its own copy of the folder; `agent run` or `agent land` brings the work back. Data isolation only ([agents](docs/usage.md#agent--isolated-workspace-copies)).
+- **Agent workspaces.** `feanorfs agent run worker -- <command>` creates or reuses a private copy and reconciles edits. `feanorfs status` shows local activity. [Agent guide](docs/usage.md#agent--isolated-workspace-copies).
 - **Agent coordination.** Claim, work, integrator, resolution, guard, and capabilities, through the CLI, MCP, and Rust crate. `feanorfs agent --help` shows the everyday commands and names the advanced ones ([guide](docs/agent-communication.md)).
 - **Linked repositories.** `feanorfs peer` and `fleet` let you or an agent list, search, and read other workspaces without checking them out ([peers and fleets](docs/usage.md#cross-repo-peers-and-fleets)).
 
