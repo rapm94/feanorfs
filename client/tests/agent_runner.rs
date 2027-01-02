@@ -3284,6 +3284,12 @@ async fn sigterm_stops_an_interactive_run_while_new_heads_keep_arriving() {
     let mut config = load_config(other.workspace.path()).unwrap();
     config.format_version = 3;
     save_config(other.workspace.path(), &config).unwrap();
+    // Establish the held edit before racing new heads. Otherwise the writer
+    // can starve the initial scope request and SIGTERM is never tested.
+    // Keep the child alive through all three bounded waits (20 + 60 + 20 s).
+    let child = spawn_interactive_shell(&fixture, "exec sleep 120");
+    wait_for_scope_change_count(&fixture, &intent, 1).await;
+
     let published = std::cell::Cell::new(0_u32);
     let churn = async {
         let mut turn = 0_u32;
@@ -3294,17 +3300,16 @@ async fn sigterm_stops_an_interactive_run_while_new_heads_keep_arriving() {
             // A pass may lose the head race to the controller; the next one
             // publishes instead.
             let pass = try_sync(&fixture._server.api, &other.db, other.workspace.path()).await;
-            published.set(published.get() + u32::from(pass.is_ok()));
+            if pass.is_ok_and(|result| result.uploads > 0) {
+                published.set(published.get() + 1);
+            }
         }
     };
 
-    let child = spawn_interactive_sleep(&fixture);
     let stopped = async {
-        wait_for_scope_change_count(&fixture, &intent, 1).await;
-        // Count heads, not seconds: a slow machine publishes few per second.
-        let before = published.get();
+        // Require five actual uploads before the signal, even on a slow host.
         tokio::time::timeout(Duration::from_secs(60), async {
-            while published.get() < before + 5 {
+            while published.get() < 5 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
