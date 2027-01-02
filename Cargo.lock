@@ -1247,7 +1247,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4444,11 +4444,12 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.1.3"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb662245d78ec40ac70e21589e0d6c593474d42f5683a97a0578448c7421195"
+checksum = "a278b77727f4f0e586fc25b04ef6d91a8867b9b190711a82435a07f305f3a090"
 dependencies = [
  "fixed_decimal",
+ "hashbrown 0.17.1",
  "icu_calendar",
  "icu_collator",
  "icu_datetime",
@@ -4456,6 +4457,7 @@ dependencies = [
  "icu_locale_core",
  "icu_time",
  "idna_adapter",
+ "js-sys",
  "libc",
  "memchr",
  "num-bigint 0.5.1",
