@@ -74,7 +74,7 @@ psychoscript = { workspace = true, optional = true }
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", default-features = false, features = [
+windows-sys = { version = "0.101", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Console",
