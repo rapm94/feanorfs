@@ -35,7 +35,7 @@ ignore = "0.4"
 notify = "8.2"
 blake3 = "1.5"
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 # reqwest 0.13 still selects tower-http 0.6 alongside this 0.7 line (an
 # external hold, not a workspace conflict); one HTTP service stack per
 # version until reqwest advances.
