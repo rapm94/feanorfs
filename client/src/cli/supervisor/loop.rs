@@ -139,21 +139,19 @@ pub(super) async fn reconcile(
 
     // Spawn children that are desired but missing.
     for (key, spec) in desired {
-        // `desired` was built before exited children were reaped. Recheck the
-        // local authority here so a crash checkpoint or concurrent stop cannot
-        // spawn one runner from stale intent.
-        if !runner_spawn_is_still_admitted(spec) {
+        // Running and backing-off children need no second runner-state read.
+        // Recheck local authority just before a possible spawn: reaping may
+        // have checkpointed a crash since the desired set was built.
+        if children
+            .get(key)
+            .is_some_and(|child| !should_respawn(child))
+            || !runner_spawn_is_still_admitted(spec)
+        {
             continue;
         }
         let managed = children
             .entry(key.clone())
             .or_insert_with(|| ManagedChild::new(spec.clone()));
-        if managed.child.is_some() {
-            continue;
-        }
-        if !should_respawn(managed) {
-            continue;
-        }
         if let ChildKind::Workspace(workspace) = &managed.spec.kind {
             if let Some(stray) = stray_workspace_watcher(workspace.as_str()) {
                 tracing::warn!(
