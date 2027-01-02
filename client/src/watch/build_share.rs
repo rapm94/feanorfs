@@ -26,26 +26,29 @@ fn enabled_from(value: Option<&str>) -> bool {
 }
 
 pub(super) async fn run(workspaces: WatchedWorkspaces) {
-    let mut delay = FIRST_PASS_DELAY;
+    scheduled_pass(&workspaces, FIRST_PASS_DELAY).await;
     loop {
-        tokio::time::sleep(delay).await;
-        delay = PASS_INTERVAL;
-        let watched = Arc::clone(&workspaces);
-        let (finished, wait) = tokio::sync::oneshot::channel::<()>();
-        // A thread of its own, because the lowered priority stays with it.
-        let pass = std::thread::Builder::new()
-            .name("build-share".into())
-            .spawn(move || {
-                lower_priority();
-                share_all(&watched);
-                drop(finished);
-            });
-        match pass {
-            Ok(_) => {
-                let _ = wait.await;
-            }
-            Err(error) => tracing::warn!("cannot start sharing build folders: {error}"),
+        scheduled_pass(&workspaces, PASS_INTERVAL).await;
+    }
+}
+
+async fn scheduled_pass(workspaces: &WatchedWorkspaces, delay: Duration) {
+    tokio::time::sleep(delay).await;
+    let watched = Arc::clone(workspaces);
+    let (finished, wait) = tokio::sync::oneshot::channel::<()>();
+    // A thread of its own, because the lowered priority stays with it.
+    let pass = std::thread::Builder::new()
+        .name("build-share".into())
+        .spawn(move || {
+            lower_priority();
+            share_all(&watched);
+            drop(finished);
+        });
+    match pass {
+        Ok(_) => {
+            let _ = wait.await;
         }
+        Err(error) => tracing::warn!("cannot start sharing build folders: {error}"),
     }
 }
 
@@ -121,20 +124,20 @@ mod tests {
         }
         std::fs::write(worktree.join(".git"), "gitdir: /repo/.git/worktrees/one\n").unwrap();
         let watched = Arc::new(Mutex::new(vec![project.path().to_path_buf()]));
-        let task = tokio::spawn(run(watched));
         let recorded = state.join("build-share.json");
-
-        tokio::time::sleep(FIRST_PASS_DELAY - Duration::from_secs(1)).await;
-        assert!(!recorded.exists());
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        // The pass runs on a real thread, outside the paused clock.
-        for _ in 0..500 {
-            if recorded.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let pass = scheduled_pass(&watched, FIRST_PASS_DELAY);
+        tokio::pin!(pass);
+        tokio::select! {
+            _ = &mut pass => panic!("build sharing ran before the first delay"),
+            _ = tokio::time::sleep(FIRST_PASS_DELAY - Duration::from_secs(1)) => {}
         }
-        task.abort();
+        assert!(!recorded.exists());
+        // Advance only the timer. Await the actual background thread even on a busy host.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(30), pass)
+            .await
+            .expect("first scheduled pass did not finish");
         assert_eq!(recorded.exists(), cfg!(unix));
     }
 }
