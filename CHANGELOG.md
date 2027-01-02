@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Update the Linux D-Bus libraries used for discovery and the system keyring
+  to patched releases of `zbus` and `zvariant`.
 - `feanorfs update --apply` and the tray's **Install** action work again. They
   have failed on every release since 0.11.0, before changing anything, because
   they looked for the program in the wrong place in the download, and for the
