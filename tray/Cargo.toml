@@ -24,7 +24,7 @@ tao = "0.37.3"
 tray-icon = { version = "0.24.1", default-features = false }
 muda = { version = "0.19.3", default-features = false }
 open = "5.4.0"
-rfd = { version = "0.17.2", default-features = false }
+rfd = { version = "0.18.0", default-features = false }
 arboard = { version = "3.6.1", default-features = false }
 zeroize = { workspace = true }
 libc = "0.2"
