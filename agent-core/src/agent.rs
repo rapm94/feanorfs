@@ -97,14 +97,12 @@ pub async fn list_agents(base: &Path) -> Result<Vec<String>> {
 pub async fn clean_agent(base: &Path, _db: &ClientDb, name: &str) -> Result<()> {
     validate_name(name)?;
     let lifecycle = runner::RunnerLifecycleLock::acquire_async(base).await?;
-    let _owner = if crate::paths::agent_state_dir(base, name)?.try_exists()? {
-        Some(
-            ContinuousOwnerLock::try_acquire_locked(base, name, &lifecycle)?
-                .context("stop the active agent before cleanup")?,
-        )
-    } else {
-        None
-    };
+    if crate::paths::agent_state_dir(base, name)?.try_exists()? {
+        // The lifecycle lock excludes new owners until cleanup finishes.
+        // Close the probe inside the directory before removing it on Windows.
+        ContinuousOwnerLock::try_acquire_locked(base, name, &lifecycle)?
+            .context("stop the active agent before cleanup")?;
+    }
     clean_agent_locked(base, name).await
 }
 

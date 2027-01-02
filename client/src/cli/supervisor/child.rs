@@ -253,16 +253,14 @@ pub(super) fn desired_specs_with_multiplex(
             },
         );
     }
-    let active_workspaces = registry
-        .workspaces
-        .iter()
-        .filter(|path| {
-            let workspace = path.as_path();
-            workspace.is_dir() && feanorfs_agent_core::workspace_is_configured(workspace)
-        })
-        .collect::<Vec<_>>();
+    let mut active_workspaces = registry.workspaces.iter().filter(|path| {
+        let workspace = path.as_path();
+        workspace.is_dir() && feanorfs_agent_core::workspace_is_configured(workspace)
+    });
     if multiplex_watcher {
-        if !active_workspaces.is_empty() {
+        // The shared watcher loads the full registry itself. Its supervisor
+        // only needs to find the first configured folder to keep it running.
+        if active_workspaces.next().is_some() {
             desired.insert(WATCH_ALL_CHILD_KEY.into(), watch_all_spec(&program));
         }
     } else {

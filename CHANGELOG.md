@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reduce idle supervisor work and default thread counts for supervised runners. Skip runtime startup for help and version output. Portable path checks and worker discovery allocate less memory. Sync reuses immutable file lists when no edits need projecting.
 - `migrate --rekey` no longer prints the new encryption key. Run
   `feanorfs pair` to hand it to your other computers.
 - `migrate --rekey` refuses to run while automatic sync is on for the folder.
@@ -59,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, close the ownership probe before replacing or cleaning an idle agent workspace. Active agents still block both operations.
 - Update the Linux D-Bus libraries used for discovery and the system keyring
   to patched releases of `zbus` and `zvariant`.
 - `feanorfs update --apply` and the tray's **Install** action work again. They

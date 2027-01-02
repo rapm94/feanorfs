@@ -25,7 +25,7 @@ pub struct ObjectStore<'ctx, 'a> {
     ctx: &'ctx SyncCtx<'a>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct LoadedTree {
     pub files: HashMap<String, FileState>,
     pub conflicts: Vec<ConcurrentEdit>,

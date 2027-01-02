@@ -96,6 +96,38 @@ fn parse_rejects_invalid_capabilities() {
 }
 
 #[test]
+fn capability_validation_enforces_limit_and_uniqueness() {
+    let capabilities = (0..65u8)
+        .map(|index| {
+            let first = char::from(b'a' + index / 26);
+            let second = char::from(b'a' + index % 26);
+            format!("{first}{second}")
+        })
+        .collect::<Vec<_>>();
+
+    let mut at_limit = reply(Availability::Idle, 0, None);
+    at_limit.capabilities = capabilities[..64].to_vec();
+    assert!(at_limit.encode().is_ok());
+
+    let mut over_limit = reply(Availability::Idle, 0, None);
+    over_limit.capabilities = capabilities;
+    assert!(over_limit.encode().is_err());
+
+    let mut duplicate = reply(Availability::Idle, 0, None);
+    duplicate.capabilities = vec!["alpha".to_owned(), "alpha".to_owned()];
+    assert!(duplicate.encode().is_err());
+
+    let original = reply(Availability::Idle, 0, None);
+    let encoded = original.encode().expect("valid reply should encode");
+    let duplicated = encoded.replace("beta", "alpha");
+    assert_ne!(duplicated, encoded);
+    assert!(
+        WorkerReply::parse(&duplicated).is_none(),
+        "parse accepted duplicate capabilities"
+    );
+}
+
+#[test]
 fn encode_rejects_invalid_state_combinations() {
     let active = active_request_id();
     let cases = [

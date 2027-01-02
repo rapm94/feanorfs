@@ -9,6 +9,7 @@ use crate::lock::SyncLock;
 use anyhow::{Context, Result};
 use feanorfs_common::{is_safe_rel_path, FileState, SyncResponse};
 use futures_util::StreamExt as _;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 #[cfg(debug_assertions)]
@@ -54,11 +55,16 @@ pub fn build_ctx_or_fallback<'a>(
 /// instead would name edits made meanwhile whose content was never uploaded;
 /// the hub rejects that manifest, which forces a full re-upload. Those edits
 /// belong to the next pass.
-fn agreed_view(
-    scanned: &HashMap<String, FileState>,
+fn agreed_view<'a>(
+    scanned: &'a HashMap<String, FileState>,
     response: &SyncResponse,
     mode: SyncMode,
-) -> HashMap<String, FileState> {
+) -> Cow<'a, HashMap<String, FileState>> {
+    if (mode == SyncMode::Push || !has_incoming(response))
+        && !scanned.values().any(|file| file.deleted)
+    {
+        return Cow::Borrowed(scanned);
+    }
     let mut files = scanned
         .iter()
         .filter(|(_, state)| !state.deleted)
@@ -72,17 +78,18 @@ fn agreed_view(
             files.insert(file.path.clone(), file.clone());
         }
     }
-    files
+    Cow::Owned(files)
 }
 
 /// Copy the live view of selected paths, treating both tombstones and
 /// missing entries as deletions. The caller supplies conflict-gated paths.
 fn replace_paths<'p>(
-    target: &mut HashMap<String, FileState>,
+    target: &mut Cow<'_, HashMap<String, FileState>>,
     source: &HashMap<String, FileState>,
     paths: impl IntoIterator<Item = &'p String>,
 ) {
     for path in paths {
+        let target = target.to_mut();
         match source.get(path).filter(|file| !file.deleted) {
             Some(file) => {
                 target.insert(path.clone(), file.clone());
@@ -112,17 +119,17 @@ async fn finish_sync_pass(
         let current_files = agreed_view(local_files_before, response, mode);
         let snapshots = crate::snapshot::SnapshotEngine::new(ctx);
         let expected = negotiated_head.map(str::to_owned);
-        let (head_files, head_conflicts, current_root) = match &expected {
+        let (head, current_root) = match &expected {
             Some(id) => {
                 let snapshot = snapshots.load_snapshot(id).await?;
-                let state = snapshots.load_state(id).await?;
-                (state.files, state.conflicts, Some(snapshot.root))
+                let state = snapshots.objects.shared_tree_state(&snapshot.root).await?;
+                (state, Some(snapshot.root))
             }
-            None => (HashMap::new(), Vec::new(), None),
+            None => (Default::default(), None),
         };
         if mode == SyncMode::Pull {
             if let Some(committed) = expected.as_deref() {
-                let local_root = snapshots.candidate_root(&current_files, &head_conflicts)?;
+                let local_root = snapshots.candidate_root(&current_files, &head.conflicts)?;
                 if conflict_paths.is_empty() && current_root.as_deref() == Some(local_root.as_str())
                 {
                     snapshots.record_committed_refs(committed).await?;
@@ -139,7 +146,7 @@ async fn finish_sync_pass(
         // CAS: a pending file can collide with a newly created descendant
         // even when the file has already been deleted from the hub.
         let conflict_base = if mode == SyncMode::Push && !conflict_paths.is_empty() {
-            let mut agreed = current_files.clone();
+            let mut agreed = Cow::Borrowed(current_files.as_ref());
             let previous = snapshots.load_last_synced().await?;
             replace_paths(&mut agreed, &previous, conflict_paths);
             feanorfs_common::flat_to_tree(&agreed)
@@ -168,16 +175,16 @@ async fn finish_sync_pass(
                 swap_candidate(ctx, expected.as_deref(), candidate).await?
             }
             None => {
-                let mut candidate_files = current_files.clone();
-                replace_paths(&mut candidate_files, &head_files, conflict_paths);
-                let root = snapshots.candidate_root(&candidate_files, &head_conflicts)?;
+                let mut candidate_files = Cow::Borrowed(current_files.as_ref());
+                replace_paths(&mut candidate_files, &head.files, conflict_paths);
+                let root = snapshots.candidate_root(&candidate_files, &head.conflicts)?;
                 if current_root.as_deref() == Some(root.as_str()) {
                     expected.context("unchanged format v3 workspace has no head")?
                 } else {
                     let candidate = snapshots
                         .write(crate::snapshot::SnapshotInput {
                             files: &candidate_files,
-                            conflicts: &head_conflicts,
+                            conflicts: &head.conflicts,
                             parents: expected.iter().cloned().collect(),
                             author: "sync",
                             message: crate::git_baseline::read_git_baseline(ctx.base)
@@ -914,6 +921,64 @@ pub(crate) async fn cleanup_deleted_cache(
     db.delete_cache_entries(&paths).await?;
     tracing::info!("Cleaned {} deleted cache entries", paths.len());
     Ok(u32::try_from(paths.len()).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn file(path: &str) -> FileState {
+        FileState {
+            path: path.into(),
+            hash: String::new(),
+            size: 1,
+            mtime: 0,
+            deleted: false,
+            mode: 0,
+        }
+    }
+
+    #[test]
+    fn unchanged_views_share_the_scan_and_overrides_leave_it_intact() {
+        let scanned = HashMap::from([("one".into(), file("one"))]);
+        let response = SyncResponse {
+            upload_required: vec!["one".into()],
+            download_required: Vec::new(),
+            delete_local: Vec::new(),
+        };
+        let mut view = agreed_view(&scanned, &response, SyncMode::Full);
+        replace_paths(&mut view, &HashMap::new(), &response.delete_local);
+        assert!(matches!(view, Cow::Borrowed(_)));
+        replace_paths(&mut view, &HashMap::new(), &response.upload_required);
+        assert!(view.is_empty());
+        assert!(scanned.contains_key("one"));
+    }
+
+    #[test]
+    fn projections_filter_tombstones_and_only_apply_incoming_paths_on_receive() {
+        let mut scanned = HashMap::from([("one".into(), file("one"))]);
+        let response = SyncResponse {
+            upload_required: Vec::new(),
+            download_required: vec![file("two")],
+            delete_local: vec!["one".into()],
+        };
+        assert!(matches!(
+            agreed_view(&scanned, &response, SyncMode::Push),
+            Cow::Borrowed(_)
+        ));
+        let mut deleted = file("old");
+        deleted.deleted = true;
+        scanned.insert("old".into(), deleted);
+        let push = agreed_view(&scanned, &response, SyncMode::Push);
+        assert_eq!(push.len(), 1);
+        assert!(push.contains_key("one"));
+        for mode in [SyncMode::Full, SyncMode::Pull] {
+            let view = agreed_view(&scanned, &response, mode);
+            assert_eq!(view.len(), 1);
+            assert!(view.contains_key("two"));
+        }
+        assert_eq!(scanned.len(), 2);
+    }
 }
 
 #[cfg(test)]

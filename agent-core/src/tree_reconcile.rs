@@ -71,8 +71,17 @@ pub(crate) async fn reconcile(
     let local_changes = snapshots.diff_file_view(&base_id, local).await?.changes;
     // `remote` is the head's own view, so an unmoved head has no changes. A
     // conflicted tree flattens differently and keeps the ordinary diff.
-    let unmoved = server_head == Some(base_id.as_str())
-        && snapshots.load_state(&base_id).await?.conflicts.is_empty();
+    let unmoved = if server_head == Some(base_id.as_str()) {
+        let snapshot = snapshots.load_snapshot(&base_id).await?;
+        snapshots
+            .objects
+            .shared_tree_state(&snapshot.root)
+            .await?
+            .conflicts
+            .is_empty()
+    } else {
+        false
+    };
     let remote_changes = if unmoved {
         Vec::new()
     } else {

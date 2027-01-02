@@ -92,7 +92,7 @@ impl<'a> SyncCtx<'a> {
         Some(tree)
     }
 
-    pub(crate) fn memoize_tree(&self, root: &str, tree: &LoadedTree) {
+    pub(crate) fn memoize_tree(&self, root: &str, tree: Arc<LoadedTree>) {
         let Ok(state_dir) = self.state_dir() else {
             return;
         };
@@ -105,7 +105,7 @@ impl<'a> SyncCtx<'a> {
         {
             cache.remove(index);
         }
-        cache.push_back((state_dir, root.to_string(), Arc::new(tree.clone())));
+        cache.push_back((state_dir, root.to_string(), tree));
         if cache.len() > TREE_CACHE_ENTRIES {
             cache.pop_front();
         }

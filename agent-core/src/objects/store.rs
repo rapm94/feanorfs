@@ -374,13 +374,20 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     }
 
     pub(crate) async fn get_tree_state(&self, root: &str) -> Result<LoadedTree> {
+        Ok(Arc::unwrap_or_clone(self.shared_tree_state(root).await?))
+    }
+
+    /// Borrow immutable state across passes. Cache-only reads must still
+    /// verify the local objects, even if a hub-backed view is cached.
+    pub(crate) async fn shared_tree_state(&self, root: &str) -> Result<Arc<LoadedTree>> {
         if let Some(tree) = self.ctx.memoized_tree(root) {
-            return Ok(LoadedTree::clone(&tree));
+            return Ok(tree);
         }
-        let tree = self
-            .get_tree_state_from(root, ObjectReadSource::CacheOrHub)
-            .await?;
-        self.ctx.memoize_tree(root, &tree);
+        let tree = Arc::new(
+            self.get_tree_state_from(root, ObjectReadSource::CacheOrHub)
+                .await?,
+        );
+        self.ctx.memoize_tree(root, Arc::clone(&tree));
         Ok(tree)
     }
 
@@ -389,10 +396,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         root: &str,
         source: ObjectReadSource,
     ) -> Result<LoadedTree> {
-        let mut state = LoadedTree {
-            files: HashMap::new(),
-            conflicts: Vec::new(),
-        };
+        let mut state = LoadedTree::default();
         let mut pending = vec![TreeStateWork::Enter {
             id: root.to_string(),
             prefix: String::new(),

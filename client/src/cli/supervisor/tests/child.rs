@@ -618,6 +618,8 @@ fn multiplex_watcher_mode_emits_one_shared_child() {
     let a = cwp(workspace_a.to_str().unwrap());
     let b = cwp(workspace_b.to_str().unwrap());
     let mut registry = SupervisorRegistry::default();
+    let missing = workspace_a.join("missing");
+    registry.workspaces.push(cwp(missing.to_str().unwrap()));
     registry.workspaces.push(a.clone());
     registry.workspaces.push(b.clone());
 

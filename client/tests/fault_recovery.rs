@@ -753,7 +753,10 @@ async fn agent_spawn_replace_restores_original_workspace_on_failure() {
     .await
     .expect_err("replace spawn should fail at the injected failpoint");
 
-    assert!(error.to_string().contains("injected agent spawn failure"));
+    assert!(
+        error.to_string().contains("injected agent spawn failure"),
+        "expected the after-stage failpoint, got {error:#}"
+    );
     let agent_dir = agent_path(base, "replace");
     assert!(
         tokio::fs::try_exists(&agent_dir).await.unwrap(),
@@ -782,4 +785,42 @@ async fn agent_spawn_replace_restores_original_workspace_on_failure() {
                 .starts_with("replace.replace-backup-")),
         "successful rollback must consume the replacement backup"
     );
+
+    // A live owner still blocks both operations. Releasing it must make the
+    // restored directory replaceable without leaving an open handle inside.
+    let owner =
+        feanorfs_agent_core::agent::ContinuousOwnerLock::acquire_interactive(base, "replace")
+            .unwrap();
+    let replace = || {
+        spawn_agent(
+            base,
+            &main.db,
+            &server.api,
+            WORKSPACE_ID,
+            "replace",
+            Some(TEST_PASSWORD),
+            false,
+            true,
+        )
+    };
+    assert!(replace()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("stop the active agent before replacing its worktree"));
+    assert!(
+        feanorfs_agent_core::agent::clean_agent(base, &main.db, "replace")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stop the active agent before cleanup")
+    );
+    assert_eq!(read_workspace_file(&agent_dir, "task.txt").await, b"old");
+    drop(owner);
+    replace().await.expect("replace the restored idle worktree");
+    assert!(!agent_dir.join("task.txt").exists());
+    feanorfs_agent_core::agent::clean_agent(base, &main.db, "replace")
+        .await
+        .unwrap();
+    assert!(!agent_dir.exists());
 }

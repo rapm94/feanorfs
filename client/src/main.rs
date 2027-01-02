@@ -107,10 +107,26 @@ fn logging_mode(command: &Commands) -> LoggingMode {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let matches = cli::help::decorate_cli(Cli::command()).get_matches();
-    let cli = Cli::from_arg_matches(&matches)?;
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::from_arg_matches(&cli::help::decorate_cli(Cli::command()).get_matches())?;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // The supervisor coordinates children and each runner handles one job
+    // at a time. Avoid a full per-core thread pool for every resident runner.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && matches!(
+            cli.command,
+            Commands::Workspace(WorkspaceAction::Service {
+                action: cli::service::ServiceAction::Supervise
+                    | cli::service::ServiceAction::RunnerRun { .. },
+            })
+        )
+    {
+        runtime.worker_threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(2)));
+    }
+    runtime.enable_all().build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let current_dir = std::env::current_dir()?;
 
     if let Err(e) = setup_logging(&current_dir, logging_mode(&cli.command)) {

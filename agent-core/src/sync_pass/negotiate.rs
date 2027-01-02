@@ -62,11 +62,11 @@ pub(crate) async fn validate_final_candidate(
     };
     let snapshots = crate::snapshot::SnapshotEngine::new(ctx);
     let snapshot = snapshots.load_snapshot(head).await?;
-    let state = snapshots.load_state(head).await?;
+    let state = snapshots.objects.shared_tree_state(&snapshot.root).await?;
     let projected = if mode == SyncMode::Push {
         // A push changes only negotiated uploads (including deletions). The
         // rest of the head, even a remote-only path absent on disk, survives.
-        let mut files = state.files.clone();
+        let mut files = std::borrow::Cow::Borrowed(&state.files);
         replace_paths(&mut files, local_files, &response.upload_required);
         files
     } else {

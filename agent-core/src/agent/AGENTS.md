@@ -18,7 +18,7 @@ Own agent workspace diffing, spawning, landing, refreshing, unattended runner li
 
 ## Local Contracts
 
-- Hold interactive ownership through claim completion and ephemeral removal. Manual replacement and cleanup refuse a live owner. Create the worktree root exclusively before arming rollback.
+- Hold interactive ownership through claim completion and ephemeral removal. Manual replacement and cleanup probe for a live owner under the workspace lifecycle lock. Close the probe before moving the agent directory on Windows and keep the lifecycle lock through publication or rollback. Create the worktree root exclusively before arming rollback.
 - Verification uses an authenticated format-v3 tree without conflicts. Skip credential-like paths, honor local input selection, preserve executable intent and recheck anchored inputs. Discard new outputs. Never register the candidate as a mirror.
 - Persist the operator's ordered task profiles. Keep queue arguments out of argv. Preserve the request ID across pickup and explicit checkpoint continuation. Recovery requires the exact execution lease, ambiguous ID and original reply cursor. Preserve other pending requests.
 - Persist canonical discovery capabilities with runner configuration. An absent set keeps legacy runners silent. Never infer liveness from a stored advertisement.

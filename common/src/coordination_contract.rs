@@ -316,8 +316,12 @@ impl WorkerReply {
     pub fn encode(&self) -> anyhow::Result<String> {
         anyhow::ensure!(
             crate::queue_contract::validate_profiles(&self.tasks, &self.profiles).is_ok()
-                && !self.capabilities.is_empty()
-                && crate::normalize_capabilities(&self.capabilities)? == self.capabilities
+                && (1..=crate::INTEGRATOR_MAX_CAPABILITIES).contains(&self.capabilities.len())
+                && self
+                    .capabilities
+                    .iter()
+                    .all(|cap| crate::is_valid_capability(cap))
+                && self.capabilities.windows(2).all(|pair| pair[0] < pair[1])
                 && self
                     .active_request
                     .as_deref()
@@ -330,7 +334,10 @@ impl WorkerReply {
                 },
             "invalid worker reply"
         );
-        Ok(format!("{WORKER_PREFIX}{}", serde_json::to_string(self)?))
+        let mut bytes = Vec::with_capacity(128 + self.capabilities.len() * 12);
+        bytes.extend_from_slice(WORKER_PREFIX.as_bytes());
+        serde_json::to_writer(&mut bytes, self)?;
+        Ok(String::from_utf8(bytes)?)
     }
 
     /// Accept only a bounded, canonical discovery reply.

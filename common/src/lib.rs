@@ -547,43 +547,20 @@ pub fn normalize_path(path: &str) -> String {
 
 fn is_windows_reserved_component(component: &str) -> bool {
     let stem = component.split('.').next().unwrap_or(component);
-    // Every reserved name is 3 to 7 bytes; skip the allocation for the rest.
-    if !(3..=7).contains(&stem.len()) {
-        return false;
+    // Compare borrowed stems. A UTF-8 component can cross the three-byte
+    // boundary, so only split where a port suffix could actually start.
+    match stem.len() {
+        3 => ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name)),
+        4 | 5 => stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && (matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³"))
+        }),
+        6 => stem.eq_ignore_ascii_case("CONIN$"),
+        7 => stem.eq_ignore_ascii_case("CONOUT$"),
+        _ => false,
     }
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "COM¹"
-            | "COM²"
-            | "COM³"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-            | "LPT¹"
-            | "LPT²"
-            | "LPT³"
-            | "CONIN$"
-            | "CONOUT$"
-    )
 }
 
 /// Maximum UTF-8 byte length of one portable path component.

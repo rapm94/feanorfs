@@ -37,6 +37,9 @@ impl CodingProfile {
 /// # Errors
 /// A profile must name a registered task. Preserve operator preference order.
 pub fn validate_profiles(tasks: &TaskCatalog, profiles: &TaskProfiles) -> Result<()> {
+    if tasks.is_empty() && profiles.is_empty() {
+        return Ok(());
+    }
     validate_catalog(tasks)?;
     ensure!(
         profiles
