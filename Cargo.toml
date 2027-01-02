@@ -54,7 +54,7 @@ dtor = "1"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-mdns-sd = "0.22.0"
+mdns-sd = "0.23.1"
 dns-sd-native = "0.1.1"
 zbus = "6.12"
 getrandom = "0.4"
