@@ -229,6 +229,213 @@ async fn push_leaves_remote_only_edit_pending() {
 }
 
 #[tokio::test]
+async fn v3_push_keeps_remote_changes_pending_until_full_sync() {
+    let server = spawn_test_server().await;
+    let local = spawn_test_client_with_server(&server).await;
+    let peer = spawn_test_client_with_server(&server).await;
+    support::make_v3(&local);
+    support::make_v3(&peer);
+    let here = local.workspace.path();
+    let there = peer.workspace.path();
+    for path in ["remote/edit", "remote/delete", "local/delete"] {
+        write_workspace_file(here, path, b"base").await;
+    }
+    sync(&server.api, &local.db, here).await;
+    sync(&server.api, &peer.db, there).await;
+    write_workspace_file(there, "remote/edit", b"edited remotely").await;
+    write_workspace_file(there, "remote/create", b"created remotely").await;
+    tokio::fs::remove_file(there.join("remote/delete"))
+        .await
+        .unwrap();
+    sync(&server.api, &peer.db, there).await;
+
+    write_workspace_file(here, "local/create", b"created here").await;
+    tokio::fs::remove_file(here.join("local/delete"))
+        .await
+        .unwrap();
+    let pushed = push(&server.api, &local.db, here).await;
+    assert_eq!((pushed.uploads, pushed.deletes), (1, 1));
+    assert!(pushed.remote_updates_available);
+    let head = server.api.get_head(WORKSPACE_ID).await.unwrap();
+    let received = sync(&server.api, &peer.db, there).await;
+    assert_eq!((received.downloads, received.deletes_local), (1, 1));
+    assert_eq!(
+        read_workspace_file(there, "local/create").await,
+        b"created here"
+    );
+    assert!(!there.join("local/delete").exists());
+    assert_eq!(
+        read_workspace_file(there, "remote/edit").await,
+        b"edited remotely"
+    );
+    assert_eq!(
+        read_workspace_file(there, "remote/create").await,
+        b"created remotely"
+    );
+    assert!(!there.join("remote/delete").exists());
+
+    let again = push(&server.api, &local.db, here).await;
+    assert!(again.remote_updates_available);
+    assert_eq!((again.uploads, again.deletes), (0, 0));
+    assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), head);
+    assert_eq!(read_workspace_file(here, "remote/edit").await, b"base");
+    assert_eq!(read_workspace_file(here, "remote/delete").await, b"base");
+    assert!(!here.join("remote/create").exists());
+
+    let synced = sync(&server.api, &local.db, here).await;
+    assert_eq!((synced.uploads, synced.deletes_remote), (0, 0));
+    assert_eq!((synced.downloads, synced.deletes_local), (2, 1));
+    assert_eq!(
+        read_workspace_file(here, "remote/edit").await,
+        b"edited remotely"
+    );
+    assert_eq!(
+        read_workspace_file(here, "remote/create").await,
+        b"created remotely"
+    );
+    assert!(!here.join("remote/delete").exists());
+    assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), head);
+}
+
+#[tokio::test]
+async fn v3_push_does_not_turn_an_edit_to_a_pending_path_into_an_upload() {
+    use feanorfs_agent_core::{SnapshotEngine, SyncCtx};
+
+    let server = spawn_test_server().await;
+    let local = spawn_test_client_with_server(&server).await;
+    let peer = spawn_test_client_with_server(&server).await;
+    let config = support::make_v3(&local);
+    support::make_v3(&peer);
+    let here = local.workspace.path();
+    let there = peer.workspace.path();
+    let ctx = SyncCtx::from_config(&server.api, &local.db, here, &config).unwrap();
+    let snapshots = SnapshotEngine::new(&ctx);
+    write_workspace_file(here, "shared", b"original").await;
+    write_workspace_file(here, "removed", b"original").await;
+    sync(&server.api, &local.db, here).await;
+    let original = snapshots.load_last_synced().await.unwrap();
+    sync(&server.api, &peer.db, there).await;
+    write_workspace_file(there, "shared", b"edited by peer").await;
+    write_workspace_file(there, "removed", b"also edited by peer").await;
+    write_workspace_file(there, "incoming", b"pending").await;
+    sync(&server.api, &peer.db, there).await;
+    let before = server.api.get_head(WORKSPACE_ID).await.unwrap();
+    let idle = push(&server.api, &local.db, here).await;
+    assert!(idle.remote_updates_available);
+    assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), before);
+    assert_eq!(snapshots.load_last_synced().await.unwrap(), original);
+
+    write_workspace_file(here, "shared", b"edited here too").await;
+    tokio::fs::remove_file(here.join("removed")).await.unwrap();
+    write_workspace_file(here, "outgoing", b"for peer").await;
+    let pushed = push(&server.api, &local.db, here).await;
+    assert_eq!((pushed.uploads, pushed.deletes), (1, 0));
+    assert!(pushed.remote_updates_available);
+    assert_eq!(
+        local.db.list_pending_conflict_paths().await.unwrap(),
+        ["removed", "shared"]
+    );
+    let workspace_id = std::fs::read_to_string(state_path(here).join("refs/workspace")).unwrap();
+    let workspace = snapshots.load_files(workspace_id.trim()).await.unwrap();
+    let agreed = snapshots.load_last_synced().await.unwrap();
+    assert_eq!(agreed["shared"], original["shared"]);
+    assert_eq!(agreed["removed"], original["removed"]);
+    assert!(!workspace.contains_key("removed"));
+    assert_ne!(workspace["shared"].hash, agreed["shared"].hash);
+    assert!(!agreed.contains_key("incoming"));
+    assert_eq!(agreed["outgoing"], workspace["outgoing"]);
+
+    let synced = sync(&server.api, &local.db, here).await;
+    assert_eq!((synced.uploads, synced.downloads), (0, 1));
+    assert_eq!(
+        read_workspace_file(here, "shared").await,
+        b"edited here too"
+    );
+    assert_eq!(read_workspace_file(here, "incoming").await, b"pending");
+    assert_eq!(
+        local.db.list_pending_conflict_paths().await.unwrap(),
+        ["removed", "shared"]
+    );
+    sync(&server.api, &peer.db, there).await;
+    assert_eq!(
+        read_workspace_file(there, "shared").await,
+        b"edited by peer"
+    );
+    assert_eq!(read_workspace_file(there, "outgoing").await, b"for peer");
+    assert_eq!(
+        read_workspace_file(there, "removed").await,
+        b"also edited by peer"
+    );
+}
+
+#[tokio::test]
+async fn v3_push_rejects_an_unrepresentable_conflict_base_before_publication() {
+    let server = spawn_test_server().await;
+    let local = spawn_test_client_with_server(&server).await;
+    let peer = spawn_test_client_with_server(&server).await;
+    support::make_v3(&local);
+    support::make_v3(&peer);
+    let here = local.workspace.path();
+    let there = peer.workspace.path();
+    write_workspace_file(here, "node", b"original").await;
+    sync(&server.api, &local.db, here).await;
+    sync(&server.api, &peer.db, there).await;
+    tokio::fs::remove_file(there.join("node")).await.unwrap();
+    let head = sync(&server.api, &peer.db, there).await.head;
+    write_workspace_file(here, "node", b"local edit").await;
+    push(&server.api, &local.db, here).await;
+    assert_eq!(
+        local.db.list_pending_conflict_paths().await.unwrap(),
+        ["node"]
+    );
+
+    // The conflict still needs a file at "node" in the agreed base.
+    // Publishing its descendant first would make that base impossible.
+    tokio::fs::remove_file(here.join("node")).await.unwrap();
+    write_workspace_file(here, "node/child", b"keep local").await;
+    let error = support::try_push(&server.api, &local.db, here)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("file/directory collision in the sync base"));
+    assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), head);
+    assert_eq!(read_workspace_file(here, "node/child").await, b"keep local");
+}
+
+#[tokio::test]
+async fn v3_push_restores_a_confirmed_rollback() {
+    let server = spawn_test_server().await;
+    let local = spawn_test_client_with_server(&server).await;
+    support::make_v3(&local);
+    let here = local.workspace.path();
+    write_workspace_file(here, "edit", b"old").await;
+    write_workspace_file(here, "obsolete", b"obsolete").await;
+    let old = sync(&server.api, &local.db, here).await.head.unwrap();
+    write_workspace_file(here, "edit", b"new content").await;
+    write_workspace_file(here, "added", b"new file").await;
+    tokio::fs::remove_file(here.join("obsolete")).await.unwrap();
+    let latest = sync(&server.api, &local.db, here).await.head.unwrap();
+    server
+        .db
+        .swap_head(WORKSPACE_ID, Some(&latest), &old)
+        .await
+        .unwrap();
+    assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), Some(old));
+
+    let restored = push(&server.api, &local.db, here).await;
+    assert_eq!((restored.uploads, restored.deletes), (2, 1));
+    assert!(!restored.remote_updates_available);
+    let fresh = spawn_test_client_with_server(&server).await;
+    support::make_v3(&fresh);
+    let there = fresh.workspace.path();
+    pull(&server.api, &fresh.db, there).await;
+    assert_eq!(read_workspace_file(there, "edit").await, b"new content");
+    assert_eq!(read_workspace_file(there, "added").await, b"new file");
+    assert!(!there.join("obsolete").exists());
+}
+
+#[tokio::test]
 async fn sync_is_idempotent_after_upload() {
     let server = spawn_test_server().await;
     let client = spawn_test_client().await;
@@ -1461,15 +1668,61 @@ async fn plain_migrate_preserves_interrupted_v3_rekey_journal() {
 
 #[tokio::test]
 async fn rekey_resume_reuses_candidate_after_uncertain_publication() {
-    check_rekey_resume_after_publication(false).await;
+    check_rekey_resume_at_publication("after_head_publish", false).await;
 }
 
 #[tokio::test]
 async fn rekey_resume_preserves_local_edits_through_next_sync() {
-    check_rekey_resume_after_publication(true).await;
+    check_rekey_resume_at_publication("after_head_publish", true).await;
 }
 
-async fn check_rekey_resume_after_publication(edit_during_interruption: bool) {
+#[tokio::test]
+async fn rekey_resume_preserves_local_drift_before_publication() {
+    check_rekey_resume_at_publication("before_head_publish", true).await;
+}
+
+#[tokio::test]
+async fn rekey_missing_source_binding_retains_recovery_journal() {
+    use feanorfs_client::{load_config, migrate_workspace};
+
+    for format_v3 in [false, true] {
+        let server = spawn_test_server().await;
+        let source = spawn_test_client_with_server(&server).await;
+        let base = source.workspace.path();
+        write_workspace_file(base, "source.txt", b"original").await;
+        push(&server.api, &source.db, base).await;
+        if format_v3 {
+            migrate_workspace(base, false).await.unwrap();
+        }
+        let head = server.api.get_head(WORKSPACE_ID).await.unwrap();
+        let state = state_path(base);
+        let point = state.join("migration-failpoint");
+        tokio::fs::write(&point, "before_head_publish")
+            .await
+            .unwrap();
+        let error = migrate_workspace(base, true).await.unwrap_err();
+        assert!(error.to_string().contains("before_head_publish"));
+        tokio::fs::remove_file(point).await.unwrap();
+        let path = state.join("migration-v3.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        assert!(legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("publication")
+            .is_some());
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let error = migrate_workspace(base, true).await.unwrap_err();
+        assert!(error.to_string().contains("source-head binding"));
+        assert!(tokio::fs::read(&path).await.unwrap() == bytes);
+        assert!(load_config(base).unwrap().encryption_password.as_deref() == Some(TEST_PASSWORD));
+        assert_eq!(server.api.get_head(WORKSPACE_ID).await.unwrap(), head);
+        assert_eq!(read_workspace_file(base, "source.txt").await, b"original");
+    }
+}
+
+async fn check_rekey_resume_at_publication(point: &str, edit_during_interruption: bool) {
     use feanorfs_client::{load_config, migrate_workspace};
 
     for format_v3 in [false, true] {
@@ -1482,19 +1735,23 @@ async fn check_rekey_resume_after_publication(edit_during_interruption: bool) {
             migrate_workspace(base, false).await.unwrap();
         }
         let failpoint = state_path(base).join("migration-failpoint");
-        tokio::fs::write(&failpoint, b"after_head_publish")
-            .await
-            .unwrap();
+        let source_head = server.api.get_head(WORKSPACE_ID).await.unwrap();
+        tokio::fs::write(&failpoint, point).await.unwrap();
         let error = migrate_workspace(base, true).await.unwrap_err();
-        assert!(error.to_string().contains("after_head_publish"));
+        assert!(error.to_string().contains(point));
         let journal_path = state_path(base).join("migration-v3.json");
         let journal: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&journal_path).await.unwrap()).unwrap();
         assert_eq!(journal["phase"], "resealed");
         let candidate = journal["publication"]["candidate_id"].as_str().unwrap();
+        let expected = if point == "before_head_publish" {
+            source_head.as_deref()
+        } else {
+            Some(candidate)
+        };
         assert_eq!(
             server.api.get_head(WORKSPACE_ID).await.unwrap().as_deref(),
-            Some(candidate)
+            expected
         );
         assert_eq!(
             load_config(base).unwrap().encryption_password.as_deref(),

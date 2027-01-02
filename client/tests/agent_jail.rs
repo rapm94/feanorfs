@@ -58,6 +58,8 @@ async fn run_confined(
 fn run_options_default_to_unconfined_and_non_ephemeral() {
     let options = jail::InteractiveRunOptions::default();
     assert!(!options.ephemeral);
+    assert!(!options.json);
+    assert!(!options.verify);
     assert_eq!(options.jail, AgentJailMode::None);
 }
 

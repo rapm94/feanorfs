@@ -162,6 +162,26 @@ async fn agent_runtime_stays_under_its_owner_and_clean_removes_it() {
 
     let parent_state = crate::workspace_layout::ensure_workspace_state(base.path()).unwrap();
     let parent_db = crate::local::ClientDb::new(parent_state).await.unwrap();
+    let owner = super::ContinuousOwnerLock::acquire_interactive(base.path(), name).unwrap();
+    let err = super::clean_agent(base.path(), &parent_db, name)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("active agent"));
+    let err = super::spawn_agent(
+        base.path(),
+        &parent_db,
+        &api,
+        "agent-runtime-test",
+        name,
+        Some(&"a".repeat(64)),
+        false,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("active agent"), "{err}");
+    assert!(worktree.is_dir());
+    drop(owner);
     super::clean_agent(base.path(), &parent_db, name)
         .await
         .unwrap();

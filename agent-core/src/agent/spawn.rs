@@ -8,7 +8,7 @@ use tokio::fs;
 use crate::api::ApiClient;
 use crate::ctx::SyncCtx;
 use crate::local::{build_workspace_walker, portable_rel_path, ClientDb};
-use crate::lock::SyncLock;
+use crate::lock::try_acquire_sync_lock;
 use crate::paths::{agent_dir, agent_root, validate_name};
 use crate::snapshot::SnapshotEngine;
 
@@ -412,6 +412,18 @@ async fn spawn_agent_with_ctx(
             "agent workspace '{name}' has a configured runner; runner removal is required before replacement"
         );
     }
+    let _owner = if let Some(lifecycle) = &_runner_lifecycle {
+        if crate::paths::agent_state_dir(ctx.base, name)?.try_exists()? {
+            Some(
+                super::ContinuousOwnerLock::try_acquire_locked(ctx.base, name, lifecycle)?
+                    .context("stop the active agent before replacing its worktree")?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if target.exists() {
         if replace {
             // Preserve the original agent tree until the new copy is committed.
@@ -422,7 +434,9 @@ async fn spawn_agent_with_ctx(
         }
     }
 
-    let sync_guard = SyncLock::acquire(ctx.base)?;
+    // The normal watcher can be finishing its initial sync when a user
+    // starts an agent. Wait only for that lock, before any mutation.
+    let sync_guard = try_acquire_sync_lock(ctx.base, std::time::Duration::from_secs(5)).await?;
 
     let snapshots = SnapshotEngine::new(ctx);
     let no_sync_base = if no_sync {
@@ -501,6 +515,14 @@ async fn spawn_agent_with_ctx(
         None
     };
 
+    // Arm rollback only after we own the new root. Never remove state
+    // left by a partial spawn or another process that won the creation race.
+    if !replace {
+        fs::create_dir_all(crate::paths::agents_dir(ctx.base)?).await?;
+        fs::create_dir(&owned_root).await.context(
+            "agent state already exists or could not be created; inspect before replacing",
+        )?;
+    }
     let mut guard = SpawnCleanupGuard {
         target: owned_root.clone(),
         restore_from,

@@ -87,6 +87,32 @@ pub struct ContinuousAttention {
     pub detail: String,
 }
 
+/// Terminal outcome of an interactive command. A successful child exit by
+/// itself says nothing about publication, verification or outstanding claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunOutcome {
+    Completed,
+    Verified,
+    Pending,
+    Blocked,
+    Ambiguous,
+    Failed,
+}
+
+impl AgentRunOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Verified => "verified",
+            Self::Pending => "pending",
+            Self::Blocked => "blocked",
+            Self::Ambiguous => "ambiguous",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Bounded, secret-free live status projection for one active agent.
 ///
 /// Persisted by the continuous controller and read by `agent status`, the
@@ -98,6 +124,9 @@ pub struct ContinuousAgentStatus {
     pub agent: String,
     pub active: bool,
     pub phase: ContinuousPhase,
+    /// Absent for active controllers and older projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AgentRunOutcome>,
     /// Last opaque workspace head this controller observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_head: Option<String>,
@@ -245,7 +274,7 @@ pub struct AgentMessageInput {
 pub struct AgentSendResult {
     pub message_id: String,
     pub about_snapshot: String,
-    /// Agent a `cap:<capability>` recipient resolved to.
+    /// Agent selected by a `cap:` or `live:` capability recipient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_to: Option<String>,
 }
@@ -532,6 +561,7 @@ pub mod fixtures {
             agent: "worker".to_string(),
             active: true,
             phase: ContinuousPhase::Idle,
+            outcome: None,
             observed_head: Some(
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             ),

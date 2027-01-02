@@ -277,10 +277,7 @@ pub(crate) async fn materialize_to(
         });
     }
 
-    let manifest = open_manifest(&root, ctx.password_str(), relative_path)?;
-    if expected_size != 0 && manifest.plaintext_size != expected_size {
-        bail!("chunk manifest size mismatch for {relative_path}");
-    }
+    let manifest = open_manifest(&root, ctx.password_str(), relative_path, expected_size)?;
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -335,10 +332,7 @@ pub async fn read_bytes(
         }
         return Ok(plaintext);
     }
-    let manifest = open_manifest(&root, ctx.password_str(), relative_path)?;
-    if expected_size != 0 && manifest.plaintext_size != expected_size {
-        bail!("chunk manifest size mismatch for {relative_path}");
-    }
+    let manifest = open_manifest(&root, ctx.password_str(), relative_path, expected_size)?;
     let capacity = usize::try_from(expected_size).context("file is too large for memory")?;
     let mut output = Vec::with_capacity(capacity);
     for (index, chunk) in manifest.chunks.iter().enumerate() {
@@ -349,7 +343,7 @@ pub async fn read_bytes(
         }
         output.extend_from_slice(&plaintext);
     }
-    if (expected_size != 0 && output.len() as u64 != expected_size)
+    if output.len() as u64 != manifest.plaintext_size
         || hash_bytes(&output) != manifest.plaintext_hash
     {
         bail!("chunked file integrity check failed for {relative_path}");
@@ -385,11 +379,13 @@ pub async fn reachable_chunks(
     if root.first() != Some(&CHUNKED_PREFIX_BYTE) {
         return Ok(Vec::new());
     }
-    Ok(open_manifest(&root, ctx.password_str(), relative_path)?
-        .chunks
-        .into_iter()
-        .map(|chunk| chunk.hash)
-        .collect())
+    Ok(
+        open_manifest(&root, ctx.password_str(), relative_path, size.unwrap_or(0))?
+            .chunks
+            .into_iter()
+            .map(|chunk| chunk.hash)
+            .collect(),
+    )
 }
 
 fn plan_file(file: &mut std::fs::File, password: &str, relative_path: &str) -> Result<PlannedFile> {
@@ -439,7 +435,12 @@ fn plan_file(file: &mut std::fs::File, password: &str, relative_path: &str) -> R
     })
 }
 
-fn open_manifest(ciphertext: &[u8], password: &str, relative_path: &str) -> Result<ChunkManifest> {
+fn open_manifest(
+    ciphertext: &[u8],
+    password: &str,
+    relative_path: &str,
+    expected_size: u64,
+) -> Result<ChunkManifest> {
     if ciphertext.first() != Some(&CHUNKED_PREFIX_BYTE) {
         bail!("not a chunk manifest");
     }
@@ -454,6 +455,12 @@ fn open_manifest(ciphertext: &[u8], password: &str, relative_path: &str) -> Resu
     let manifest: ChunkManifest =
         serde_json::from_slice(&plaintext).context("decode chunk manifest")?;
     validate_manifest(&manifest)?;
+    // Hidden conflict legs and legacy reads may not have a recorded size.
+    // Otherwise the authenticated manifest must agree with the tree entry,
+    // including when it is only being expanded for reachability.
+    if expected_size != 0 && manifest.plaintext_size != expected_size {
+        bail!("chunk manifest size mismatch for {relative_path}");
+    }
     Ok(manifest)
 }
 
@@ -610,8 +617,7 @@ mod tests {
         assert_eq!(root_download_limit(0), CHUNK_THRESHOLD_BYTES as usize + 29);
     }
 
-    #[test]
-    fn manifest_is_authenticated_and_path_bound() {
+    fn sealed_manifest() -> Vec<u8> {
         let mut chunks = vec![
             ChunkRef {
                 hash: "a".repeat(64),
@@ -633,12 +639,49 @@ mod tests {
         let mut ciphertext =
             pack_bytes(&plaintext, "password", &manifest_domain("large.bin")).unwrap();
         ciphertext[0] = CHUNKED_PREFIX_BYTE;
-        assert!(open_manifest(&ciphertext, "password", "large.bin").is_ok());
-        assert!(open_manifest(&ciphertext, "password", "other.bin").is_err());
+        ciphertext
+    }
+
+    #[test]
+    fn manifest_is_authenticated_and_path_bound() {
+        let ciphertext = sealed_manifest();
+        assert!(open_manifest(&ciphertext, "password", "large.bin", 0).is_ok());
+        assert!(open_manifest(&ciphertext, "password", "other.bin", 0).is_err());
         let mut tampered = ciphertext;
         *tampered.last_mut().unwrap() ^= 1;
-        assert!(open_manifest(&tampered, "password", "large.bin").is_err());
+        assert!(open_manifest(&tampered, "password", "large.bin", 0).is_err());
     }
+
+    #[tokio::test]
+    async fn chunk_reachability_checks_the_recorded_size_before_expansion() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let hub = tempfile::tempdir()?;
+        let api =
+            crate::ApiClient::local(crate::LocalHub::open(hub.path().into(), None).await?, None);
+        let db = crate::ClientDb::new(crate::ensure_workspace_state(workspace.path())?).await?;
+        let ctx = SyncCtx::with_format_version(
+            &api,
+            &db,
+            workspace.path(),
+            "chunk-size",
+            Some("password"),
+            LegacyPolicy::Reject,
+            3,
+        );
+        let root = sealed_manifest();
+        let hash = hash_bytes(&root);
+        api.upload_object(ctx.workspace_id(), &hash, root).await?;
+        let path = "large.bin";
+        let size = CHUNK_THRESHOLD_BYTES + 1;
+        let visible = reachable_chunks(&ctx, path, &hash, Some(size)).await?;
+        assert_eq!(visible.len(), 9);
+        assert_eq!(visible, reachable_chunks(&ctx, path, &hash, None).await?);
+        assert!(reachable_chunks(&ctx, path, &hash, Some(size + 1))
+            .await
+            .is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn public_materialize_normalizes_unknown_size_before_cache_commit() {
         let workspace = tempfile::tempdir().unwrap();

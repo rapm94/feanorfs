@@ -15,6 +15,9 @@ use std::time::Duration;
 
 pub struct Db {
     pool: SqlitePool,
+    // SQLite permits one writer. Queue head and manifest writers before
+    // checkout so blocked transactions cannot consume every read connection.
+    publication_writer: tokio::sync::Mutex<()>,
 }
 
 const MAX_WORKSPACE_MANIFESTS: i64 = 10_000;
@@ -147,7 +150,10 @@ impl Db {
             .connect_with(options)
             .await?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            publication_writer: tokio::sync::Mutex::new(()),
+        };
         db.init_schema().await?;
         Ok(db)
     }
@@ -340,6 +346,7 @@ impl Db {
         if !is_valid_hash(new) || expected.is_some_and(|id| !is_valid_hash(id)) {
             anyhow::bail!("invalid snapshot id for head swap");
         }
+        let _writer = self.publication_writer.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let manifest = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT manifest FROM snapshot_manifests
@@ -437,6 +444,7 @@ impl Db {
             canonical.len() <= crate::MAX_MANIFEST_BYTES,
             "manifest exceeds encoded body limit"
         );
+        let _writer = self.publication_writer.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT manifest FROM snapshot_manifests
@@ -923,6 +931,26 @@ mod reclaim_tests {
 #[cfg(test)]
 mod manifest_capacity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_publications_leave_reads_available_and_keep_fifo_order() {
+        let data = tempfile::tempdir().unwrap();
+        let db = Db::new(data.path().join("db.sqlite")).await.unwrap();
+        let id = "a".repeat(64);
+        let hashes = [id.clone()];
+        let queue = db.publication_writer.lock().await;
+        let mut manifest = std::pin::pin!(db.store_canonical_manifest("ws", &id, &hashes));
+        let mut swap = std::pin::pin!(db.swap_head("ws", None, &id));
+        assert!(futures_util::poll!(&mut manifest).is_pending());
+        assert!(futures_util::poll!(&mut swap).is_pending());
+        assert_eq!(db.get_head("ws").await.unwrap(), None);
+        drop(queue);
+        // Even when the CAS is polled first, its manifest goes first.
+        let (swapped, stored) = tokio::join!(biased; swap, manifest);
+        assert!(matches!(stored.unwrap(), ManifestWriteOutcome::Stored));
+        assert!(matches!(swapped.unwrap(), HeadSwap::Swapped));
+        assert_eq!(db.get_head("ws").await.unwrap().as_ref(), Some(&id));
+    }
 
     #[tokio::test]
     async fn every_pooled_connection_uses_full_wal_durability() {

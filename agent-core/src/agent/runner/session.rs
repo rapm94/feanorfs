@@ -171,6 +171,11 @@ impl RunnerStore {
                 return Ok(());
             };
             let request_id = active.message_id.clone();
+            if active.phase == ActivePhase::Ambiguous {
+                ensure!(matches!(state.runtime.attention,Some(RunnerAttention::AmbiguousExecution | RunnerAttention::DeliveryUnknown)),
+                    "runner needs unrelated attention");
+                state.runtime.attention = None;
+            }
             state.runtime.last_terminal = Some(LastTerminal {
                 kind: terminal.kind,
                 message_id: terminal.message_id.clone(),
@@ -273,7 +278,7 @@ impl RunnerStore {
 
     /// Marks a correlated launcher session ambiguous when its terminal signal
     /// could not be observed or published. The active request remains pinned
-    /// in place until an explicit disabled reset discards it.
+    /// in place until local recovery or an explicit reset.
     fn record_delivery_unknown_locked(
         &self,
         message_id: &str,
@@ -319,6 +324,62 @@ impl RunnerExecutionSession<'_> {
     pub(crate) fn ensure_matches(&self, base: &Path, agent: &str) -> Result<()> {
         self.validate_lease()?;
         self.lease.ensure_matches(base, agent)
+    }
+
+    /// Return the original pre-launch reply boundary for exactly one interrupted job.
+    pub fn interrupted_cursor(&self, id: &str) -> Result<String> {
+        self.validate_lease()?;
+        let state = self.store.load()?;
+        validate_execution_mode(self.mode, state.runtime.enabled)?;
+        let active = state
+            .runtime
+            .active
+            .context("runner has no interrupted request")?;
+        ensure!(
+            active.message_id == id
+                && active.phase == ActivePhase::Ambiguous
+                && matches!(
+                    state.runtime.attention,
+                    Some(RunnerAttention::AmbiguousExecution | RunnerAttention::DeliveryUnknown)
+                ),
+            "request does not match the interrupted runner job"
+        );
+        Ok(active.reply_cursor)
+    }
+
+    /// The local operator has reconciled the remote history and authorized a
+    /// checkpoint-only invocation. Keep the queue and committed cursor intact.
+    pub fn authorize_resume(&self, id: &str) -> Result<()> {
+        self.interrupted_cursor(id)?;
+        self.store.update(|state| {
+            validate_execution_mode(self.mode, state.runtime.enabled)?;
+            ensure!(
+                state.config.checkpointed
+                    && state.config.verification.is_none()
+                    && !state.config.scope_mode.is_enforced(),
+                "runner does not support checkpoint recovery"
+            );
+            ensure!(
+                state
+                    .runtime
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.message_id == id && a.phase == ActivePhase::Ambiguous)
+                    && state.runtime.pending.first().is_some_and(|p| p == id)
+                    && matches!(
+                        state.runtime.attention,
+                        Some(
+                            RunnerAttention::AmbiguousExecution | RunnerAttention::DeliveryUnknown
+                        )
+                    ),
+                "interrupted request changed"
+            );
+            state.runtime.active = None;
+            state.runtime.attention = None;
+            state.runtime.resume = Some(id.to_owned());
+            state.runtime.updated_at_ms = now_ms();
+            Ok(())
+        })
     }
 
     /// Admits one inbox batch only when this exact execution mode remains

@@ -816,3 +816,173 @@ async fn signals_since_returns_every_recipient() {
     assert!(recipients.contains(&"mac-test"));
     assert!(recipients.contains(&"ci1"));
 }
+
+#[cfg(feature = "coordination")]
+mod draft_review {
+    use super::*;
+    use feanorfs_agent_core::{
+        queue::{queue, QueueInput},
+        review::{draft_name, review, Draft, ReviewInput},
+    };
+    use feanorfs_common::queue_contract::QueueEvent;
+
+    async fn stored(ctx: &SyncCtx<'_>, path: &str, data: &[u8]) -> FileState {
+        let (hash, encrypted) =
+            feanorfs_agent_core::crypto::seal(data, ctx.password_str(), path).unwrap();
+        ctx.api
+            .upload_object(ctx.workspace_id(), &hash, encrypted)
+            .await
+            .unwrap();
+        FileState {
+            path: path.into(),
+            hash,
+            size: data.len() as u64,
+            mtime: 0,
+            deleted: false,
+            mode: 0,
+        }
+    }
+
+    async fn submit(ctx: &SyncCtx<'_>, task: &str, path: &str) -> ReviewInput {
+        let engine = SnapshotEngine::new(ctx);
+        let receipt = queue(
+            ctx,
+            QueueInput {
+                agent: Some("reviewer".into()),
+                task: Some(task.into()),
+                paths: vec![path.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let request = receipt.request.unwrap();
+        let base = &receipt.entries[0].job.requested_snapshot;
+        let mut pick = message(
+            "writer",
+            "*",
+            AgentMessageKind::Status,
+            &QueueEvent::Pick {
+                ticket: "a".repeat(64),
+                profile: None,
+            }
+            .encode()
+            .unwrap(),
+        );
+        pick.about_snapshot = Some(base.clone());
+        pick.reply_to = Some(request.clone());
+        send_message(ctx, pick).await.unwrap();
+
+        let mut files = engine.load_files(base).await.unwrap();
+        let name = draft_name(&request).unwrap();
+        let bytes = serde_json::to_vec(&Draft {
+            request: request.clone(),
+            files: [(path.to_string(), "new\n".to_string())].into(),
+        })
+        .unwrap();
+        files.insert(name.clone(), stored(ctx, &name, &bytes).await);
+        let published = engine.publish_server_view(&files, "writer").await.unwrap();
+        let mut reply = message(
+            "writer",
+            "reviewer",
+            AgentMessageKind::Result,
+            "Draft ready",
+        );
+        reply.about_snapshot = Some(published);
+        reply.reply_to = Some(request.clone());
+        send_message(ctx, reply).await.unwrap();
+        ReviewInput {
+            request,
+            apply: None,
+            reject: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_checks_digest_dirty_input_and_replay() {
+        let ws = setup("review-apply").await;
+        let ctx = ws.ctx();
+        let engine = SnapshotEngine::new(&ctx);
+        let mut files = HashMap::new();
+        files.insert(
+            "seed.txt".to_owned(),
+            stored(&ctx, "seed.txt", b"seed").await,
+        );
+        engine
+            .publish_server_view(&files, "reviewer")
+            .await
+            .unwrap();
+        let mut input = submit(&ctx, "edit", "seed.txt").await;
+        let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap();
+        let preview = review(&ctx, input.clone()).await.unwrap();
+        assert!(!preview.stale && preview.diffs[0].contains("+new"));
+        input.apply = Some("0".repeat(64));
+        assert!(review(&ctx, input.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest"));
+        input.apply = Some(preview.digest);
+        std::fs::write(ws.root.join("seed.txt"), "unsynced").unwrap();
+        assert!(review(&ctx, input.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("local file changed"));
+        assert_eq!(ctx.api.get_head(ctx.workspace_id()).await.unwrap(), head);
+        std::fs::write(ws.root.join("seed.txt"), "seed").unwrap();
+        let result = review(&ctx, input.clone()).await.unwrap();
+        let updated = engine.load_files(&result.snapshot.unwrap()).await.unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(
+            updated["seed.txt"].hash,
+            stored(&ctx, "seed.txt", b"new\n").await.hash
+        );
+        assert!(review(&ctx, input)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no pending draft"));
+    }
+
+    #[tokio::test]
+    async fn new_file_and_stale_rejection_preserve_other_work() {
+        let ws = setup("review-reject").await;
+        let ctx = ws.ctx();
+        let engine = SnapshotEngine::new(&ctx);
+        let mut input = submit(&ctx, "code", "nested/new.txt").await;
+        input.apply = Some(review(&ctx, input.clone()).await.unwrap().digest);
+        let accepted = review(&ctx, input).await.unwrap();
+        let files = engine
+            .load_files(&accepted.snapshot.unwrap())
+            .await
+            .unwrap();
+        assert!(files.contains_key("nested/new.txt"));
+        let mut input = submit(&ctx, "code", "second.txt").await;
+        let preview = review(&ctx, input.clone()).await.unwrap();
+        let head = ctx.api.get_head(ctx.workspace_id()).await.unwrap().unwrap();
+        let mut files = engine.load_files(&head).await.unwrap();
+        let other = stored(&ctx, "second.txt", b"concurrent").await;
+        files.insert(other.path.clone(), other.clone());
+        engine
+            .publish_server_view(&files, "reviewer")
+            .await
+            .unwrap();
+        assert!(review(&ctx, input.clone()).await.unwrap().stale);
+        input.apply = Some(preview.digest);
+        assert!(review(&ctx, input.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("source changed"));
+        input.reject = input.apply.take();
+        let rejected = review(&ctx, input).await.unwrap();
+        let files = engine
+            .load_files(&rejected.snapshot.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files["second.txt"].hash, other.hash);
+        assert!(files.contains_key("nested/new.txt"));
+    }
+}

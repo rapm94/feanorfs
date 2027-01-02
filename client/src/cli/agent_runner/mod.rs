@@ -1,9 +1,12 @@
 //! Shared execution loop for configured unattended agent runners.
 
 mod cycle;
+mod discovery;
 mod inbox;
 mod process;
+mod recovery;
 mod remote;
+pub(crate) use recovery::recover;
 mod render;
 
 pub(crate) use cycle::run_worker;
@@ -213,14 +216,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_single_head_change_wakes_the_runner_only_once() {
+        let (_base, store) = setup_active_runner();
+        let mut controller = RunnerControllerHandle::stopped_for_test("unused");
+        let (generation, receiver) = tokio::sync::watch::channel(0);
+        controller.head_generation = receiver;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        generation.send(1).unwrap();
+        let mode = RunnerExecutionMode::Supervised;
+        assert!(
+            !wait_for_head_wakeup(&mut controller, &store, mode, &shutdown)
+                .await
+                .unwrap()
+        );
+        let again = wait_for_head_wakeup(&mut controller, &store, mode, &shutdown);
+        tokio::pin!(again);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut again)
+            .await
+            .is_err());
+        stop.send(true).unwrap();
+        assert!(again.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn closed_controller_generation_reports_failure_without_spinning() {
         let (_base, store) = setup_active_runner();
-        let controller = RunnerControllerHandle::stopped_for_test("injected controller failure");
+        let mut controller =
+            RunnerControllerHandle::stopped_for_test("injected controller failure");
         let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
         let error = tokio::time::timeout(
             Duration::from_millis(250),
             wait_for_head_wakeup(
-                &controller,
+                &mut controller,
                 &store,
                 RunnerExecutionMode::Supervised,
                 &shutdown,
@@ -413,6 +440,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             complete_request_with_remote(
+                None,
                 &store,
                 &session,
                 "worker",
@@ -463,6 +491,7 @@ mod tests {
         let result = tokio::time::timeout_at(
             deadline + Duration::from_millis(100),
             complete_request_with_remote(
+                None,
                 &store,
                 &session,
                 "worker",
@@ -514,6 +543,7 @@ mod tests {
         let expected_result_snapshot = request.about_snapshot.clone();
 
         let result = complete_request_with_remote(
+            None,
             &store,
             &session,
             "worker",
@@ -559,6 +589,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflicting_terminals_require_attention_without_another_publication() {
+        let (base, store) = setup_active_runner();
+        let session = store
+            .execution_session(base.path(), RunnerExecutionMode::Supervised)
+            .unwrap();
+        let (launch, request) = begin_active_request(&session);
+        let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let result = complete_request_with_remote(
+            None,
+            &store,
+            &session,
+            "worker",
+            &launch,
+            &request,
+            ProcessOutcome::Exited,
+            RunnerExecutionMode::Supervised,
+            &shutdown,
+            None,
+            Some(request.about_snapshot.clone()),
+            || {
+                std::future::ready(Ok(feanorfs_common::AgentInboxResult {
+                    cursor: id('d'),
+                    cursor_reset: false,
+                    messages: vec![
+                        terminal_for(&request, id('c'), AgentMessageKind::Result),
+                        terminal_for(&request, id('d'), AgentMessageKind::Blocked),
+                    ],
+                }))
+            },
+            |_, _| async { panic!("must not publish another terminal") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, CycleOutcome::NeedsAttention);
+        assert_delivery_unknown(&store, &launch, true);
+    }
+
+    #[tokio::test]
     async fn result_for_pre_final_snapshot_falls_back_to_blocked() {
         let (base, store) = setup_active_runner();
         let session = store
@@ -574,6 +642,7 @@ mod tests {
         let sends = Arc::clone(&send_attempts);
 
         let result = complete_request_with_remote(
+            None,
             &store,
             &session,
             "worker",
@@ -635,6 +704,7 @@ mod tests {
         let about_snapshot = request.about_snapshot.clone();
 
         let result = complete_request_with_remote(
+            None,
             &store,
             &session,
             "worker",
@@ -699,6 +769,7 @@ mod tests {
         let cursors = [id('c'), id('d'), id('e'), id('f'), id('7')];
 
         let result = complete_request_with_remote(
+            None,
             &store,
             &session,
             "worker",
@@ -744,6 +815,7 @@ mod tests {
         let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
 
         let result = complete_request_with_remote(
+            None,
             &store,
             &session,
             "worker",

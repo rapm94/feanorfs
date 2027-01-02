@@ -26,6 +26,9 @@ pub(super) enum ProcessOutcome {
     StartFailure,
     StdinFailure,
     Exited,
+    Unsuccessful,
+    CheckPassed,
+    CheckFailed,
     Timeout,
     Cancellation,
 }
@@ -35,7 +38,11 @@ impl ProcessOutcome {
         match self {
             Self::StartFailure => "runner blocked: process start failed",
             Self::StdinFailure => "runner blocked: invocation delivery failed",
-            Self::Exited => "runner blocked: process exited without a correlated terminal",
+            Self::Exited | Self::Unsuccessful => {
+                "runner blocked: process exited without a correlated terminal"
+            }
+            Self::CheckPassed => "runner blocked: verification snapshot no longer current",
+            Self::CheckFailed => "runner blocked: snapshot preparation or verification failed",
             Self::Timeout => "runner blocked: execution timed out",
             Self::Cancellation => "runner blocked: execution cancelled",
         }
@@ -62,6 +69,13 @@ pub(super) async fn run_configured_process(
     mode: RunnerExecutionMode,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<ProcessOutcome> {
+    if config
+        .verification
+        .as_ref()
+        .is_some_and(|policy| !policy.permits_launch())
+    {
+        return Ok(ProcessOutcome::CheckFailed);
+    }
     #[cfg(all(unix, not(test)))]
     let wrapper_program = std::env::current_exe().context("locate feanorfs startup wrapper")?;
     #[cfg(all(unix, not(test)))]
@@ -76,6 +90,11 @@ pub(super) async fn run_configured_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if config.verification.is_some() {
+        // Ordinary checkers receive no request body or control-plane variables.
+        crate::cli::agent_live::checker_environment(&mut command);
+        command.stdin(Stdio::null());
+    }
     if process_tree::configure_process_group(&mut command).is_err() {
         return Ok(ProcessOutcome::StartFailure);
     }
@@ -133,6 +152,17 @@ pub(super) async fn run_configured_process(
         child.terminate().await;
         return Ok(ProcessOutcome::StartFailure);
     }
+    // Acquiring process ownership and recording the session can take long
+    // enough to cross the launch expiry. Recheck before releasing the gate.
+    if config
+        .verification
+        .as_ref()
+        .is_some_and(|policy| !policy.permits_launch())
+    {
+        drop(startup_gate);
+        child.terminate().await;
+        return Ok(ProcessOutcome::CheckFailed);
+    }
     #[cfg(unix)]
     let release_result = startup_gate.release();
     #[cfg(windows)]
@@ -146,6 +176,10 @@ pub(super) async fn run_configured_process(
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs);
+    if config.verification.is_some() {
+        return wait_for_child_until(&mut child, deadline, || should_stop(store, mode, shutdown))
+            .await;
+    }
     let Some(stdin) = child.take_stdin() else {
         child.terminate().await;
         return Ok(ProcessOutcome::StdinFailure);
@@ -230,14 +264,18 @@ pub(super) async fn wait_for_child_until(
         }
         let poll_until = deadline.min(now + CONTROL_POLL);
         match child.poll_until(poll_until).await {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
                 child.cleanup_process_tree_after_exit().await;
-                return Ok(ProcessOutcome::Exited);
+                return Ok(if status.success() {
+                    ProcessOutcome::Exited
+                } else {
+                    ProcessOutcome::Unsuccessful
+                });
             }
             Ok(None) => {}
             Err(_) => {
                 child.force_reap().await;
-                return Ok(ProcessOutcome::Exited);
+                return Ok(ProcessOutcome::Unsuccessful);
             }
         }
     }

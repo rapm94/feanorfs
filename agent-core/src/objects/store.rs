@@ -120,8 +120,8 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     /// `base_root`, so a small edit costs `O(k · depth)` objects instead of a
     /// whole-tree rebuild.
     ///
-    /// `target_files` is the complete target view: a dirty path absent from it
-    /// (or marked deleted) is removed from the tree.
+    /// The caller supplies every changed file path and the complete target
+    /// view. An absent or tombstoned file removes only a leaf, never a subtree.
     ///
     /// Returns `Ok(None)` when the splice cannot be proven equivalent to a
     /// full canonical rebuild — empty/unsafe paths, file/directory collisions,
@@ -133,43 +133,54 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         dirty_paths: &[String],
         target_files: &HashMap<String, FileState>,
     ) -> Result<Option<PreparedTreeBundle>> {
-        let mut ops: BTreeMap<String, Option<FileState>> = BTreeMap::new();
+        self.splice_with_budget(base_root, dirty_paths, target_files, SpliceBudget::FULL)
+            .await
+    }
+
+    async fn splice_with_budget(
+        &self,
+        base_root: &str,
+        dirty_paths: &[String],
+        target_files: &HashMap<String, FileState>,
+        mut budget: SpliceBudget,
+    ) -> Result<Option<PreparedTreeBundle>> {
+        let mut ops = BTreeMap::new();
         for path in dirty_paths {
+            if ops.contains_key(path) {
+                continue;
+            }
             if !is_safe_rel_path(path)
                 || path.split('/').count() > MAX_TREE_DEPTH
-                || path.split('/').any(|part| part.is_empty() || part == ".")
+                || ops.len() >= MAX_TREE_OUTPUT_PATHS
+                || !budget.charge_path(path)
             {
                 return Ok(None);
             }
-            ops.insert(
-                path.clone(),
-                target_files
-                    .get(path)
-                    .filter(|state| !state.deleted)
-                    .cloned(),
-            );
+            let target = target_files.get(path);
+            if target.is_some_and(|state| state.path != *path) {
+                return Ok(None);
+            }
+            ops.insert(path.clone(), target.filter(|state| !state.deleted));
         }
-        if ops.is_empty() || ops.len() > MAX_TREE_OUTPUT_PATHS {
+        if ops.is_empty() {
             return Ok(None);
         }
         // A file cannot replace an ancestor of another edit without a full
         // canonical rebuild that resolves the file/directory transition.
+        let mut dirs = BTreeSet::from([String::new()]);
         for path in ops.keys() {
             for (index, _) in path.match_indices('/') {
-                if ops.contains_key(&path[..index]) {
+                let ancestor = &path[..index];
+                if ops.contains_key(ancestor) {
                     return Ok(None);
                 }
+                if !dirs.contains(ancestor) {
+                    if dirs.len() >= MAX_TREE_OBJECTS || !budget.charge_path(ancestor) {
+                        return Ok(None);
+                    }
+                    dirs.insert(ancestor.to_string());
+                }
             }
-        }
-        let mut dirs: BTreeSet<String> = BTreeSet::new();
-        dirs.insert(String::new());
-        for path in ops.keys() {
-            for (index, _) in path.match_indices('/') {
-                dirs.insert(path[..index].to_string());
-            }
-        }
-        if dirs.len() > MAX_TREE_OBJECTS {
-            return Ok(None);
         }
 
         // Resolve the base tree id for every touched directory. A path whose
@@ -179,19 +190,13 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         let Ok(root_tree) = self.get_tree(base_root).await else {
             return Ok(None);
         };
-        if has_conflict(&root_tree) {
+        if !budget.charge_tree(&root_tree) || has_conflict(&root_tree) {
             return Ok(None);
         }
         base_ids.insert(String::new(), base_root.to_string());
         base_trees.insert(String::new(), root_tree);
-        let mut ascending = dirs.iter().cloned().collect::<Vec<_>>();
-        ascending.sort_by(|left, right| {
-            left.matches('/')
-                .count()
-                .cmp(&right.matches('/').count())
-                .then_with(|| left.cmp(right))
-        });
-        for dir in &ascending {
+        // Every parent sorts before its descendants in the path set.
+        for dir in &dirs {
             if dir.is_empty() {
                 continue;
             }
@@ -199,15 +204,20 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             let Some(parent_tree) = base_trees.get(parent) else {
                 continue;
             };
-            let Some(entry) = parent_tree.entries.iter().find(|entry| entry.name == name) else {
+            let Ok(index) = parent_tree
+                .entries
+                .binary_search_by(|entry| entry.name.as_str().cmp(name))
+            else {
                 continue;
             };
+            let entry = &parent_tree.entries[index];
             match entry.kind {
                 TreeEntryKind::Dir => {
                     let Ok(tree) = self.get_tree(&entry.hash).await else {
                         return Ok(None);
                     };
-                    if has_conflict(&tree) {
+                    if tree.entries.is_empty() || !budget.charge_tree(&tree) || has_conflict(&tree)
+                    {
                         return Ok(None);
                     }
                     base_ids.insert(dir.clone(), entry.hash.clone());
@@ -233,25 +243,16 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
                 .or_default()
                 .push(path.clone());
         }
-        let mut descending = dirs.iter().cloned().collect::<Vec<_>>();
-        descending.sort_by(|left, right| {
-            right
-                .matches('/')
-                .count()
-                .cmp(&left.matches('/').count())
-                .then_with(|| right.cmp(left))
-        });
         let mut modified: HashMap<String, String> = HashMap::new();
         let mut pruned = HashSet::new();
         let mut trees: HashMap<String, Tree> = HashMap::new();
         let mut ciphertexts: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
-        for dir in &descending {
+        for dir in dirs.iter().rev() {
             let mut entries: BTreeMap<String, TreeEntry> = base_trees
-                .get(dir)
+                .remove(dir)
                 .map(|tree| {
                     tree.entries
-                        .iter()
-                        .cloned()
+                        .into_iter()
                         .map(|entry| (entry.name.clone(), entry))
                         .collect()
                 })
@@ -275,15 +276,12 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             }
             for path in ops_by_dir.get(dir).map(Vec::as_slice).unwrap_or_default() {
                 let name = parent_and_name(path).1;
+                if entries.get(name).is_some_and(TreeEntry::is_dir) {
+                    return Ok(None);
+                }
                 match ops.get(path).context("splice operation disappeared")? {
                     Some(file) => {
                         if file.mode != 0 && file.mode != EXECUTABLE_MODE {
-                            return Ok(None);
-                        }
-                        if entries
-                            .get(name)
-                            .is_some_and(|entry| entry.kind == TreeEntryKind::Dir)
-                        {
                             return Ok(None);
                         }
                         entries.insert(
@@ -650,17 +648,15 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         // A closure that lists an ancestor has its history or left it out on
         // purpose. The ancestor's own, older closure (an idle agent's base)
         // would add back what the hub may have deleted since.
-        for (snapshot_id, closure) in &accepted {
-            let covered = accepted.iter().any(|(other, listed)| {
-                other != snapshot_id && listed.binary_search(snapshot_id).is_ok()
-            });
-            if !covered {
-                found.hashes.extend(closure.iter().cloned());
+        for index in accepted_roots(id, &accepted)? {
+            for hash in &accepted[index].1 {
+                found.hashes.insert(hash.clone());
+                if found.hashes.len() > limits.entries {
+                    return Ok(None);
+                }
             }
         }
-        if found.hashes.len() > limits.entries {
-            return Ok(None);
-        }
+        drop(accepted);
         snapshots.retain(|(snapshot_id, _)| !found.hashes.contains(snapshot_id));
 
         let reused = !found.hashes.is_empty();
@@ -900,8 +896,9 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
             .walk_reachability(id, cut)
             .await?
             .context("cut snapshot reachability did not fit")?;
-        // The failed attempt already re-uploaded every cached object, and the
-        // cut closure is a subset of it, so a plain upload suffices here.
+        // A trimmed list can omit a direct parent's tree. The fresh cut can
+        // name it again, so require a separate acceptance before recording
+        // the floor. Never repeat the repair loop for this cut.
         self.ctx
             .api
             .upload_manifest(self.ctx.workspace_id(), id, &shallow)
@@ -932,6 +929,11 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
         budget: u64,
     ) -> Result<(Vec<String>, Option<String>)> {
         let known = hashes.iter().map(String::as_str).collect::<HashSet<_>>();
+        ensure!(known.contains(id), "history manifest is missing its head");
+        ensure!(
+            known.len() <= REACHABILITY_LIMITS.entries,
+            "oversized history manifest"
+        );
         let mut whole = crate::object_gc::referenced_snapshots(&self.ctx.state_dir()?)?;
         whole.insert(id.to_string());
         let mut found = Reachable::new(REACHABILITY_LIMITS);
@@ -950,7 +952,15 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
                 snapshot.root,
             ));
         }
-        let head_root = snapshots.first().map(|(_, _, root)| root.clone());
+        let head_root = snapshots
+            .first()
+            .context("missing head snapshot")?
+            .2
+            .clone();
+        ensure!(
+            known.contains(head_root.as_str()),
+            "history manifest is missing the head tree"
+        );
         snapshots
             .sort_by_key(|(whole, created_at_ms, _)| std::cmp::Reverse((*whole, *created_at_ms)));
 
@@ -971,7 +981,7 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
                     false
                 }
                 // Another computer trimmed this tree and the hub deleted it.
-                Err(error) if is_pruned(&error) && head_root.as_ref() != Some(&root) => false,
+                Err(error) if is_pruned(&error) && head_root != root => false,
                 Err(error) => return Err(error),
             };
             if !kept {
@@ -984,6 +994,13 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
                 break;
             }
         }
+        ensure!(
+            found
+                .hashes
+                .iter()
+                .all(|hash| known.contains(hash.as_str())),
+            "history trim would introduce objects outside the accepted manifest"
+        );
         let mut hashes = found.hashes.into_iter().collect::<Vec<_>>();
         hashes.sort_unstable();
         Ok((hashes, dropped))
@@ -1126,6 +1143,36 @@ impl<'ctx, 'a> ObjectStore<'ctx, 'a> {
     }
 }
 
+/// Charge paths once, but count a shared tree's entries at every touched
+/// prefix. Each occurrence must be expanded and rewritten separately.
+struct SpliceBudget {
+    path_bytes: usize,
+    work_items: usize,
+}
+
+impl SpliceBudget {
+    const FULL: Self = Self {
+        path_bytes: MAX_TREE_PATH_BYTES_TOTAL,
+        work_items: MAX_TREE_WORK_ITEMS,
+    };
+
+    fn charge_path(&mut self, path: &str) -> bool {
+        let Some(left) = self.path_bytes.checked_sub(path.len()) else {
+            return false;
+        };
+        self.path_bytes = left;
+        true
+    }
+
+    fn charge_tree(&mut self, tree: &Tree) -> bool {
+        let Some(left) = self.work_items.checked_sub(tree.entries.len() + 1) else {
+            return false;
+        };
+        self.work_items = left;
+        true
+    }
+}
+
 /// Splits a `/`-normalized relative path into its parent prefix and name.
 fn parent_and_name(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -1167,6 +1214,64 @@ pub(crate) async fn cached_object(
         return Ok(None);
     }
     Ok(Some(bytes))
+}
+
+/// Keep only lists not covered by a more recent list. A legitimate trim may
+/// omit transitive ancestors, so requiring all IDs in the union is incorrect.
+/// Check the coverage graph itself for cycles before trusting any omissions.
+fn accepted_roots(head: &str, lists: &[(String, Vec<String>)]) -> Result<Vec<usize>> {
+    if lists.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (_, hashes) in lists {
+        ensure!(
+            hashes
+                .binary_search_by(|hash| hash.as_str().cmp(head))
+                .is_err(),
+            "accepted ancestor closure contains the current head"
+        );
+    }
+    if lists.len() == 1 {
+        return Ok(vec![0]);
+    }
+
+    let index: HashMap<_, _> = lists
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.as_str(), i))
+        .collect();
+    let covered = |i: usize| {
+        lists[i]
+            .1
+            .iter()
+            .filter_map(|hash| index.get(hash.as_str()).copied())
+            .filter(move |&j| j != i)
+    };
+    let mut incoming = vec![0_usize; lists.len()];
+    for i in 0..lists.len() {
+        for j in covered(i) {
+            incoming[j] += 1;
+        }
+    }
+    let mut order = (0..lists.len())
+        .filter(|&i| incoming[i] == 0)
+        .collect::<Vec<_>>();
+    let roots = order.len();
+    let mut next = 0;
+    while order.len() < lists.len() {
+        let &i = order
+            .get(next)
+            .context("cyclic accepted snapshot closures")?;
+        next += 1;
+        for j in covered(i) {
+            incoming[j] -= 1;
+            if incoming[j] == 0 {
+                order.push(j);
+            }
+        }
+    }
+    order.truncate(roots);
+    Ok(order)
 }
 
 /// Aggregate bounds of one reachability walk.
@@ -1574,6 +1679,103 @@ mod splice_tests {
     }
 
     #[tokio::test]
+    async fn splice_never_deletes_a_directory_for_a_missing_file() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let live = [file("src/a", "a"), file("src/b", "b")];
+        let root = base_root(&store, &live).await;
+
+        // A dirty leaf that does not occur in the target is normally a delete.
+        // "src" is not a leaf, so this must not drop both unchanged children.
+        assert!(splice(&store, &root, &["src"], &live).await.is_none());
+        let mut target = live.to_vec();
+        target.push(FileState {
+            deleted: true,
+            ..file("src", "old")
+        });
+        assert!(splice(&store, &root, &["src"], &target).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_the_dirty_key_disagrees_with_its_file() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let root = base_root(&store, &[]).await;
+        let target = HashMap::from([("a".to_string(), file("b", "new"))]);
+
+        assert!(store
+            .splice_dirty_paths(&root, &["a".to_string()], &target)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn splice_charges_shared_trees_per_prefix_and_deduplicates_dirty_paths() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let live = [
+            file("a/x", "x"),
+            file("a/y", "y"),
+            file("b/x", "x"),
+            file("b/y", "y"),
+        ];
+        let target = view(&live);
+        let root = base_root(&store, &live).await;
+        let dirty = ["a/x", "a/y", "b/x", "a/x"].map(String::from);
+
+        // Three directories of two entries each, despite only two distinct
+        // objects. Unique paths consume 3 + 3 + 3 bytes, plus "a" and "b".
+        for (work_items, path_bytes) in [(8, 11), (9, 10), (9, 11)] {
+            let result = store
+                .splice_with_budget(
+                    &root,
+                    &dirty,
+                    &target,
+                    SpliceBudget {
+                        work_items,
+                        path_bytes,
+                    },
+                )
+                .await
+                .unwrap();
+            if (work_items, path_bytes) == (9, 11) {
+                let unchanged = result.unwrap();
+                assert_eq!(unchanged.root, root);
+                assert!(unchanged.trees.is_empty() && unchanged.ciphertexts.is_empty());
+            } else {
+                assert!(result.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_for_missing_or_empty_child_trees() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let empty = store.put_tree(&Tree::default()).await.unwrap();
+        for hash in [empty, "0".repeat(64)] {
+            let root = store
+                .put_tree(&Tree {
+                    entries: vec![TreeEntry {
+                        name: "src".to_string(),
+                        kind: TreeEntryKind::Dir,
+                        hash,
+                        size: 0,
+                        mode: 0,
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(splice(&store, &root, &["src/a"], &[]).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn splice_falls_back_when_an_ancestor_is_a_file() {
         let fixture = Fixture::new().await;
         let ctx = fixture.ctx();
@@ -1597,11 +1799,7 @@ mod splice_tests {
             .is_none());
     }
 
-    #[tokio::test]
-    async fn splice_falls_back_when_a_touched_directory_has_a_conflict() {
-        let fixture = Fixture::new().await;
-        let ctx = fixture.ctx();
-        let store = ObjectStore::new(&ctx);
+    fn conflicted_directory() -> TreeBundle {
         let ordinary = file("dir/conflicted.txt", "ours");
         let theirs = FileState {
             hash: hash_bytes(b"theirs"),
@@ -1613,12 +1811,19 @@ mod splice_tests {
             Some(ordinary.clone()),
             Some(theirs),
         );
-        let bundle = feanorfs_common::flat_to_tree_with_conflicts(
+        feanorfs_common::flat_to_tree_with_conflicts(
             &view(&[file("dir/other.txt", "other")]),
             &[conflict],
         )
-        .unwrap();
-        let root = store.put_bundle(&bundle).await.unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_a_touched_directory_has_a_conflict() {
+        let fixture = Fixture::new().await;
+        let ctx = fixture.ctx();
+        let store = ObjectStore::new(&ctx);
+        let root = store.put_bundle(&conflicted_directory()).await.unwrap();
         let target = [
             file("dir/other.txt", "changed"),
             file("dir/conflicted.txt", "ours"),

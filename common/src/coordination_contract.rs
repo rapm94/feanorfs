@@ -30,7 +30,7 @@ pub const COORDINATION_TEXT_BYTES: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleKind {
-    /// One `ffwork1` proposal (task scope).
+    /// One `ffwork1` proposal (task scope) or active `ffqueue1` request.
     Task,
     /// One pending file conflict and its `ffres1` resolution job, if any.
     Conflict,
@@ -281,6 +281,69 @@ pub fn parse_capability_announcement(body: &str) -> Option<Vec<String>> {
     (canonical == announcement.capabilities).then_some(canonical)
 }
 
+/// A broadcast status probe. A reply is a direct status referencing its snapshot.
+pub const WORKER_PROBE: &str = "ffworker1:probe";
+const WORKER_PREFIX: &str = "ffworker1:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Idle,
+    Busy,
+    Waiting,
+    Expired,
+    NeedsAttention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReply {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tasks: crate::queue_contract::TaskCatalog,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profiles: crate::queue_contract::TaskProfiles,
+    pub capabilities: Vec<String>,
+    pub state: Availability,
+    pub pending: usize,
+    pub active_request: Option<String>,
+}
+
+impl WorkerReply {
+    /// Encode a redacted discovery reply with canonical capabilities.
+    ///
+    /// # Errors
+    /// Invalid capabilities, request identities and inconsistent queue states are refused.
+    pub fn encode(&self) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            crate::queue_contract::validate_profiles(&self.tasks, &self.profiles).is_ok()
+                && !self.capabilities.is_empty()
+                && crate::normalize_capabilities(&self.capabilities)? == self.capabilities
+                && self
+                    .active_request
+                    .as_deref()
+                    .is_none_or(|id| self.pending > 0 && crate::is_valid_hash(id))
+                && match self.state {
+                    Availability::Idle => self.pending == 0,
+                    Availability::Busy => self.pending > 0,
+                    Availability::Waiting => self.pending > 0 && self.active_request.is_none(),
+                    Availability::Expired | Availability::NeedsAttention => true,
+                },
+            "invalid worker reply"
+        );
+        Ok(format!("{WORKER_PREFIX}{}", serde_json::to_string(self)?))
+    }
+
+    /// Accept only a bounded, canonical discovery reply.
+    #[must_use]
+    pub fn parse(body: &str) -> Option<Self> {
+        if body.len() > crate::AGENT_MESSAGE_MAX_BODY_BYTES {
+            return None;
+        }
+        let reply: Self = serde_json::from_str(body.strip_prefix(WORKER_PREFIX)?).ok()?;
+        (reply.encode().ok()? == body).then_some(reply)
+    }
+}
+
 /// One agent and the capabilities it advertised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterEntry {
@@ -381,6 +444,9 @@ pub struct DoneInput {
     /// claimed that was not reported).
     #[serde(default)]
     pub verification_status: Option<crate::WorkVerificationStatus>,
+    /// Pin verification to the exact snapshot inspected by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspected_snapshot: Option<String>,
     /// Seconds to wait for edits to land (default 300, maximum 600).
     #[serde(default)]
     pub wait_seconds: Option<u64>,

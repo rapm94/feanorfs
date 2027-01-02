@@ -22,6 +22,7 @@ use feanorfs_common::{
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_SEND_RETRIES: usize = 8;
+const MAX_MOVING_HEAD_RETRIES: usize = 32;
 const MAX_SIGNAL_SCAN: usize = 10_000;
 
 /// Result of attempting to append one signal against an exact observed head.
@@ -67,6 +68,17 @@ pub async fn send_message(
     #[cfg_attr(not(feature = "coordination"), allow(unused_mut))] mut input: AgentMessageInput,
 ) -> Result<AgentSendResult> {
     ensure_signal_format(ctx)?;
+    #[cfg(feature = "coordination")]
+    if let Some(capability) = input.to.strip_prefix("live:") {
+        ensure!(
+            input.kind == feanorfs_common::AgentMessageKind::Request && input.reply_to.is_none(),
+            "live capability routing requires a new request"
+        );
+        let sender = resolve_sender(input.from.as_deref())?;
+        let agent = crate::workers::resolve_live(ctx, &sender, capability).await?;
+        input.to.clone_from(&agent);
+        return send_direct(ctx, input, Some(agent)).await;
+    }
     let routed_to = match input
         .to
         .strip_prefix(feanorfs_common::CAPABILITY_RECIPIENT_PREFIX)
@@ -86,12 +98,21 @@ pub async fn send_message(
         }
         None => None,
     };
+    send_direct(ctx, input, routed_to).await
+}
+
+pub(crate) async fn send_direct(
+    ctx: &SyncCtx<'_>,
+    input: AgentMessageInput,
+    routed_to: Option<String>,
+) -> Result<AgentSendResult> {
+    ensure_signal_format(ctx)?;
     let engine = SnapshotEngine::new(ctx);
     let initial_head = ctx.api.get_head(ctx.workspace_id()).await?;
     let prepared = prepare_message(ctx, input, initial_head.as_deref()).await?;
 
     let mut expected = initial_head;
-    for _ in 0..MAX_SEND_RETRIES {
+    for attempt in 0..MAX_MOVING_HEAD_RETRIES {
         let Some(parent) = &expected else {
             bail!("workspace head disappeared while sending signal");
         };
@@ -117,7 +138,23 @@ pub async fn send_message(
                     routed_to,
                 });
             }
-            SwapHeadResult::Conflict(current) => expected = current,
+            SwapHeadResult::Conflict(current) => {
+                if current == expected && attempt + 1 >= MAX_SEND_RETRIES {
+                    break;
+                }
+                expected = current;
+                if attempt > 0 && attempt + 1 < MAX_MOVING_HEAD_RETRIES {
+                    // Back off only on a definite rejection. Re-read after the
+                    // delay so competing writers do not race a stale parent.
+                    let stagger = blake3::hash(candidate.as_bytes()).as_bytes()[0] as u64;
+                    let window = 16_u64 << attempt.min(5);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        1 + stagger * window / 256,
+                    ))
+                    .await;
+                    expected = ctx.api.get_head(ctx.workspace_id()).await?;
+                }
+            }
         }
     }
     Err(crate::agent::continuous::retryable_volatility_failure(
@@ -159,7 +196,8 @@ pub async fn send_message_if_head(
     match ctx
         .api
         .swap_head(ctx.workspace_id(), Some(expected_head), &candidate)
-        .await?
+        .await
+        .context(SignalOutcomeUnknown)?
     {
         SwapHeadResult::Swapped => Ok(HeadConditionalSendResult::Sent(AgentSendResult {
             message_id: candidate,
@@ -279,6 +317,16 @@ pub async fn signals_since(
     collect_signals(ctx, after, None, limit.min(AGENT_INBOX_MAX_LIMIT)).await
 }
 
+// Queue scans retain the full bounded head window. Ordinary inbox limits
+// would make an old, unrelated thousandth signal stall all new pickups.
+#[cfg(feature = "coordination")]
+pub(crate) async fn queue_window(
+    ctx: &SyncCtx<'_>,
+    after: Option<&str>,
+) -> Result<AgentInboxResult> {
+    collect_signals(ctx, after, None, MAX_SIGNAL_SCAN).await
+}
+
 async fn collect_signals(
     ctx: &SyncCtx<'_>,
     after: Option<&str>,
@@ -395,26 +443,9 @@ async fn collect_signals(
         if cursor_ancestry.contains(&id) {
             continue;
         }
-        let snapshot = &loaded_snapshots[&id];
-        if let Some(message) = &snapshot.message {
-            if let Some(payload) = parse_agent_message(message) {
-                if snapshot.author == "*" || validate_name(&snapshot.author).is_err() {
-                    continue;
-                }
-                let matches = recipient.is_none_or(|r| payload.to == r || payload.to == "*");
-                if matches {
-                    messages.push(AgentMessage {
-                        message_id: id,
-                        from: snapshot.author.clone(),
-                        to: payload.to,
-                        kind: payload.kind,
-                        body: payload.body,
-                        about_snapshot: payload.about_snapshot,
-                        reply_to: payload.reply_to,
-                        created_at_ms: snapshot.created_at_ms,
-                        about_workspace: payload.about_workspace,
-                    });
-                }
+        if let Some(message) = signal(&id, &loaded_snapshots[&id]) {
+            if recipient.is_none_or(|r| message.to == r || message.to == "*") {
+                messages.push(message);
             }
         }
     }
@@ -431,6 +462,24 @@ async fn collect_signals(
         cursor: head,
         cursor_reset,
         messages,
+    })
+}
+
+pub(crate) fn signal(id: &str, snapshot: &Snapshot) -> Option<AgentMessage> {
+    let payload = parse_agent_message(snapshot.message.as_deref()?)?;
+    if snapshot.author == "*" || validate_name(&snapshot.author).is_err() {
+        return None;
+    }
+    Some(AgentMessage {
+        message_id: id.to_owned(),
+        from: snapshot.author.clone(),
+        to: payload.to,
+        kind: payload.kind,
+        body: payload.body,
+        about_snapshot: payload.about_snapshot,
+        reply_to: payload.reply_to,
+        created_at_ms: snapshot.created_at_ms,
+        about_workspace: payload.about_workspace,
     })
 }
 

@@ -50,7 +50,7 @@ pub fn build_ctx_or_fallback<'a>(
 }
 
 /// The working copy this pass agreed on: its own scan plus the remote changes
-/// it applied (all of them, or the pass failed). Publishing a second scan
+/// it applied. A push can leave remote changes pending. Publishing a second scan
 /// instead would name edits made meanwhile whose content was never uploaded;
 /// the hub rejects that manifest, which forces a full re-upload. Those edits
 /// belong to the next pass.
@@ -73,6 +73,29 @@ fn agreed_view(
         }
     }
     files
+}
+
+/// Copy the live view of selected paths, treating both tombstones and
+/// missing entries as deletions. The caller supplies conflict-gated paths.
+fn replace_paths<'p>(
+    target: &mut HashMap<String, FileState>,
+    source: &HashMap<String, FileState>,
+    paths: impl IntoIterator<Item = &'p String>,
+) {
+    for path in paths {
+        match source.get(path).filter(|file| !file.deleted) {
+            Some(file) => {
+                target.insert(path.clone(), file.clone());
+            }
+            None => {
+                target.remove(path);
+            }
+        }
+    }
+}
+
+fn has_incoming(response: &SyncResponse) -> bool {
+    !response.download_required.is_empty() || !response.delete_local.is_empty()
 }
 
 /// Publishes the finished pass and returns the head it agreed on (format v3).
@@ -112,6 +135,20 @@ async fn finish_sync_pass(
             }
             return Ok(expected);
         }
+        // A blocked path keeps its previous base. Validate that view before
+        // CAS: a pending file can collide with a newly created descendant
+        // even when the file has already been deleted from the hub.
+        let conflict_base = if mode == SyncMode::Push && !conflict_paths.is_empty() {
+            let mut agreed = current_files.clone();
+            let previous = snapshots.load_last_synced().await?;
+            replace_paths(&mut agreed, &previous, conflict_paths);
+            feanorfs_common::flat_to_tree(&agreed)
+                .context("pending conflict would cause a file/directory collision in the sync base")
+                .map_err(crate::agent::continuous::conflict_failure)?;
+            Some(agreed)
+        } else {
+            None
+        };
         let committed = match prepared {
             // `validate_final_candidate` built exactly this pass's candidate.
             Some(prepared) if current_root.as_deref() == Some(prepared.root.as_str()) => {
@@ -132,16 +169,7 @@ async fn finish_sync_pass(
             }
             None => {
                 let mut candidate_files = current_files.clone();
-                for path in conflict_paths {
-                    match head_files.get(path) {
-                        Some(state) => {
-                            candidate_files.insert(path.clone(), state.clone());
-                        }
-                        None => {
-                            candidate_files.remove(path);
-                        }
-                    }
-                }
+                replace_paths(&mut candidate_files, &head_files, conflict_paths);
                 let root = snapshots.candidate_root(&candidate_files, &head_conflicts)?;
                 if current_root.as_deref() == Some(root.as_str()) {
                     expected.context("unchanged format v3 workspace has no head")?
@@ -163,7 +191,15 @@ async fn finish_sync_pass(
         ctx.api
             .ensure_workspace_format_v3(ctx.workspace_id())
             .await?;
-        if conflict_paths.is_empty() {
+        if let Some(agreed) = conflict_base {
+            snapshots.snapshot_local_view(&current_files, "you").await?;
+            snapshots.record_last_synced(&agreed, "sync").await?;
+        } else if mode == SyncMode::Push && has_incoming(response) {
+            // The head includes changes we haven't received. The scan has
+            // the previous agreement there and the new uploads elsewhere.
+            let workspace = snapshots.snapshot_local_view(&current_files, "you").await?;
+            snapshots.record_last_synced_ref(&workspace).await?;
+        } else if conflict_paths.is_empty() {
             snapshots.record_committed_refs(&committed).await?;
         } else {
             snapshots.snapshot_local_view(&current_files, "you").await?;
@@ -283,9 +319,7 @@ pub async fn run_sync_pass(
 /// When the server metadata regressed to an older mtime than the last agreed
 /// state while the local file still matches that agreed state (restored server
 /// backup, clock skew), restore the agreed bytes instead of mass-downloading
-/// the stale version. Format-v3 snapshots flatten mtimes to 0 on both sides so
-/// this is a no-op there; hash-based reconciliation and the conflict gate own
-/// v3 rollback protection.
+/// the stale version. Only legacy formats have comparable server mtimes.
 fn promote_rollback_restores(
     response: &mut SyncResponse,
     local_files: &HashMap<String, FileState>,
@@ -309,6 +343,36 @@ fn promote_rollback_restores(
     response.upload_required.extend(restore_paths);
     response.upload_required.sort_unstable();
     response.upload_required.dedup();
+}
+
+/// An explicit push can repair a restored hub, but only when the negotiated
+/// head is a proven strict ancestor of our base. Conflicts have already been
+/// removed from every bucket. An unproven rollback is an ordinary push.
+async fn promote_v3_rollback_restores(
+    ctx: &SyncCtx<'_>,
+    response: &mut SyncResponse,
+    negotiated_head: Option<&str>,
+) -> Result<()> {
+    let Some(head) = negotiated_head.filter(|_| has_incoming(response)) else {
+        return Ok(());
+    };
+    let snapshots = crate::snapshot::SnapshotEngine::new(ctx);
+    let Some(base) = snapshots.last_synced_id().await? else {
+        return Ok(());
+    };
+    if snapshots
+        .head_is_rollback(&base, head)
+        .await
+        .unwrap_or(false)
+    {
+        response
+            .upload_required
+            .extend(response.download_required.drain(..).map(|file| file.path));
+        response.upload_required.append(&mut response.delete_local);
+        response.upload_required.sort_unstable();
+        response.upload_required.dedup();
+    }
+    Ok(())
 }
 
 /// True when a hub rejected a reachability manifest because a referenced blob
@@ -431,8 +495,8 @@ async fn run_sync_pass_once(
         None => crate::local::scan_local_directory(ctx.base, ctx.db, ctx.password()).await?,
     };
     tracing::debug!("Scanned {} entries", local_files.len());
-    // A format-v3 publish writes exactly the agreed view, so the pre-negotiation
-    // local ref is redundant there. Legacy transports and pulls use it to
+    // A format-v3 publish records its own scan after a successful pass.
+    // Legacy transports and pulls use the pre-negotiation local ref to
     // anchor the working copy before reconciling.
     if ctx.format_version() < 3 || mode == SyncMode::Pull {
         crate::snapshot::SnapshotEngine::new(ctx)
@@ -444,8 +508,12 @@ async fn run_sync_pass_once(
         conflicts::negotiate_sync_with_conflict_gate(ctx, &local_files, true).await?;
     pause_sync_test(ctx, "after-negotiate").await?;
     if mode == SyncMode::Push {
-        let last_synced = conflicts::load_last_synced_snapshot(ctx).await?;
-        promote_rollback_restores(&mut response, &local_files, &last_synced);
+        if ctx.format_version() >= 3 {
+            promote_v3_rollback_restores(ctx, &mut response, negotiated_head.as_deref()).await?;
+        } else {
+            let last_synced = conflicts::load_last_synced_snapshot(ctx).await?;
+            promote_rollback_restores(&mut response, &local_files, &last_synced);
+        }
     }
     validate_cross_direction_structure(&response)?;
     let prepared = validate_final_candidate(
@@ -506,7 +574,19 @@ async fn run_sync_pass_once(
 
     if mode != SyncMode::Pull {
         outcome.uploads = process_uploads(ctx, &response, &local_files, force_upload_all).await?;
-        outcome.deletes_remote = cleanup_deleted_cache(&local_files, ctx.db).await?;
+        let cleaned = cleanup_deleted_cache(&local_files, ctx.db).await?;
+        // A v3 deletion is an allowed upload with no live source. A cache
+        // tombstone may be blocked, or already gone after an earlier pass.
+        outcome.deletes_remote = if ctx.format_version() >= 3 {
+            let deletes = response
+                .upload_required
+                .iter()
+                .filter(|path| local_files.get(*path).is_none_or(|file| file.deleted))
+                .count();
+            u32::try_from(deletes).unwrap_or(u32::MAX)
+        } else {
+            cleaned
+        };
 
         if ctx.format_version() < 3 && !response.upload_required.is_empty() {
             let post = conflicts::detect_post_upload_collisions(
@@ -524,8 +604,7 @@ async fn run_sync_pass_once(
     }
 
     if mode == SyncMode::Push {
-        outcome.remote_still_pending =
-            !response.download_required.is_empty() || !response.delete_local.is_empty();
+        outcome.remote_still_pending = has_incoming(&response);
     }
 
     tracing::info!(

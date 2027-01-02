@@ -5,7 +5,7 @@ use super::inbox::{
     admit_batch, read_runner_inbox, resolve_next_admission, wait_kind_for, NextAdmission,
 };
 use super::process::{run_configured_process, ProcessOutcome, MAX_INVOCATION_BYTES};
-use super::remote::complete_request;
+use super::remote::{await_remote, complete_request, RemoteOutcome};
 use super::render::{report_attention, require_canonical_workspace};
 use anyhow::{ensure, Context as _};
 use feanorfs_agent_core::{
@@ -73,7 +73,7 @@ pub(crate) async fn run_worker(
     // Continuous reconciliation runs for the configured agent for this
     // worker's lifetime; the runner lifetime lease remains the authority and
     // the controller revalidates its ownership token before every mutation.
-    let controller = spawn_runner_controller(
+    let mut controller = spawn_runner_controller(
         &workspace_root,
         &runner_config.agent,
         RunnerOwnership::from_session(&session),
@@ -81,20 +81,75 @@ pub(crate) async fn run_worker(
     )
     .await
     .context("start continuous reconciliation controller")?;
-    let mut api = None;
+    let discovery = super::discovery::serve(
+        &workspace_root,
+        &config,
+        &db,
+        &runner_config,
+        &store,
+        controller.head_generation.clone(),
+    );
+    let execution = async {
+        let mut api = None;
+        let mut picker = feanorfs_agent_core::queue::Picker::default();
 
-    loop {
-        if should_stop(&store, mode, &shutdown)? {
-            return Ok(());
-        }
-        if report_attention(&store)? {
-            return Ok(());
-        }
+        loop {
+            if should_stop(&store, mode, &shutdown)? {
+                return Ok(());
+            }
+            if report_attention(&store)? {
+                return Ok(());
+            }
 
-        if api.is_none() {
-            match feanorfs_client::open_api_client(&workspace_root, &config).await {
-                Ok(opened) => api = Some(opened),
-                Err(_) => {
+            if api.is_none() {
+                match feanorfs_client::open_api_client(&workspace_root, &config).await {
+                    Ok(opened) => api = Some(opened),
+                    Err(_) => {
+                        let status = session.record_inbox_failure()?;
+                        if wait_interruptible(
+                            &store,
+                            mode,
+                            &shutdown,
+                            RUNNER_BACKOFF.delay(status.inbox_failure_count),
+                        )
+                        .await?
+                        {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let outcome = run_cycle(
+                &mut picker,
+                &workspace_root,
+                &agent_dir,
+                &config,
+                &db,
+                api.as_ref().expect("runner API initialized"),
+                &store,
+                &session,
+                &runner_config,
+                mode,
+                &shutdown,
+                &controller,
+            )
+            .await?;
+
+            match outcome {
+                CycleOutcome::Idle | CycleOutcome::Completed => {
+                    if store.status()?.inbox_failure_count > 0 {
+                        session.record_inbox_recovery()?;
+                    }
+                    if outcome == CycleOutcome::Idle
+                        && wait_for_head_wakeup(&mut controller, &store, mode, &shutdown).await?
+                    {
+                        return Ok(());
+                    }
+                }
+                CycleOutcome::RemoteUnavailable => {
+                    api = None;
                     let status = session.record_inbox_failure()?;
                     if wait_interruptible(
                         &store,
@@ -106,62 +161,25 @@ pub(crate) async fn run_worker(
                     {
                         return Ok(());
                     }
-                    continue;
                 }
-            }
-        }
-
-        let outcome = run_cycle(
-            &workspace_root,
-            &agent_dir,
-            &config,
-            &db,
-            api.as_ref().expect("runner API initialized"),
-            &store,
-            &session,
-            &runner_config,
-            mode,
-            &shutdown,
-            &controller,
-        )
-        .await?;
-
-        match outcome {
-            CycleOutcome::Idle | CycleOutcome::Completed => {
-                if store.status()?.inbox_failure_count > 0 {
-                    session.record_inbox_recovery()?;
-                }
-                if outcome == CycleOutcome::Idle
-                    && wait_for_head_wakeup(&controller, &store, mode, &shutdown).await?
-                {
+                CycleOutcome::Stop => return Ok(()),
+                CycleOutcome::NeedsAttention => {
+                    report_attention(&store)?;
                     return Ok(());
                 }
             }
-            CycleOutcome::RemoteUnavailable => {
-                api = None;
-                let status = session.record_inbox_failure()?;
-                if wait_interruptible(
-                    &store,
-                    mode,
-                    &shutdown,
-                    RUNNER_BACKOFF.delay(status.inbox_failure_count),
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-            }
-            CycleOutcome::Stop => return Ok(()),
-            CycleOutcome::NeedsAttention => {
-                report_attention(&store)?;
-                return Ok(());
-            }
         }
+    };
+    tokio::pin!(execution);
+    tokio::select! {
+        result = &mut execution => result,
+        () = discovery => execution.await,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_cycle(
+    picker: &mut feanorfs_agent_core::queue::Picker,
     workspace_root: &Path,
     agent_dir: &Path,
     workspace_config: &feanorfs_client::Config,
@@ -178,11 +196,25 @@ async fn run_cycle(
         Ok(result) => result,
         Err(_) => return Ok(CycleOutcome::RemoteUnavailable),
     };
-    if let Some(outcome) = admit_batch(session, store, mode, &first)? {
+    if let Some(outcome) = admit_batch(session, store, mode, &first.inbox)? {
         return Ok(outcome);
     }
     if store.status()?.pending_count == 0 {
-        return Ok(CycleOutcome::Idle);
+        if should_stop(store, mode, shutdown)? {
+            return Ok(CycleOutcome::Stop);
+        }
+        if runner_config.tasks.is_empty()
+            || feanorfs_agent_core::read_continuous_status(workspace_root, &runner_config.agent)?
+                .is_none_or(|live| !live.active || live.attention.is_some())
+        {
+            return Ok(CycleOutcome::Idle);
+        }
+        let ctx = feanorfs_client::SyncCtx::from_config(api, db, workspace_root, workspace_config)?;
+        return Ok(match picker.pick(&ctx, store, runner_config).await {
+            Ok(true) => CycleOutcome::Completed,
+            Ok(false) => CycleOutcome::Idle,
+            Err(_) => CycleOutcome::RemoteUnavailable,
+        });
     }
 
     if should_stop(store, mode, shutdown)? {
@@ -203,6 +235,8 @@ async fn run_cycle(
         Ok(result) => result,
         Err(_) => return Ok(CycleOutcome::RemoteUnavailable),
     };
+    let mut tasks = current.tasks;
+    let current = current.inbox;
     if let Some(outcome) = admit_batch(session, store, mode, &current)? {
         return Ok(outcome);
     }
@@ -265,7 +299,8 @@ async fn run_cycle(
         return Ok(CycleOutcome::NeedsAttention);
     };
     let invocation = match RunnerInvocation::new(&launch, &runner_config.agent, request.clone())
-        .and_then(|invocation| {
+        .and_then(|mut invocation| {
+            invocation.queue = tasks.remove(&launch.message_id);
             let bytes = serde_json::to_vec(&invocation).context("serialize runner invocation")?;
             ensure!(
                 bytes.len() <= MAX_INVOCATION_BYTES,
@@ -294,18 +329,60 @@ async fn run_cycle(
         }
     };
 
-    let process_outcome = run_configured_process(
-        workspace_root,
-        agent_dir,
-        store,
-        session,
-        runner_config,
-        &launch,
-        &invocation,
-        mode,
-        shutdown,
-    )
-    .await?;
+    let candidate = if let Some(policy) = runner_config
+        .verification
+        .as_ref()
+        .filter(|_| request.about_workspace.is_none())
+    {
+        let ctx = feanorfs_client::SyncCtx::from_config(api, db, workspace_root, workspace_config)?;
+        let prepare = tokio::time::timeout(
+            Duration::from_secs(runner_config.timeout_secs),
+            feanorfs_agent_core::agent::VerificationCandidate::prepare_with_access(
+                &ctx,
+                &request.about_snapshot,
+                policy,
+            ),
+        );
+        match await_remote(store, mode, shutdown, None, prepare).await {
+            RemoteOutcome::Completed(Ok(Ok(candidate))) => Some(candidate),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let process_outcome = if runner_config.verification.is_some() && candidate.is_none() {
+        ProcessOutcome::CheckFailed
+    } else {
+        let directory = candidate
+            .as_ref()
+            .map_or(agent_dir, |candidate| candidate.path());
+        let outcome = run_configured_process(
+            workspace_root,
+            directory,
+            store,
+            session,
+            runner_config,
+            &launch,
+            &invocation,
+            mode,
+            shutdown,
+        )
+        .await?;
+        match (candidate, outcome) {
+            (Some(candidate), ProcessOutcome::Exited) => {
+                if tokio::task::spawn_blocking(move || candidate.check_inputs())
+                    .await?
+                    .is_ok()
+                {
+                    ProcessOutcome::CheckPassed
+                } else {
+                    ProcessOutcome::CheckFailed
+                }
+            }
+            (Some(_), ProcessOutcome::Unsuccessful) => ProcessOutcome::CheckFailed,
+            (_, outcome) => outcome,
+        }
+    };
     complete_request(
         workspace_root,
         workspace_config,
@@ -388,16 +465,16 @@ pub(super) async fn wait_interruptible(
 /// (files or signals). Returns `true` on shutdown. The local control poll
 /// only re-checks runner state — never the network inbox.
 pub(super) async fn wait_for_head_wakeup(
-    controller: &RunnerControllerHandle,
+    controller: &mut RunnerControllerHandle,
     store: &RunnerStore,
     mode: RunnerExecutionMode,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<bool> {
-    let mut generation = controller.head_generation.clone();
+    // Consume this receiver’s version. A fresh clone per wait replays the first wake forever.
     let mut shutdown = shutdown.clone();
     loop {
         tokio::select! {
-            changed = generation.changed() => {
+            changed = controller.head_generation.changed() => {
                 if changed.is_err() {
                     if *shutdown.borrow() {
                         return Ok(true);
@@ -406,7 +483,6 @@ pub(super) async fn wait_for_head_wakeup(
                         "continuous controller stopped while the runner was waiting",
                     ));
                 }
-                generation.borrow_and_update();
                 return Ok(false);
             }
             _ = shutdown.changed() => return Ok(true),

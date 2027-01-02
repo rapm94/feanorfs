@@ -29,11 +29,11 @@ const ROOT_GROUPS: &[HelpGroup] = &[
         ],
     },
     HelpGroup {
-        title: "Agents & Multi-Agent",
+        title: "Coding Agents",
         commands: &["agent", "integrate"],
     },
     HelpGroup {
-        title: "Virtual WIP & Fleet",
+        title: "Cross-Workspace Tools",
         commands: &["peer", "fleet", "flow"],
     },
     HelpGroup {
@@ -53,7 +53,7 @@ const ROOT_GROUPS: &[HelpGroup] = &[
 /// on a compact line derived from the clap definition.
 const AGENT_GROUPS: &[HelpGroup] = &[HelpGroup {
     title: "Everyday Commands",
-    commands: &["spawn", "run", "claim", "done", "status", "next"],
+    commands: &["run", "status", "next", "claim", "done"],
 }];
 
 /// Decorates the root `feanorfs` command and its `agent` subcommand with
@@ -521,7 +521,7 @@ mod tests {
             .collect();
         assert_eq!(
             everyday,
-            ["spawn", "run", "claim", "done", "status", "next"],
+            ["run", "status", "next", "claim", "done"],
             "{long_help}"
         );
         let others = compact_names(&long_help);

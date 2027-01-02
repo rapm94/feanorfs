@@ -71,7 +71,7 @@ pub enum AgentAction {
         /// Remove agent workspace after a successful land.
         #[arg(long)]
         clean: bool,
-        /// Write diff3 `.proposed` artifacts for conflicts (never auto-applied).
+        /// Deprecated: write diff3 `.proposed` artifacts (never auto-applied).
         #[arg(long)]
         propose: bool,
     },
@@ -83,7 +83,7 @@ pub enum AgentAction {
     },
     /// Remove an agent workspace and its snapshot rows.
     Clean { name: String },
-    /// Run a command with the agent workspace as its working directory.
+    /// Create or resume an agent workspace and run a command in it.
     Run {
         name: String,
         /// Announce a capability of this machine for the agent before the
@@ -94,6 +94,12 @@ pub enum AgentAction {
         /// conflicts or unlanded edits.
         #[arg(long)]
         ephemeral: bool,
+        /// Return the child exit code even if publication or claim completion is pending.
+        #[arg(long)]
+        child_exit: bool,
+        /// Run a check on a frozen copy of settled files, excluding credential paths.
+        #[arg(long)]
+        verify: bool,
         /// Confine child writes to the agent worktree and temporary
         /// directories via OS write-boundary controls (macOS Seatbelt /
         /// Linux Landlock); refuses to launch on unsupported platforms.
@@ -116,7 +122,7 @@ pub enum AgentAction {
     },
     /// Send an encrypted agent signal tied to a snapshot (no file changes).
     Send {
-        /// Recipient agent name, or `*` to broadcast.
+        /// Agent name, `*` to broadcast, cap:NAME to queue, or live:NAME for one idle worker.
         recipient: String,
         /// Signal kind: request, status, result, or blocked.
         #[arg(long)]
@@ -207,6 +213,52 @@ pub enum AgentAction {
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
+    /// List shared tasks, submit one to the pool or a worker, or cancel an unclaimed task.
+    Queue {
+        /// Task name from `agent workers`. Omit to inspect the queue.
+        task: Option<String>,
+        /// One-line task instructions, passed as data to the configured handler.
+        #[arg(requires = "task")]
+        description: Option<String>,
+        /// Wait for this specific worker even if it is offline.
+        #[arg(long = "to", requires = "task")]
+        target: Option<String>,
+        /// Require a matching advertised capability.
+        #[arg(long, requires = "task")]
+        require: Option<String>,
+        /// Limit pickup to this coding harness, such as opencode, claude-code or codex.
+        #[arg(long, requires = "task")]
+        harness: Option<String>,
+        /// Select an agent within the harness, independent of the worker name.
+        #[arg(long, requires = "task")]
+        coding_agent: Option<String>,
+        /// Require this exact model ID from agent workers.
+        #[arg(long, requires = "task", visible_alias = "llm")]
+        model: Option<String>,
+        /// Requested relative path. Repeat for multiple paths.
+        #[arg(long = "path", requires = "task")]
+        paths: Vec<String>,
+        #[arg(long = "for")]
+        for_agent: Option<String>,
+        /// Withdraw your own waiting request by full id.
+        #[arg(long, conflicts_with = "task")]
+        cancel: Option<String>,
+        /// Follow the submitted id for up to this many seconds.
+        #[arg(long, requires="task", value_parser=clap::value_parser!(u64).range(1..=600))]
+        wait: Option<u64>,
+    },
+    /// Discover live workers and recent jobs, or follow a request without resending it.
+    Workers {
+        /// Sender identity (defaults to FEANORFS_AGENT or human).
+        #[arg(long = "for")]
+        for_agent: Option<String>,
+        /// Read only this outbound request, without probing workers.
+        #[arg(long)]
+        request: Option<String>,
+        /// Wait up to this many seconds for a result or block.
+        #[arg(long, requires = "request", value_parser = clap::value_parser!(u64).range(1..=600))]
+        wait: Option<u64>,
+    },
     /// Show which agents advertise which capabilities, or announce this
     /// agent's complete capability set with `--set` (repeatable). Route a
     /// request to the capable agent with `agent send cap:<capability>`.
@@ -249,6 +301,9 @@ pub enum AgentAction {
         /// One-line outcome.
         #[arg(long)]
         summary: Option<String>,
+        /// Full snapshot ID tested. Refuse to transfer the result to different files.
+        #[arg(long)]
+        inspected: Option<String>,
         /// Verification you actually ran: passed, failed, or skipped (default).
         #[arg(long)]
         verification: Option<String>,
@@ -269,6 +324,12 @@ pub enum AgentAction {
         /// Keep coordinating until interrupted.
         #[arg(long)]
         watch: bool,
+        /// Allow this computer's workspace watcher to decide non-overlapping claims for human.
+        #[arg(long, conflicts_with_all = ["disable", "watch", "for_agent"])]
+        enable: bool,
+        /// Stop automatic decisions by this computer's workspace watcher.
+        #[arg(long, conflicts_with_all = ["watch", "for_agent"])]
+        disable: bool,
     },
     /// Check whether paths may be edited now (other agents' accepted scope,
     /// pending conflicts, superseded integrator attempts). Exits 2 on deny.
@@ -311,6 +372,14 @@ pub enum AgentAction {
     Resolution {
         #[command(subcommand)]
         action: crate::cli::resolution::ResolutionAction,
+    },
+    /// Preview a draft. Apply or reject only the exact digest you reviewed.
+    Review {
+        request: String,
+        #[arg(long, value_name = "DIGEST", conflicts_with = "reject")]
+        apply: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        reject: Option<String>,
     },
     /// Configure and control the workspace's unattended agent runner.
     Runner {

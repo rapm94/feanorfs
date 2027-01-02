@@ -113,6 +113,8 @@ pub(super) struct LastTerminal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RunnerRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resume: Option<String>,
     pub(super) enabled: bool,
     pub(super) committed_cursor: String,
     pub(super) staged_cursor: Option<String>,
@@ -185,6 +187,69 @@ impl RunnerStore {
         initial_head_cursor: &str,
         scope_mode: RunnerScopeMode,
     ) -> Result<Self> {
+        Self::configure_command(
+            base,
+            agent,
+            canonical_absolute_program,
+            fixed_args,
+            timeout_secs,
+            initial_head_cursor,
+            scope_mode,
+            None,
+        )
+    }
+
+    /// Set a fixed program and its declared invocation contract atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_command(
+        base: &Path,
+        agent: &str,
+        canonical_absolute_program: &Path,
+        fixed_args: Vec<String>,
+        timeout_secs: u64,
+        initial_head_cursor: &str,
+        scope_mode: RunnerScopeMode,
+        verification: Option<crate::agent::VerificationAccess>,
+    ) -> Result<Self> {
+        Self::configure_worker(
+            base,
+            agent,
+            canonical_absolute_program,
+            fixed_args,
+            timeout_secs,
+            initial_head_cursor,
+            scope_mode,
+            verification,
+            Vec::new(),
+        )
+    }
+
+    /// Set command policy and discovery capabilities in one durable transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_worker(
+        base: &Path,
+        agent: &str,
+        canonical_absolute_program: &Path,
+        fixed_args: Vec<String>,
+        timeout_secs: u64,
+        initial_head_cursor: &str,
+        scope_mode: RunnerScopeMode,
+        verification: Option<crate::agent::VerificationAccess>,
+        catalog: impl Into<super::WorkerCatalog>,
+    ) -> Result<Self> {
+        let super::WorkerCatalog {
+            capabilities,
+            tasks,
+            profiles,
+            checkpointed,
+        } = catalog.into();
+        if let Some(policy) = &verification {
+            policy.validate()?;
+            ensure!(
+                policy.permits_launch(),
+                "verification authorization expired"
+            );
+        }
         validate_name(agent)?;
         validate_nonempty_cursor(initial_head_cursor)?;
         validate_program(canonical_absolute_program)?;
@@ -219,9 +284,15 @@ impl RunnerStore {
                 fixed_args,
                 timeout_secs,
                 configured_at_ms: now,
+                tasks,
+                profiles,
+                checkpointed,
+                capabilities,
                 scope_mode,
+                verification,
             },
             runtime: RunnerRuntime {
+                resume: None,
                 enabled: false,
                 committed_cursor: initial_head_cursor.to_string(),
                 staged_cursor: None,
@@ -252,6 +323,65 @@ impl RunnerStore {
         timeout_secs: u64,
         scope_mode: RunnerScopeMode,
     ) -> Result<Self> {
+        Self::reconfigure_command(
+            base,
+            agent,
+            canonical_absolute_program,
+            fixed_args,
+            timeout_secs,
+            scope_mode,
+            None,
+        )
+    }
+
+    /// Set a fixed program and its declared invocation contract atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_command(
+        base: &Path,
+        agent: &str,
+        canonical_absolute_program: &Path,
+        fixed_args: Vec<String>,
+        timeout_secs: u64,
+        scope_mode: RunnerScopeMode,
+        verification: Option<crate::agent::VerificationAccess>,
+    ) -> Result<Self> {
+        Self::reconfigure_worker(
+            base,
+            agent,
+            canonical_absolute_program,
+            fixed_args,
+            timeout_secs,
+            scope_mode,
+            verification,
+            Vec::new(),
+        )
+    }
+
+    /// Set command policy and discovery capabilities in one durable transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_worker(
+        base: &Path,
+        agent: &str,
+        canonical_absolute_program: &Path,
+        fixed_args: Vec<String>,
+        timeout_secs: u64,
+        scope_mode: RunnerScopeMode,
+        verification: Option<crate::agent::VerificationAccess>,
+        catalog: impl Into<super::WorkerCatalog>,
+    ) -> Result<Self> {
+        let super::WorkerCatalog {
+            capabilities,
+            tasks,
+            profiles,
+            checkpointed,
+        } = catalog.into();
+        if let Some(policy) = &verification {
+            policy.validate()?;
+            ensure!(
+                policy.permits_launch(),
+                "verification authorization expired"
+            );
+        }
         validate_name(agent)?;
         validate_program(canonical_absolute_program)?;
         validate_args(&fixed_args)?;
@@ -290,13 +420,31 @@ impl RunnerStore {
             state.config.scope_mode == scope_mode || state.runtime.active.is_none(),
             "cannot change scope mode while an active or ambiguous request retains its admission contract; reset with explicit discard first"
         );
+        ensure!(
+            state.config.verification == verification
+                || (state.runtime.active.is_none() && state.runtime.pending.is_empty()),
+            "cannot change command mode with pending or ambiguous requests"
+        );
+        ensure!(
+            (state.runtime.pending.is_empty() && state.runtime.active.is_none())
+                || (state.config.tasks.is_empty()
+                    && !state.config.checkpointed
+                    && tasks.is_empty()
+                    && !checkpointed),
+            "finish pending tasks before changing the worker configuration"
+        );
         state.config = RunnerConfig {
             agent: agent.to_string(),
             program: canonical_absolute_program.to_path_buf(),
             fixed_args,
             timeout_secs,
             configured_at_ms: now,
+            tasks,
+            profiles,
+            checkpointed,
+            capabilities,
             scope_mode,
+            verification,
         };
         state.runtime.enabled = false;
         state.runtime.updated_at_ms = now;
@@ -366,6 +514,21 @@ impl RunnerStore {
 
     pub fn path(&self) -> &Path {
         &self.state_path
+    }
+
+    /// Bind one pickup to this local runner generation and exact CAS parent.
+    /// No reusable machine identifier goes on the wire.
+    #[cfg(feature = "coordination")]
+    pub(crate) fn pickup_ticket(&self, parent: &str, request: &str) -> String {
+        blake3::hash(
+            format!(
+                "ffqueue1:{}:{parent}:{request}",
+                self.identity.generation_id
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
     }
 
     pub fn config(&self) -> Result<RunnerConfig> {
@@ -466,6 +629,7 @@ impl RunnerStore {
             state.runtime.scope_change_request = None;
             state.runtime.updated_at_ms = now;
             launch = Some(RunnerLaunch {
+                resume: state.runtime.resume.take().is_some(),
                 message_id: request.clone(),
                 session_id,
                 reply_cursor: reply_cursor.to_string(),
@@ -495,6 +659,7 @@ impl RunnerStore {
             state.runtime.committed_cursor = cursor.to_string();
             state.runtime.staged_cursor = None;
             state.runtime.pending.clear();
+            state.runtime.resume = None;
             state.runtime.active = None;
             state.runtime.attention = None;
             state.runtime.work_wait = None;
@@ -625,6 +790,13 @@ fn status_from_state(state: &RunnerState) -> RunnerStatus {
         last_terminal_message_id: terminal.map(|item| item.message_id.clone()),
         attention: state.runtime.attention,
         scope_mode: state.config.scope_mode,
+        verify: state.config.verification.is_some(),
+        verification_expires_at_ms: state
+            .config
+            .verification
+            .as_ref()
+            .and_then(|v| v.expires_at_ms),
+        verification_path_count: state.config.verification.as_ref().map(|v| v.paths.len()),
         work_wait: state.runtime.work_wait.clone(),
         updated_at_ms: state.runtime.updated_at_ms,
         inbox_failure_count: state.runtime.inbox_failure_count,
@@ -837,8 +1009,48 @@ pub(super) fn validate_state(state: &RunnerState) -> Result<()> {
     }
     validate_generation_id(&state.generation_id)?;
     validate_name(&state.config.agent)?;
+    feanorfs_common::queue_contract::validate_profiles(
+        &state.config.tasks,
+        &state.config.profiles,
+    )?;
+    ensure!(
+        state.config.profiles.is_empty() || state.config.verification.is_none(),
+        "coding profiles require a protocol adapter"
+    );
+    ensure!(
+        state.config.tasks.is_empty()
+            || (!state.config.capabilities.is_empty() && !state.config.scope_mode.is_enforced()),
+        "queue tasks require capabilities and cannot bypass enforced work admission"
+    );
+    ensure!(
+        !state.config.checkpointed
+            || (state.config.verification.is_none() && !state.config.scope_mode.is_enforced()),
+        "checkpoint recovery requires a protocol adapter without enforced work admission"
+    );
+    if let Some(id) = &state.runtime.resume {
+        ensure!(
+            state.config.checkpointed
+                && state.runtime.pending.first() == Some(id)
+                && state.runtime.active.is_none(),
+            "invalid resume checkpoint"
+        );
+    }
+    if let Some(policy) = &state.config.verification {
+        policy.validate()?;
+    }
     validate_program_shape(&state.config.program)?;
     validate_args(&state.config.fixed_args)?;
+    #[cfg(feature = "coordination")]
+    ensure!(
+        feanorfs_common::normalize_capabilities(&state.config.capabilities)?
+            == state.config.capabilities,
+        "worker capabilities must be canonical"
+    );
+    #[cfg(not(feature = "coordination"))]
+    ensure!(
+        state.config.capabilities.is_empty(),
+        "worker discovery requires coordination"
+    );
     ensure!(
         (60..=86_400).contains(&state.config.timeout_secs),
         "runner timeout is outside the supported bound"

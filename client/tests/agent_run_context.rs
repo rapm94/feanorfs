@@ -184,11 +184,14 @@ async fn nested_mcp_agent_send_uses_the_shared_workspace_root() {
             }
         }
     });
+    // The test embeds an MCP stdio server and checks its own exit. The
+    // worker can still be paused on the pre-existing overlap at shutdown.
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_feanorfs"))
         .args([
             "agent",
             "run",
             "worker",
+            "--child-exit",
             "--",
             env!("CARGO_BIN_EXE_feanorfs"),
             "mcp",
@@ -293,11 +296,14 @@ async fn nested_mcp_conflicts_keep_resolves_relative_and_absolute_sources() {
             }
         }
     });
+    // The test embeds an MCP stdio server and checks its own exit. The
+    // worker can still be paused on the pre-existing overlap at shutdown.
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_feanorfs"))
         .args([
             "agent",
             "run",
             "worker",
+            "--child-exit",
             "--",
             env!("CARGO_BIN_EXE_feanorfs"),
             "mcp",

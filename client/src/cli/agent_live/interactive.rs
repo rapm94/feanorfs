@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context as _, Result};
-use feanorfs_agent_core::ContinuousOwnerLock;
+use feanorfs_agent_core::{agent::VerificationCandidate, ContinuousOwnerLock};
+use feanorfs_common::AgentRunOutcome;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -39,13 +40,129 @@ pub(super) fn shared_build_cache_target_dir(
     Some(workspace_root.join("target"))
 }
 
+/// Keep the original reconciliation fields at the top level for JSON callers.
+#[derive(Debug, serde::Serialize)]
+pub struct RunReport {
+    #[serde(flatten)]
+    pub reconciliation: LiveFinalOutcome,
+    pub outcome: AgentRunOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspected_snapshot: Option<String>,
+    pub completed_claims: usize,
+}
+
+impl RunReport {
+    pub fn exit_code(&self, child_only: bool) -> i32 {
+        let child = self.reconciliation.child_exit.unwrap_or(1);
+        if child_only || child != 0 {
+            return child;
+        }
+        match self.outcome {
+            AgentRunOutcome::Completed | AgentRunOutcome::Verified => 0,
+            AgentRunOutcome::Failed => 1,
+            AgentRunOutcome::Pending => 3,
+            AgentRunOutcome::Blocked => 4,
+            AgentRunOutcome::Ambiguous => 5,
+        }
+    }
+}
+
+async fn finish_run(
+    core: &super::controller::ControllerCore,
+    live: LiveFinalOutcome,
+    check: Option<(String, VerificationCandidate)>,
+) -> RunReport {
+    let mut completed_claims = 0;
+    let inspected_snapshot = check.as_ref().map(|(id, _)| id.clone());
+    let outcome = if live.child_exit != Some(0) {
+        AgentRunOutcome::Failed
+    } else if live.attention.is_some() {
+        AgentRunOutcome::Blocked
+    } else if live.offline
+        || !live.settled
+        || live.deferred_count != 0
+        || live.settled_snapshot.is_none()
+    {
+        AgentRunOutcome::Pending
+    } else {
+        let inspected = inspected_snapshot
+            .as_deref()
+            .or(live.settled_snapshot.as_deref());
+        let verified = check.is_some();
+        let (summary, verification) = if let Some((id, candidate)) = check {
+            let unchanged = (live.settled_snapshot.as_ref() == Some(&id)
+                || VerificationCandidate::same_tree(
+                    &core.sync_ctx(),
+                    &id,
+                    live.settled_snapshot.as_deref().unwrap_or_default(),
+                )
+                .await
+                .unwrap_or(false))
+                && matches!(
+                    tokio::task::spawn_blocking(move || candidate.check_inputs()).await,
+                    Ok(Ok(()))
+                );
+            if !unchanged {
+                return RunReport {
+                    reconciliation: live,
+                    outcome: AgentRunOutcome::Blocked,
+                    inspected_snapshot,
+                    completed_claims: 0,
+                };
+            }
+            (
+                "fixed check passed on pinned snapshot (credential paths excluded)",
+                Some(feanorfs_common::WorkVerificationStatus::Passed),
+            )
+        } else {
+            (
+                "finished when `agent run` exited; no verification reported",
+                None,
+            )
+        };
+        let result = feanorfs_agent_core::finish_work_at(
+            &core.sync_ctx(),
+            &core.agent,
+            Some(summary),
+            verification,
+            Duration::ZERO,
+            inspected,
+        )
+        .await;
+        match result {
+            Ok(done) => {
+                completed_claims = done.completed.len();
+                if verified {
+                    AgentRunOutcome::Verified
+                } else {
+                    AgentRunOutcome::Completed
+                }
+            }
+            Err(error) => {
+                tracing::warn!(agent = core.agent, "could not confirm claim completion");
+                if feanorfs_agent_core::messages::signal_may_have_been_sent(&error) {
+                    AgentRunOutcome::Ambiguous
+                } else {
+                    AgentRunOutcome::Pending
+                }
+            }
+        }
+    };
+    RunReport {
+        reconciliation: live,
+        outcome,
+        inspected_snapshot,
+        completed_claims,
+    }
+}
+
 /// Interactive lifecycle for `agent run` with opt-in OS write-boundary confinement.
 pub async fn run_agent_interactive_with_run_options(
     workspace_root: &Path,
     name: &str,
     command: &[String],
     options: InteractiveRunOptions,
-) -> Result<LiveFinalOutcome> {
+) -> Result<RunReport> {
     let ephemeral = options.ephemeral;
     let config = feanorfs_client::load_config(workspace_root)?;
     ensure!(
@@ -63,9 +180,31 @@ pub async fn run_agent_interactive_with_run_options(
     let mut runtime =
         prepare_controller(workspace_root.to_path_buf(), name.to_string(), owner).await?;
     let agent_path = feanorfs_agent_core::agent_dir(workspace_root, name)?;
+    let check = if options.verify {
+        runtime.core.refresh_before_check().await;
+        let prepared = async {
+            let id = runtime
+                .core
+                .settled_snapshot
+                .clone()
+                .context("settle this agent before running a pinned check")?;
+            let candidate = VerificationCandidate::prepare(&runtime.core.sync_ctx(), &id).await?;
+            Ok::<_, anyhow::Error>((id, candidate))
+        }
+        .await;
+        Some(prepared.inspect_err(|_| {
+            runtime.core.active = false;
+            runtime.core.publish_status();
+        })?)
+    } else {
+        None
+    };
+    let agent_path = check
+        .as_ref()
+        .map_or(agent_path.as_path(), |(_, candidate)| candidate.path());
     let agent_dir_abs = agent_path
         .canonicalize()
-        .unwrap_or_else(|_| agent_path.clone());
+        .unwrap_or_else(|_| agent_path.to_path_buf());
     let workspace_abs = workspace_root
         .canonicalize()
         .context("resolve shared workspace root")?;
@@ -80,8 +219,8 @@ pub async fn run_agent_interactive_with_run_options(
     let mut command_line = match jail::build_command(
         command,
         options.jail,
-        &agent_path,
-        shared_target_dir.as_deref(),
+        agent_path,
+        shared_target_dir.as_deref().filter(|_| !options.verify),
     ) {
         Ok(command_line) => command_line,
         Err(error) => {
@@ -91,14 +230,20 @@ pub async fn run_agent_interactive_with_run_options(
         }
     };
     command_line
-        .current_dir(&agent_path)
+        .current_dir(agent_path)
         .env("FEANORFS_AGENT", name)
         .env("FEANORFS_AGENT_DIR", agent_dir_abs)
         .env("FEANORFS_WORKSPACE_ROOT", workspace_abs)
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdout(if options.json {
+            Stdio::from(std::io::stderr())
+        } else {
+            Stdio::inherit()
+        })
         .stderr(Stdio::inherit());
-    if let Some(target_dir) = &shared_target_dir {
+    if options.verify {
+        super::checker_environment(&mut command_line);
+    } else if let Some(target_dir) = &shared_target_dir {
         command_line.env("CARGO_TARGET_DIR", target_dir);
     }
     let mut child = match InteractiveChild::spawn(&mut command_line) {
@@ -114,7 +259,7 @@ pub async fn run_agent_interactive_with_run_options(
     let (_control_tx, control_rx) = mpsc::channel::<Control>(4);
     let (generation_tx, _generation_rx) = watch::channel(1u64);
     match run_controller_loop(
-        runtime,
+        &mut runtime,
         shutdown_rx,
         control_rx,
         generation_tx,
@@ -123,17 +268,37 @@ pub async fn run_agent_interactive_with_run_options(
     .await
     {
         Ok(outcome) => {
-            if ephemeral {
-                match maybe_clean_ephemeral_worktree(workspace_root, name, &outcome).await {
-                    Ok(()) => {}
-                    Err(error) => tracing::warn!(
+            // Keep the exclusive owner through settlement. Another process
+            // must not replace the status or start a new task mid-finish.
+            let report = finish_run(&runtime.core, outcome, check).await;
+            let mut status = runtime.core.current_status();
+            status.outcome = Some(report.outcome);
+            feanorfs_agent_core::write_continuous_status(workspace_root, name, &status)?;
+            if ephemeral
+                && matches!(
+                    report.outcome,
+                    AgentRunOutcome::Completed | AgentRunOutcome::Verified
+                )
+            {
+                let Owner::Interactive(owner) = runtime.core.owner else {
+                    unreachable!("interactive runs always own their worktree");
+                };
+                if let Err(error) = maybe_clean_ephemeral_worktree(
+                    workspace_root,
+                    name,
+                    owner,
+                    &report.reconciliation,
+                )
+                .await
+                {
+                    tracing::warn!(
                         ?error,
                         agent = name,
                         "ephemeral agent cleanup failed; worktree retained"
-                    ),
+                    );
                 }
             }
-            Ok(outcome)
+            Ok(report)
         }
         Err(error) => {
             child.terminate().await;
@@ -168,13 +333,11 @@ pub(super) fn ephemeral_cleanup_gate(
 pub(super) async fn maybe_clean_ephemeral_worktree(
     workspace_root: &Path,
     name: &str,
+    owner: ContinuousOwnerLock,
     outcome: &LiveFinalOutcome,
 ) -> Result<()> {
     match ephemeral_cleanup_gate(outcome) {
-        Ok(()) => {
-            let db = feanorfs_client::open_client_db(workspace_root).await?;
-            feanorfs_agent_core::clean_agent(workspace_root, &db, name).await
-        }
+        Ok(()) => owner.clean_owned(workspace_root, name).await,
         Err(reason) => {
             tracing::info!(agent = name, reason, "retaining ephemeral agent worktree");
             Ok(())

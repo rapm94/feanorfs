@@ -19,7 +19,8 @@ Own Axum request guards, grouped route handlers, and route-level tests. `../app.
 
 - Publication handlers hold shared/read lock (`handle_manifest` batches blob `try_exists` checks into one `spawn_blocking` call); format stamp checks format and migration-fence absence under the shared lock for idempotent re-stamps and upgrades to write lock only when the marker or fence changes; migration start holds write lock.
 - Validate hash/path/body before storage side effects.
-- Authenticate first, then acquire the global protected-request permit before body extraction. Upload and manifest routes also use dedicated four/two-permit caps. Return 503 on saturation and hold every permit until the streaming response reaches EOF or its body is dropped.
+- Authenticate first, then acquire the global protected-request permit before body extraction. Upload and manifest routes also use dedicated four/two-permit caps. Allow at most one second of FIFO waiting for a manifest slot under the protected-request cap. Return 503 on sustained saturation and hold every permit until the streaming response reaches EOF or its body is dropped.
+- Return 503 for SQLite busy, locked or pool timeout during immutable manifest storage. Keep other storage failures distinct and never retry an uncertain head swap.
 - Head publication always requires a root-bound immutable manifest; a legacy-format header cannot bypass that invariant. Treat `(workspace_id, snapshot_id)` as the manifest/head identity in retention logic.
 - Publish verified blob bytes atomically from a distinct same-directory temporary file; a download may observe the previous or replacement complete ciphertext, never a partial concurrent upload.
 - A metadata failure never unlinks the verified CAS path; identical hashes are shared and a concurrent or prior reference may already depend on it. GC removes genuinely unreferenced blobs.

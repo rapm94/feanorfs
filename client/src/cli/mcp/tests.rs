@@ -24,6 +24,7 @@ fn sync_status_is_compact_but_keeps_actionable_paths() {
         },
     )]);
     let status = StatusResult {
+        agent_activity: Default::default(),
         reported_at_ms: Some(42),
         continuous: Some(feanorfs_common::ContinuousHealth {
             agents_live: 2,

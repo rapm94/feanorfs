@@ -113,6 +113,19 @@ fn signal_seeds() -> Vec<Vec<u8>> {
         work_fixtures::work_intent_json(),
         resolution,
         encode_capability_announcement(&["ios-build".into()]).unwrap(),
+        "opencode:default:provider/model:tag".into(),
+        r#"ffqueue1:{"event":"submit","spec":{"task":"code","target":"mac","paths":["src/lib.rs"]}}"#.into(),
+        r#"ffqueue1:{"event":"cancel"}"#.into(),
+        feanorfs_common::queue_contract::QueueEvent::Pick { profile:None, ticket: "c".repeat(64) }.encode().unwrap(),
+        feanorfs_common::coordination_contract::WorkerReply {
+            tasks: Default::default(), profiles:Default::default(),
+            capabilities: vec!["linux".into()],
+            state: feanorfs_common::coordination_contract::Availability::Busy,
+            pending: 1,
+            active_request: Some("a".repeat(64)),
+        }
+        .encode()
+        .unwrap(),
         GitBaseline::new(&"d".repeat(64), None).unwrap().encode(),
     ]
     .into_iter()

@@ -286,3 +286,43 @@ async fn auth_required_when_token_set() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn manifest_admission_waits_for_a_short_burst_and_bounds_saturation() {
+    let state = app_state().await;
+    let permits = state.manifest_requests.clone();
+    let occupied = permits
+        .clone()
+        .acquire_many_owned(super::super::MAX_MANIFEST_REQUESTS as u32)
+        .await
+        .unwrap();
+    let router = build_router(state);
+    let request = || {
+        Request::post("/api/manifest?workspace_id=ws&snapshot_id=invalid")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let mut waiting = Box::pin(router.clone().oneshot(request()));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(occupied);
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        permits.available_permits(),
+        super::super::MAX_MANIFEST_REQUESTS - 1
+    );
+    drop(response);
+
+    let _occupied = permits
+        .clone()
+        .acquire_many_owned(super::super::MAX_MANIFEST_REQUESTS as u32)
+        .await
+        .unwrap();
+    let saturated = router.oneshot(request()).await.unwrap();
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

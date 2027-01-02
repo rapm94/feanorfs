@@ -65,43 +65,22 @@ path stays: removing it would make unmigrated v1 workspaces unreadable.
 
 ## AI tasks
 
-### AI-10. Finish confirmed review fixes and acceptance
+### AI-10. Complete recovery and compatibility acceptance
 
-Preserve pre-existing working-tree changes. Order: data preservation/locking,
-rekey, lifecycle/transport, then contracts/release tooling. Revalidate findings
-before editing; false positives and compatibility constraints need evidence.
+- [ ] Repeat the macOS recovery suite on Linux and verify directory durability
+  under interrupted restores and file/directory transitions. Obtain independent
+  review of replacement races, locking, registry, access logs and hub durability.
+- [ ] Exercise simultaneous local edits and competing publication during rekey
+  on separate hosts. Confirm the local edit, journal and published candidate
+  remain recoverable and a fresh client decrypts the accepted head.
+- [ ] Verify interrupted transport and embedded-hub recovery, projection
+  compatibility and Windows tray capture/descendant cleanup on native runners.
+  Include independent review of GC, waiters and release acceptance.
+- [ ] Exercise native conflict-answer dialogs by hand against superseded assignments and
+  changed questions. Preserve the originally displayed generation.
 
-- [ ] Finish Unix materialization backup-retry/durability fixes and broader
-  recovery coverage, then run the broader verification.
-- [ ] Complete locking/registry/access-log, server GC/waiter/durability, and
-  lifecycle batches; collect independent review and exact test results.
-- [ ] Finish compatibility acceptance for source-bound rekey publication,
-  including the cancelled review of the local-drift tests. Only the legacy/v3
-  crash-resume case after an uncertain CAS is covered, so do not claim broad
-  local-drift safety. Older pre-publication journals without source binding
-  fail closed and keep their keys for manual recovery; do not claim automatic
-  compatibility.
-- [ ] Complete contract/reducer review and compatibility handling, including
-  the broader contract release review.
-- [ ] Complete transport/embedded-hub fixes after interrupted agent execution.
-- [ ] Finish independent review and native Windows cleanup/verification for
-  bounded tray capture, including the interactive join pipes (`JoinCapture`).
-- [ ] Run final formatting, Clippy, cross-crate tests, independent review, and
-  cross-platform/native CI acceptance. Local macOS runs are not cross-platform
-  release proof.
-
-Done when every confirmed finding has executable acceptance evidence or an
-explicit compatibility/platform blocker. Native Windows, Wayland, signing,
-and cross-NAT field claims require their actual environments. Remove this
-entry when its implementation and verification work is complete.
-
-### AI-9. Complete the shared-workspace daily workflow
-
-- [ ] Exercise the native conflict-resolution dialogs (tray **Review
-  Resolutions…**) by hand. The automated two-agent journey does not cover them.
-
-Done when native-dialog interaction has recorded evidence. Real multi-device
-testing stays explicitly unverified until AI-1, AI-6, and AI-7 cover it.
+Done when each confirmed finding has executable evidence or an explicit
+platform or compatibility blocker in [acceptance evidence](docs/acceptance-evidence.md).
 
 ### AI-1. Complete released-product installation acceptance
 
@@ -143,6 +122,9 @@ with no split or retired live state.
 - [ ] Run a network-isolated two-active-agent soak with live feedback, a
   genuine conflict, explicit resolution, disconnection, and recovery,
   instrumented for zero lost updates and zero echo loops.
+- [ ] Repeat the 32-worker disjoint workload under sustained load on
+  independent hosts. Record elapsed time, verified tasks per hour, worker
+  outcomes, missing edits and human interventions, including failed runs.
 - [ ] Measure the small-file two-client LAN convergence target (p95 < 3 s,
   excluding backoff and conflict resolution) with the head-wait path active.
 

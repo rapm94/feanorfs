@@ -20,11 +20,126 @@ Canonical fixtures live in `common/src/agent_contract.rs`. Snapshot tests in `cl
 | Resolve | `conflicts keep <path> …` | `resolve(path, keep, file?)` | exit 0 / FFI `-1` / TS throw |
 | History | `log [--limit N]` | `log(limit)` | `LogResult` |
 | Undo | `undo <snapshot_id>` | `undo(snapshot_id)` | `UndoResult` |
-| Send signal | `agent send <to\|cap:capability> --kind <k> [--about <id>] [--reply-to <id>] [--from <name>] <body>` | `send_message(AgentMessageInput)` | `AgentSendResult` |
+| Send signal | `agent send <to\|cap:capability\|live:capability> --kind <k> [--about <id>] [--reply-to <id>] [--from <name>] <body>` | `send_message(AgentMessageInput)` | `AgentSendResult` |
 | Inbox | `agent inbox [--for <name>] [--after <head>] [--limit <n>]` | `inbox(AgentInboxQuery)` | `AgentInboxResult` |
-| Local runner control (CLI-only) | `agent runner setup|start|stop|status|reset|remove` | — | current redacted control JSON; not an SDK-1 contract |
+| List, submit or cancel shared work | `agent queue [TASK [DESCRIPTION]] [--to NAME] [--require CAP] [--harness H] [--coding-agent A] [--model M] [--path PATH]... [--wait SECONDS] [--for NAME] [--cancel ID]` | `queue(QueueInput)` | `QueueReport` |
+| Discover workers or follow a request | `agent workers [--for NAME] [--request ID [--wait SECONDS]]` | `workers(WorkersInput)` | `WorkersReport` |
+| Inspect or decide a native draft | `agent review ID [--apply DIGEST or --reject DIGEST]` | `review(ReviewInput)` | `ReviewReport` |
+| Local runner control (CLI-only) | `agent runner init|source|setup|start|stop|status|recover|reset|remove` | — | current redacted control JSON; not an SDK-1 contract |
 
 ---
+
+## Interactive runs and local status
+
+`feanorfs --json agent run NAME [--verify] -- COMMAND` creates a missing
+worktree. Existing partial or actively owned state prevents launch. The
+report keeps `settled`, `offline`, `attention`, `deferred_count`,
+`settled_snapshot` and `child_exit` and adds `completed_claims` and `outcome`.
+For `--verify`, `inspected_snapshot` identifies the actual candidate, including
+when a check fails or the current tree advances during execution. Only a
+`verified` outcome reports a successful check. The controller checks tree
+equality, so `inspected_snapshot` and `settled_snapshot` can differ after a signal.
+The final local projection carries the optional outcome and events expose
+`agent_run_finished`. Child stdout goes to stderr in JSON mode.
+
+| Outcome | Meaning | Exit |
+|---|---|---|
+| `completed` | Clean child exit, settled edits and confirmed claim completion | 0 |
+| `verified` | Also passed the pinned check with unchanged inputs | 0 |
+| `pending` | Reconciliation, scope approval or completion still needs confirmation | 3 |
+| `blocked` | Attention or a changed verification input | 4 |
+| `ambiguous` | The hub may have committed the signal | 5 |
+| `failed` | Command failed | Child code |
+
+`--child-exit` selects the previous exit-code behavior. Always inspect the
+report before replaying work. Setup failures can exit before a report exists.
+Ordinary CLI and MCP workspace status include `agent_activity` with at most
+64 local agents, the redacted runner projection, `auto_coordinate` and
+`incomplete`. An interrupted controller has no live lease. Unknown state and
+an incomplete listing must be investigated before making a decision.
+
+## Live workers and request tracking
+
+`agent workers` (MCP `agent` with `op="workers"`, Rust `Workspace::workers`)
+publishes an encrypted broadcast status `ffworker1:probe` and collects direct
+`ffworker1:` status replies for three seconds. Only the exact probe ID and
+recipient count. The report includes `probe`, `workers`, up to 32 recent
+outbound `jobs` for the sender, and `projection_incomplete`. An incomplete
+history may omit older jobs. A missing reply means the worker did not answer
+in this window. Responses are advisory and cannot reserve a worker.
+
+Each worker reports `agent`, canonical `capabilities`, `state` (idle, busy,
+waiting, expired or needs_attention), `pending` including active work, and
+`active_request` when known. The pending count is zero for idle workers and
+positive for busy or waiting workers. A waiting worker has no active request.
+Any active request counts toward pending, including during expiry or attention.
+Inconsistent reports are ignored. Only a locally configured runner with
+`--capability NAME` answers. It also announces its set with `ffcap1` on
+startup. No periodic snapshots are needed for discovery.
+
+`agent send live:NAME --kind request BODY` probes first and requires one
+idle match. An incomplete probe, duplicate identity, zero matches or several
+idle matches abort dispatch. `cap:NAME` uses the durable roster even when an
+agent is offline. Both routes set `routed_to` on success. A direct request
+is queued on the workspace until the enabled runner consumes it, subject to
+ordinary history and admission bounds.
+
+Use `agent workers --request ID --wait 60` for read-only tracking. The MCP and
+Rust inputs are `agent?`, `request?`, `wait_seconds?` (0–600). The sender
+defaults to `FEANORFS_AGENT` or `human`. A job records `request`, `agent`,
+`requested_snapshot`, `state`, `reply`, `about_snapshot` and a bounded
+`summary`. Matching requires both identities and the request ID.
+`sent` and `acknowledged` are nonterminal, including on timeout.
+`result` and `blocked` reflect the responder's report. Multiple terminals
+yield `ambiguous`. Check the reported snapshot. On incomplete history the
+lookup fails. Never resend automatically.
+
+### Shared tasks and coding profiles
+
+Use `agent queue` (MCP tool `agent`, `op="queue"`, Rust `Workspace::queue`).
+An empty input lists up to 100 requests, pending first. The history window is
+bounded to 10,000 snapshots. The response includes `request` (null when listing),
+`entries` (each has `from`, `spec` and the job fields above), and
+`projection_incomplete`. Preserve the receipt even if the wait fails.
+
+- Set `task` to submit. Optional fields are `agent` (sender), `description`
+  (one line, 2,048 bytes), `paths` (up to 32 unique relative files), `target`
+  (worker name), `require` (capability), `harness`, `coding_agent`, `model`
+  and `wait_seconds` (0–600). The encoded event must fit 8 KiB.
+- Workers advertise optional `tasks` (name to description) and `profiles`
+  (task to ordered list of `{harness, coding_agent, model}` objects). The
+  first complete exact match wins locally. With no profile constraints a
+  task can run without a model. Missing matches wait for a capable worker.
+- Set `cancel` to your full waiting request ID without submission fields.
+  Only the original sender name can withdraw it. Identities are advisory.
+- `ffqueue1:` carries a canonical submit in a broadcast request. A pick or
+  cancel is a broadcast status linked to the request and original snapshot.
+  Both require a conditional head swap. The winner binds pickup to its
+  runner generation and the exact parent. A lost response requires another
+  history read. A picked job never expires into a second execution.
+- A job starts `queued`, may become `cancelled` or `picked`, then follows the
+  normal acknowledgement and terminal states. The selected `profile` appears
+  on the job when applicable. Follow with `workers` and the original ID.
+  `agent next` includes active queue requests as task items.
+
+## Review native drafts
+
+For native `edit` tasks, send a plain-language `description` and the exact
+`paths` to change. Every file must match a local `--edit-path` grant on the
+chosen worker. A worker checks that approval before model use. OpenCode reads
+and edits only those snapshot copies. The dispatcher cannot grant file access.
+Native `code` requires absent targets. Both publish pending drafts for review.
+
+`agent review ID` checks the submitted request, unique successful result and
+published artifact. Preview returns `request`, `digest`, ordered `paths`, `stale`,
+local `diffs` in path order and null `decision` and `snapshot`. A changed
+target hash or executable mode at the current head sets `stale`. The MCP
+`agent` tool with `op="review"` and `request` omits diffs and refuses decisions.
+Rust `Workspace::review` and the local CLI accept one of `apply` or `reject`
+with the exact preview digest. A successful decision returns `applied` or
+`rejected`, the published snapshot and no diffs. The head swap consumes the
+pending draft. Apply also verifies local inputs and publishes all target files
+together. On contention inspect again. A new task is needed for changed inputs.
 
 ## Agent runner (CLI-only current projection)
 
@@ -33,7 +148,7 @@ Its current `--json` output is a redacted projection for operators, not a
 public `RunnerControlResult` SDK type and not a compatibility guarantee. See
 the [operator runbook](usage.md#agent-runner) and [local delivery sequence](agent-communication.md#local-runner-delivery).
 
-Every runner control command returns this current shape. `runner` is `null`
+The read-only `agent runner source` returns `{"source":"<tree ID>"}`. Other runner control commands return this current shape. `runner` is `null`
 when no runner is configured or after `remove`:
 
 ```json
@@ -62,7 +177,7 @@ when no runner is configured or after `remove`:
 }
 ```
 
-`action` is one of `setup`, `start`, `stop`, `status`, `reset`, or `remove`.
+`action` is one of `setup`, `start`, `stop`, `status`, `recover`, `reset`, or `remove`.
 `phase` is `idle`, `launching`, `running`, or `needs_attention`.
 `attention` is `null`, `cursor_reset`, `pending_overflow`,
 `ambiguous_execution`, `delivery_unknown`, or `preparation_failed`.
@@ -79,7 +194,8 @@ instead of task bodies or child output.
 
 ### Runner lifecycle and recovery semantics
 
-The runner admits only direct requests for its configured agent and runs one
+The runner admits direct requests and projects its own winning queue pickups
+into direct requests with the original ID and sender. It runs one
 fixed command at a time. A child publishes a correlated `result` or `blocked`
 signal through the normal message transport; process exit is not a reply. The
 runner may publish a generic correlated `blocked` fallback for known launch,
@@ -87,8 +203,13 @@ stdin, timeout, cancellation, or exit failures. If it cannot establish one
 correlated terminal, it records `delivery_unknown` and stops. A cursor reset,
 pending overflow, ambiguous launching/running checkpoint, or local
 `preparation_failed` also stops admission. None of these states is replayed
-automatically: stop the runner, inspect/repair local state, and use explicit
-`reset --discard-pending` (or `remove --discard-pending`) to abandon work.
+automatically. For interrupted execution or uncertain delivery, inspect
+`agent runner status` and use `agent runner recover ID`. A unique matching
+terminal closes that request. Results must match the clean current tree.
+With no terminal, `--block` conditionally closes just that ID. A local
+`--checkpointed` adapter permits explicit `--resume` with the original ID.
+Missing or conflicting evidence stops recovery. Use reset or removal with
+`--discard-pending` only when intentionally abandoning the whole batch.
 
 The supervisor restarts hub, watcher, and runner workers after clean exits or
 crashes with bounded backoff. Restarting a runner with a persisted
@@ -111,11 +232,20 @@ terminal remains ambiguous.
 
 ### Child invocation and terminal reply
 
-The configured child receives one bounded JSON document on stdin and then EOF:
+`agent runner setup NAME --verify -- PROGRAM` selects a fixed check. The
+child receives EOF, a limited host environment and a disposable selection of
+the requested tree. The runner reports a generic `result` only after a zero
+exit, input recheck and conditional publication against the same file tree.
+A failure or stale selection produces `blocked` when delivery is possible.
+Status exposes `verify`, `verification_path_count` (zero selects all eligible
+files) and an optional `verification_expires_at_ms`. Path rules and argv stay private.
+Only the local operator can configure commands and authorize new launches.
+
+In default protocol mode the child receives one bounded JSON document on stdin and then EOF:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "session_id": "<32-hex-session-id>",
   "agent": "mac-test",
   "message": {
@@ -131,7 +261,12 @@ The configured child receives one bounded JSON document on stdin and then EOF:
 }
 ```
 
-This is `RunnerInvocation` schema version 1. It is current CLI child input,
+This is `RunnerInvocation` schema version 2. Pool jobs carry optional
+`queue` with the submitted spec and fully selected harness, coding agent and
+model when applicable. The direct message body is just the task name.
+`resume: true` authorizes only continuation from the adapter's own verified
+checkpoint. Missing or mismatched checkpoints must block without inference.
+Enforced launches also supply `accepted_work`. It is current CLI child input,
 separate from SDK-1 wire types. The implementation bounds this input, but this
 document intentionally does not freeze its internal byte limit.
 
@@ -725,8 +860,9 @@ tokens for Claude Code), so cost tracks turns. The fine-grained protocol
 (`propose`, `next`, `guard`, `settle`, `complete`) takes about eight turns
 per task; these commands take two, and the hooks take none.
 
-- `agent claim` returns `covered` at once when the paths are already inside
-  the caller's live accepted scope; otherwise it proposes (or reuses an
+- `agent claim` returns `covered` for paths inside the caller's accepted scope
+  after checking the active worktree is current. A retry during catch-up
+  stays `pending`. For additional scope it proposes (or reuses an
   identical pending proposal) to the coordinator (default `human`) and blocks
   until the proposal is accepted, then until a live agent's worktree reflects
   the current head. Exit 0 for `covered`/`accepted`, 3 for `pending` (with
@@ -739,6 +875,10 @@ per task; these commands take two, and the hooks take none.
   automatically, the proposal stays queued, and claiming again while still
   holding the scope returns `deadlocked` again. The rest of the cycle keeps
   waiting. `agent guard --claim` reports it as a denied write.
+- `agent done --inspected <full-id>` (Rust and MCP `inspected_snapshot`)
+  binds a caller's verification report to the inspected snapshot. A passing
+  report is rejected on tree drift, including a race during publication.
+  Legacy reports without this field remain caller assertions.
 - `agent done` waits until the agent's edits have landed (controller idle
   or stopped after its final flush, no unlanded changes), then settles every
   task it holds with that snapshot and completes it. Verification defaults to
@@ -746,6 +886,9 @@ per task; these commands take two, and the hooks take none.
   (`--hook`), a failure blocks stopping once so the agent can fix it, and
   never loops. `agent run` does the same after its command exits 0 with every
   edit settled; on failure the claim stays open for an explicit `agent done`.
+- `agent coordinate --enable` stores local consent for a watched folder.
+  `--disable` revokes it. The watcher only acts for `human` and stops a pass
+  when a competing publication changes its decision context.
 - `agent coordinate` decides for an identity (default `human`): it accepts
   proposals addressed to it whose scope overlaps no other agent's live scope
   and leaves overlapping ones waiting until that scope finishes. It never
@@ -882,12 +1025,11 @@ owns the agent (`agent run` lifetime or an enabled configured runner):
   Readers ignore projections written by newer schemas and treat a projection
   whose lease owner is dead as absent.
 - A settled snapshot is the latest reachable snapshot carrying the settled
-  tree; agents must reference it exactly in `result` signals. The runner
-  rejects a result for an earlier/pre-final snapshot and accepts a correlated
-  `blocked` terminal when final reconciliation is offline or needs attention.
-  Signal-only heads change `observed_head` but keep `observed_tree` and the
-  existing `settled_snapshot`, so publishing a terminal does not invalidate
-  the exact snapshot it names.
+  tree. Send `result` with the exact snapshot inspected. A separate checker
+  may have a different snapshot ID after a signal. The runner accepts that
+  result only after comparing the authenticated tree roots. A different file
+  tree invalidates the result. A correlated `blocked` terminal can close an
+  offline or unsettled request. Multiple replies require attention.
 
 Routine tray refreshes read the worker-published `WorkerStatusSnapshot`,
 whose additive `continuous` field aggregates live/attention/offline counts

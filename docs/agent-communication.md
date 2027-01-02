@@ -33,8 +33,8 @@ context.
 standalone signal cannot wake an arbitrary model or process. An external
 orchestrator may monitor events or poll an inbox and decide what to invoke.
 Separately, an operator may explicitly configure a local agent runner; it
-invokes only that runner's fixed local command and only for direct requests to
-its configured agent. See [the operator runbook](usage.md#agent-runner).
+invokes the fixed local command for direct requests and winning pickups
+of locally registered tasks. See [the operator runbook](usage.md#agent-runner).
 
 ### One lifecycle over three protocols
 
@@ -134,13 +134,29 @@ overflow, delivery is explicitly best-effort and older signals may be missed:
 - Reading never publishes acknowledgements, mutates history, or reveals read
   state to other participants.
 
+## Worker discovery
+
+`agent workers` broadcasts a status probe and checks replies linked to
+that exact probe. A configured runner opts in with `--capability NAME`.
+It can answer while executing a child. Discovery does not launch a child
+or move the request admission cursor. `live:NAME` takes one fresh idle match,
+while `cap:NAME` uses the last known capability roster to allow offline
+queueing. Both use the same direct request transport and advisory identities.
+
+Use `agent workers --request ID` as the original sender to follow an existing
+request. The lookup is read-only. Multiple terminal replies are ambiguous.
+See [the wire contract](agent-api.md#live-workers-and-request-tracking).
+
 ## Local runner delivery
 
 The optional runner is a local activation mechanism, not a new signal kind or
 transport. Its compact sequence is:
 
-1. A requester sends a direct `request` to the configured agent. Broadcasts
-   remain readable through the normal inbox but are not runner work.
+1. A requester sends a direct `request` or submits shared work with
+   `agent queue`. Ordinary broadcasts remain passive. A worker opts into named
+   tasks with `--task`. It chooses a matching local profile, wins a conditional
+   pickup, then projects the original request as direct. See the
+   [queue contract](agent-api.md#shared-tasks-and-coding-profiles).
 2. The configured runner durably admits that direct request, refreshes its
    agent worktree, and invokes its one fixed local command with one bounded
    JSON invocation on stdin.
@@ -150,9 +166,10 @@ transport. Its compact sequence is:
    optional. This one-terminal child contract is not an exactly-once transport
    guarantee.
 4. The runner observes that correlated terminal before completing the request.
-   A `result` completes the request only when its `about_snapshot` exactly
-   matches the final snapshot proven settled by the controller; a stale result
-   is ignored. A correlated `blocked` terminal may still complete an
+   A `result` must identify the settled file tree. If another signal changed
+   the snapshot ID, the runner compares both authenticated tree roots. A
+   different tree fails the check. Multiple terminal replies or an unavailable
+   comparison require operator attention. A correlated `blocked` may complete an
    offline/attention outcome. For a known child/invocation failure it attempts
    a generic correlated `blocked` fallback. If terminal delivery cannot be established, or its
    durable inbox/execution state is unsafe, it stops for attention; it does
@@ -160,6 +177,13 @@ transport. Its compact sequence is:
    is `preparation_failed`: no child ran, but the pending request remains
    pinned until an operator repairs or inspects local state and explicitly
    discards/resets it.
+
+The steps above describe protocol mode. With `agent runner setup NAME --verify -- PROGRAM`,
+the host supplies the complete command. Request text is never interpolated.
+The runner checks a disposable copy of the requested snapshot and sends a
+generic terminal reply on the child's behalf. A different file tree invalidates
+the result. The host can select inputs with `--verify-path` and limit new
+launches with `--verify-for`. Review the [runner policy](usage.md#agent-runner).
 
 Only explicit runner setup and start can enable this path. Events and polling
 remain the alternative for an external orchestrator. The full lifecycle,

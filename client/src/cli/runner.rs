@@ -21,9 +21,47 @@ const CONTROL_LOCK_FILE: &str = "runner-control.lock";
 
 #[derive(Debug, Subcommand)]
 pub enum RunnerAction {
+    /// Set up and start a native worker in this trusted mirror. Offline checks by default.
+    Init {
+        agent: String,
+        /// Allow paid new-file drafts via OpenCode Go with DeepSeek V4.1 Flash.
+        #[arg(long)]
+        opencode: bool,
+        /// Allow the remote model to read and edit this exact local file version (repeatable).
+        #[arg(long = "edit-path", requires = "opencode", value_name = "FILE")]
+        edit_paths: Vec<String>,
+        /// Authorize offline feanorfs-common tests on this reviewed source tree only.
+        #[arg(long, value_name = "TREE_ID")]
+        approve_common: Option<String>,
+    },
+    /// Show the authenticated source/ tree ID for local Rust test authorization.
+    Source,
+    #[command(hide = true)]
+    Native { config: String },
     /// Configure a disabled runner for an existing spawned agent.
     Setup {
         agent: String,
+        /// Advertise this capability and answer live discovery while running (repeatable).
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// Opt into automatic queue pickup. Repeat NAME=DESCRIPTION for each accepted task.
+        #[arg(
+            long = "task",
+            value_name = "NAME=DESCRIPTION",
+            requires = "capabilities"
+        )]
+        tasks: Vec<String>,
+        /// Approved coding profiles per task, in preference order (repeatable).
+        #[arg(
+            long = "profile",
+            value_name = "TASK=HARNESS:AGENT:MODEL",
+            requires = "tasks",
+            conflicts_with = "verify"
+        )]
+        profiles: Vec<String>,
+        /// The trusted protocol adapter supports explicit checkpoint-only recovery.
+        #[arg(long, conflicts_with = "verify")]
+        checkpointed: bool,
         /// Maximum duration of each configured invocation.
         #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
         timeout: u64,
@@ -32,6 +70,15 @@ pub enum RunnerAction {
         /// accepted intent and land only within the accepted scope.
         #[arg(long, default_value = "legacy-unenforced")]
         scope_mode: String,
+        /// Run an ordinary command on a pinned snapshot and report its result automatically.
+        #[arg(long)]
+        verify: bool,
+        /// Include only these input paths or directory/** patterns (repeatable).
+        #[arg(long, requires = "verify", value_name = "PATH")]
+        verify_path: Vec<String>,
+        /// Allow new checks for this many seconds from setup.
+        #[arg(long, requires = "verify", value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=604800))]
+        verify_for: Option<u64>,
         /// Program and fixed arguments. Must follow `--`.
         #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
         command: Vec<String>,
@@ -46,6 +93,17 @@ pub enum RunnerAction {
     Stop,
     /// Show redacted local runner and supervisor state.
     Status,
+    /// Reconcile one interrupted request with its remote reply, preserving siblings.
+    Recover {
+        /// Full interrupted request id from runner status.
+        request: String,
+        /// If no reply exists, close only this request as blocked.
+        #[arg(long, conflicts_with = "resume")]
+        block: bool,
+        /// If no reply exists, authorize only a checkpoint-aware continuation.
+        #[arg(long)]
+        resume: bool,
+    },
     /// Discard pending or ambiguous work and advance to the current workspace head.
     Reset {
         #[arg(long, required = true)]
@@ -74,16 +132,157 @@ struct RunnerControlResult {
 pub async fn run(current_dir: &Path, action: RunnerAction, json: bool) -> anyhow::Result<()> {
     let workspace = configured_workspace(current_dir)?;
     match action {
-        RunnerAction::Setup {
+        RunnerAction::Source => {
+            let tree = super::native_worker::source(&workspace).await?;
+            if json {
+                output_json(&serde_json::json!({"source":tree}))
+            } else {
+                println!("{tree}");
+                Ok(())
+            }
+        }
+        RunnerAction::Native { config } => {
+            super::native_worker::run(&workspace, serde_json::from_str(&config)?).await
+        }
+        RunnerAction::Init {
             agent,
-            timeout,
-            scope_mode,
-            command,
+            opencode,
+            edit_paths,
+            approve_common,
         } => {
-            let scope_mode = parse_scope_mode(&scope_mode)?;
+            feanorfs_agent_core::validate_name(&agent)?;
             let result = {
                 let _control = acquire_runner_control_lock(&workspace).await?;
-                let status = setup_locked(&workspace, &agent, timeout, scope_mode, command).await?;
+                let previous = if let Some(old) = feanorfs_agent_core::runner_status(&workspace)? {
+                    ensure!(
+                        old.agent == agent
+                            && old.pending_count == 0
+                            && old.active_message_id.is_none()
+                            && old.attention.is_none(),
+                        "another worker or unfinished work exists, inspect agent runner status"
+                    );
+                    Some(require_runner(&workspace)?.config()?)
+                } else {
+                    None
+                };
+                let (catalog, command) = super::native_worker::setup(
+                    &workspace,
+                    opencode,
+                    &edit_paths,
+                    approve_common,
+                    previous.as_ref(),
+                )
+                .await?;
+                if !feanorfs_agent_core::list_agents(&workspace)
+                    .await?
+                    .contains(&agent)
+                {
+                    let (cfg, db, api) = crate::open_workspace(&workspace).await?;
+                    feanorfs_agent_core::spawn_agent(
+                        &workspace,
+                        &db,
+                        &api,
+                        &cfg.workspace_id,
+                        &agent,
+                        cfg.encryption_password.as_deref(),
+                        false,
+                        false,
+                    )
+                    .await?;
+                }
+                setup_locked(
+                    &workspace,
+                    &agent,
+                    420,
+                    feanorfs_agent_core::RunnerScopeMode::LegacyUnenforced,
+                    None,
+                    catalog,
+                    command,
+                )
+                .await?;
+                start_supervised_locked(&workspace)?;
+                result(
+                    "init",
+                    &workspace,
+                    Some(require_runner(&workspace)?.status()?),
+                )?
+            };
+            print_result(
+                result,
+                json,
+                Some("Discover tasks with feanorfs agent workers."),
+            )
+        }
+        RunnerAction::Setup {
+            agent,
+            capabilities,
+            tasks,
+            profiles,
+            checkpointed,
+            timeout,
+            scope_mode,
+            verify,
+            verify_path,
+            verify_for,
+            command,
+        } => {
+            let verification = verify.then(|| feanorfs_agent_core::agent::VerificationAccess {
+                paths: verify_path,
+                expires_at_ms: verify_for
+                    .map(|secs| feanorfs_common::now_unix_ms() + secs as i64 * 1000),
+            });
+            if let Some(policy) = &verification {
+                policy.validate()?;
+            }
+            let capabilities = feanorfs_common::normalize_capabilities(&capabilities)?;
+            let scope_mode = parse_scope_mode(&scope_mode)?;
+            let mut catalog = feanorfs_agent_core::WorkerCatalog {
+                capabilities,
+                checkpointed,
+                ..Default::default()
+            };
+            for task in tasks {
+                let (name, description) = task
+                    .split_once('=')
+                    .context("expected --task NAME=DESCRIPTION")?;
+                ensure!(
+                    catalog
+                        .tasks
+                        .insert(name.into(), description.into())
+                        .is_none(),
+                    "duplicate task name"
+                );
+            }
+            for entry in profiles {
+                let (task, profile) = entry
+                    .split_once('=')
+                    .context("expected --profile TASK=HARNESS:AGENT:MODEL")?;
+                let parsed = profile
+                    .parse()
+                    .context("expected --profile TASK=HARNESS:AGENT:MODEL")?;
+                catalog
+                    .profiles
+                    .entry(task.into())
+                    .or_default()
+                    .push(parsed);
+            }
+            feanorfs_common::queue_contract::validate_profiles(&catalog.tasks, &catalog.profiles)?;
+            ensure!(
+                !scope_mode.is_enforced() || (catalog.tasks.is_empty() && !checkpointed),
+                "enforced work requires explicit work intent, not queue or checkpoint mode"
+            );
+            let result = {
+                let _control = acquire_runner_control_lock(&workspace).await?;
+                let status = setup_locked(
+                    &workspace,
+                    &agent,
+                    timeout,
+                    scope_mode,
+                    verification,
+                    catalog,
+                    command,
+                )
+                .await?;
                 result("setup", &workspace, Some(status))?
             };
             print_result(result, json, None)
@@ -129,6 +328,21 @@ pub async fn run(current_dir: &Path, action: RunnerAction, json: bool) -> anyhow
         RunnerAction::Status => {
             let status = feanorfs_agent_core::runner_status(&workspace)?;
             print_result(result("status", &workspace, status)?, json, None)
+        }
+        RunnerAction::Recover {
+            request,
+            block,
+            resume,
+        } => {
+            let _control = acquire_runner_control_lock(&workspace).await?;
+            let store = require_runner(&workspace)?;
+            let outcome =
+                super::agent_runner::recover(&workspace, &store, &request, block, resume).await?;
+            print_result(
+                result("recover", &workspace, Some(store.status()?))?,
+                json,
+                Some(outcome),
+            )
         }
         RunnerAction::Reset { discard_pending } => {
             ensure!(
@@ -194,6 +408,8 @@ async fn setup_locked(
     agent: &str,
     timeout_secs: u64,
     scope_mode: feanorfs_agent_core::RunnerScopeMode,
+    verification: Option<feanorfs_agent_core::agent::VerificationAccess>,
+    catalog: feanorfs_agent_core::WorkerCatalog,
     command: Vec<String>,
 ) -> anyhow::Result<RunnerStatus> {
     let configured = feanorfs_agent_core::runner_status(workspace)?;
@@ -204,6 +420,15 @@ async fn setup_locked(
     let registered_before = supervisor::is_runner_registered(workspace)?;
     let authority_before = supervisor::runner_stop_authority_exists(workspace)?;
     if let Some(status) = &configured {
+        let current = require_runner(workspace)?.config()?;
+        ensure!(
+            status.pending_count == 0
+                || (current.tasks.is_empty()
+                    && !current.checkpointed
+                    && catalog.tasks.is_empty()
+                    && !catalog.checkpointed),
+            "finish pending tasks before changing the worker configuration"
+        );
         ensure!(
             status.agent == agent,
             "runner '{}' is already configured; run `feanorfs agent runner remove --discard-pending` before configuring runner '{agent}'",
@@ -214,13 +439,15 @@ async fn setup_locked(
 
     let store = if configured.is_some() {
         stop_locked(workspace)?;
-        RunnerStore::reconfigure(
+        RunnerStore::reconfigure_worker(
             workspace,
             agent,
             &program,
             fixed_args,
             timeout_secs,
             scope_mode,
+            verification,
+            catalog,
         )?
     } else {
         let config = feanorfs_client::load_config(workspace)?;
@@ -229,7 +456,7 @@ async fn setup_locked(
             .get_head(&config.workspace_id)
             .await?
             .context("the workspace has no current snapshot head")?;
-        let store = RunnerStore::configure_scoped(
+        let store = RunnerStore::configure_worker(
             workspace,
             agent,
             &program,
@@ -237,6 +464,8 @@ async fn setup_locked(
             timeout_secs,
             &head,
             scope_mode,
+            verification,
+            catalog,
         )?;
         supervisor::remove_runner_from_registry(workspace)?;
         if registered_before || authority_before {
@@ -650,11 +879,28 @@ fn print_result(
                 },
                 status.pending_count
             );
+            if status.verify {
+                let paths = match status.verification_path_count {
+                    Some(0) => "all eligible paths".to_string(),
+                    Some(count) => format!("{count} path rule(s)"),
+                    None => "unknown input selection".to_string(),
+                };
+                let launches = match status.verification_expires_at_ms {
+                    Some(end) if end <= feanorfs_common::now_unix_ms() => {
+                        "launch permission expired".to_string()
+                    }
+                    Some(end) => format!("new launches allowed until {end} (Unix ms)"),
+                    None => "no launch expiry".to_string(),
+                };
+                println!("Fixed snapshot check with {paths}, {launches}.");
+            }
             if let Some(attention) = status.attention {
                 println!("Needs attention: {}", attention_label(attention));
-                println!(
-                    "Stop it, inspect the agent worktree, then run `feanorfs agent runner reset --discard-pending`; ambiguous work is not replayed."
-                );
+                if let Some(id) = &status.active_message_id {
+                    println!("Inspect the worktree and run feanorfs agent runner recover {id}");
+                } else {
+                    println!("Inspect the worktree before using runner reset --discard-pending.");
+                }
             }
         }
         None => println!("No agent runner is configured."),
@@ -709,7 +955,7 @@ fn require_stopped_runner(workspace: &Path) -> anyhow::Result<RunnerStore> {
 fn reject_attention(status: &RunnerStatus) -> anyhow::Result<()> {
     ensure!(
         status.phase != RunnerPhase::NeedsAttention,
-        "runner needs attention ({}); stop it, inspect the agent worktree, then run `feanorfs agent runner reset --discard-pending`; ambiguous work is not replayed",
+        "runner needs attention ({}); inspect `feanorfs agent runner status` for the recovery command",
         status
             .attention
             .map(attention_label)
@@ -1074,6 +1320,9 @@ mod tests {
             action: "status",
             runner: Some(RunnerStatus {
                 configured: true,
+                verify: false,
+                verification_expires_at_ms: None,
+                verification_path_count: None,
                 enabled: false,
                 agent: "worker".to_string(),
                 phase: RunnerPhase::Idle,

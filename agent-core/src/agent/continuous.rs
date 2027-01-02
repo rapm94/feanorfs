@@ -107,6 +107,16 @@ impl ContinuousOwnerLock {
         Ok(())
     }
 
+    /// Delete only the worktree this process still owns. Keep the owner
+    /// through the lifecycle lock so no subsequent run can be removed.
+    pub async fn clean_owned(self, base: &Path, agent: &str) -> Result<()> {
+        self.ensure_matches(base, agent)?;
+        let _lifecycle = super::runner::RunnerLifecycleLock::acquire_async(base).await?;
+        // Release the open lock file before removing its directory on Windows.
+        drop(self);
+        super::clean_agent_locked(base, agent).await
+    }
+
     /// Claims interactive ownership; fails when another owner exists or a
     /// configured runner already owns this agent.
     pub fn acquire_interactive(base: &Path, agent: &str) -> Result<Self> {
@@ -190,18 +200,45 @@ pub(crate) fn continuous_status_path(base: &Path, agent: &str) -> Result<std::pa
     Ok(agent_state_dir(base, agent)?.join(STATUS_FILE))
 }
 
+/// Bound reads before allocating, including polling of a damaged projection.
+pub(crate) fn read_status_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    use crate::workspace_read::{CandidateOpenError, WorkspaceReadRoot};
+    use std::io::Read as _;
+    let directory = path
+        .parent()
+        .context("missing continuous status directory")?;
+    if !directory.try_exists()? {
+        return Ok(None);
+    }
+    let root = WorkspaceReadRoot::open(directory)?;
+    let file = match root.open_regular(STATUS_FILE) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CandidateOpenError>(),
+                Some(CandidateOpenError::NotFound(_))
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STATUS_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_STATUS_BYTES,
+        "continuous status exceeds its size bound"
+    );
+    Ok(Some(bytes))
+}
+
 /// Reads the persisted status projection, or `None` when absent or written by
 /// a newer schema this build cannot interpret.
 pub fn read_continuous_status(base: &Path, agent: &str) -> Result<Option<ContinuousAgentStatus>> {
     let path = continuous_status_path(base, agent)?;
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    let Some(bytes) = read_status_bytes(&path)? else {
+        return Ok(None);
     };
-    if bytes.len() as u64 > MAX_STATUS_BYTES {
-        bail!("continuous status for agent '{agent}' exceeds its size bound");
-    }
     #[derive(serde::Deserialize)]
     struct SchemaProbe {
         schema_version: u32,
@@ -547,14 +584,32 @@ pub async fn probe_agent_state(
         Some(id) => Some(snapshots.load_snapshot(id).await?.root),
         None => None,
     };
-    let diff = super::diff::compute_agent_diff(&ctx, name).await?;
+    let base_is_current = base_tree.is_some() && base_tree == head_tree;
+    // A current, conflict-free base has no remote delta. Avoid a second
+    // head read and rebuilding the entire remote tree on every idle probe.
+    let (local_changes, conflicts) = if base_is_current && published_conflicts == 0 {
+        verify_agent_worktree(base, name)?;
+        let runtime = super::runtime::open_agent_runtime(base, name).await?;
+        let path = crate::paths::agent_dir(base, name)?;
+        let files = crate::local::scan_local_directory(&path, &runtime.db, ctx.password()).await?;
+        let changes = snapshots
+            .diff_file_view(agent_base.as_deref().context("missing agent base")?, &files)
+            .await?;
+        (changes.changes.len(), 0)
+    } else {
+        let diff = super::diff::compute_agent_diff(&ctx, name).await?;
+        (
+            diff.our_changes.len(),
+            diff.conflicts.len().max(published_conflicts),
+        )
+    };
     Ok(ContinuousProbe {
-        base_is_current: base_tree.is_some() && base_tree == head_tree,
+        base_is_current,
         current_head,
         head_tree,
         agent_base,
-        local_changes: diff.our_changes.len(),
-        conflicts: diff.conflicts.len().max(published_conflicts),
+        local_changes,
+        conflicts,
     })
 }
 /// Bounded, secret-free aggregation of live controller status files.
@@ -645,6 +700,7 @@ pub fn build_status(
         agent: agent.to_string(),
         active,
         phase,
+        outcome: None,
         observed_head,
         observed_tree,
         settled_snapshot,
@@ -665,6 +721,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_path_buf();
         (dir, base)
+    }
+
+    #[test]
+    fn status_reader_refuses_oversized_and_redirected_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(STATUS_FILE);
+        std::fs::write(&path, vec![b'x'; MAX_STATUS_BYTES as usize + 1]).unwrap();
+        assert!(read_status_bytes(&path).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(temp.path().join("elsewhere"), b"secret").unwrap();
+            std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+            assert!(read_status_bytes(&path).is_err());
+        }
     }
 
     #[tokio::test]

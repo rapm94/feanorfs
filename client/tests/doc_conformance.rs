@@ -271,8 +271,20 @@ fn schema_versions_in_docs_match_the_wire_constants() {
     // Every serialized `schema_version` in the public docs is pinned to the
     // current wire schemas; a version bump must land in docs and constants
     // in the same change.
+    use feanorfs_agent_core::RunnerInvocation;
     for file in PUBLIC_DOC_FILES {
-        for (idx, line) in read_doc(file).lines().enumerate() {
+        let mut doc = read_doc(file);
+        if *file == "docs/agent-api.md" {
+            // Validate the local stdin contract separately from the public
+            // wire envelopes, preserving source line numbers for diagnostics.
+            let example = fenced_json_after(&doc, "### Child invocation and terminal reply")
+                .expect("documented runner invocation");
+            let invocation: RunnerInvocation = serde_json::from_str(&example)
+                .expect("runner example must deserialize as RunnerInvocation");
+            assert_eq!(invocation.schema_version, RunnerInvocation::SCHEMA_VERSION);
+            doc = doc.replacen(&example, &"\n".repeat(example.lines().count() - 1), 1);
+        }
+        for (idx, line) in doc.lines().enumerate() {
             let Some((_, rest)) = line.split_once("\"schema_version\":") else {
                 continue;
             };
@@ -302,8 +314,11 @@ fn schema_versions_in_docs_match_the_wire_constants() {
     );
     let skill = read_doc("skills/feanorfs-collaboration/SKILL.md");
     assert!(
-        skill.contains("schema_version: 1"),
-        "skill runner section must pin schema_version: 1"
+        skill.contains(&format!(
+            "schema_version: {}",
+            RunnerInvocation::SCHEMA_VERSION
+        )),
+        "skill runner section must pin the current child schema version"
     );
 }
 
@@ -348,7 +363,7 @@ fn documented_bounds_match_the_wire_bounds() {
 }
 
 /// Canonical CLI command forms from the frozen operation matrix
-/// (`operation_matrix.rs`). `sync`, `events`, `agent runner`, and `mcp` are
+/// (`operation_matrix.rs`). `status`, `sync`, `events`, `agent runner`, and `mcp` are
 /// documented lifecycle/operator surfaces, not matrix operations; the skill
 /// may reference them only as operator context.
 const CANONICAL_COMMANDS: &[&str] = &[
@@ -359,6 +374,9 @@ const CANONICAL_COMMANDS: &[&str] = &[
     "agent clean",
     "agent send",
     "agent inbox",
+    "agent review",
+    "agent queue",
+    "agent workers",
     "agent run",
     "agent work propose",
     "agent work decide",
@@ -445,7 +463,7 @@ fn skill_commands_are_canonical_matrix_operations() {
     let protocol = read_doc("skills/feanorfs-collaboration/references/protocol.md");
     // `sync` and `events` are the documented operator/lifecycle surfaces the
     // skill legitimately references ("never run `feanorfs sync` …").
-    const OPERATOR_SURFACES: &[&str] = &["sync", "events", "mcp", "agent runner"];
+    const OPERATOR_SURFACES: &[&str] = &["status", "sync", "events", "mcp", "agent runner"];
     let allowed = |fragment: &str| {
         CANONICAL_COMMANDS.iter().any(|c| fragment.starts_with(c))
             || OPERATOR_SURFACES.iter().any(|c| fragment.starts_with(c))

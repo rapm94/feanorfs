@@ -19,8 +19,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `migrate --rekey` refuses to run while automatic sync is on for the folder.
   Run `feanorfs stop` there first.
 
+- Native `edit` jobs use OpenCode file tools in a disposable copy. Repeat
+  `--edit-path FILE` at setup to approve exact file versions for remote
+  model access. A plain-language request can change any part of those files.
+- `agent runner init NAME` starts a native worker without Python. Add
+  `--opencode` for opt-in OpenCode Go drafts and `--approve-common TREE_ID`
+  for offline Rust tests on a locally reviewed source tree.
+- `agent review ID` previews proposed changes to existing or new files.
+  Applying a reviewed digest checks for drift and publishes all paths together.
+- `agent queue` distributes named tasks to a pool or a specific worker.
+  Workers advertise their approved harness, coding agent and model combinations.
+  A conditional pickup prevents competing runners from starting the same job.
+- `agent runner recover ID` reconciles one interrupted request and preserves
+  its siblings. A checkpoint-aware adapter can continue from a saved draft
+  with explicit local approval.
+- Runners can advertise capabilities and answer live discovery probes.
+  `agent workers` shows worker availability and tracks requests by ID.
+  Send to `live:NAME` for an idle responder or `cap:NAME` to queue.
+- Runner inboxes wake when refresh incorporates an incoming signal and
+  consume each head notification once.
+
+- `agent run` creates missing worktrees and reports completion separately from
+  child exit. Use `--child-exit` for the previous exit-code behavior.
+- `agent run --verify` and `agent runner setup --verify` run a fixed check on
+  a disposable projection of a pinned snapshot. Unattended checks support
+  local path selection and a launch expiry.
+- `status` includes local agent and runner activity. `agent coordinate --enable`
+  opts the local watcher into approving non-overlapping claims.
+- Refresh prepares its snapshot before installing peer files. An upload
+  failure leaves the worktree and its base aligned for a safe retry.
+- Unix backup recovery preserves replacements and flushes restored paths
+  before removing redundant backup links. Active agents resist cleanup and replacement.
+- `agent land --propose` is deprecated. Explicit resolution remains available.
+- Concurrent publications stagger retries after definite head contention.
+  The hub queues competing SQLite publications before they take a pooled
+  connection and reports transient manifest storage contention as retryable.
+- The evaluation harness checks convergence and counts verified tasks per
+  hour. It reports aborted Git merges separately from missing expectations.
+
 ### Fixed
 
+- Update the Linux D-Bus libraries used for discovery and the system keyring
+  to patched releases of `zbus` and `zvariant`.
 - `feanorfs update --apply` and the tray's **Install** action work again. They
   have failed on every release since 0.11.0, before changing anything, because
   they looked for the program in the wrong place in the download, and for the

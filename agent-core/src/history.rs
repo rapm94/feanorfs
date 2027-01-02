@@ -7,9 +7,6 @@ use feanorfs_common::{
 };
 use std::collections::HashMap;
 
-// Registered here (crate-internal) so `agent-core/src/lib.rs` stays untouched
-// while it is being reworked concurrently; consumers reach it via
-// `crate::history::traversal`.
 #[path = "traversal.rs"]
 pub(crate) mod traversal;
 
@@ -24,6 +21,11 @@ const MAX_HISTORY_SNAPSHOTS: usize = 250_000;
 /// aggregate changed-path limits are exceeded, or when the reachable history
 /// exceeds the traversal bound.
 pub async fn log(ctx: &SyncCtx<'_>, limit: usize) -> Result<LogResult> {
+    if limit == 0 {
+        return Ok(LogResult {
+            entries: Vec::new(),
+        });
+    }
     let Some(head) = ctx.api.get_head(ctx.workspace_id()).await? else {
         return Ok(LogResult {
             entries: Vec::new(),
@@ -97,9 +99,6 @@ impl traversal::TraversalVisitor for LogCollector<'_, '_> {
         id: &str,
         _depth: usize,
     ) -> Result<traversal::VisitControl> {
-        if self.entries.len() >= self.entry_limit {
-            return Ok(traversal::VisitControl::Stop);
-        }
         let changed_paths = match self.changed_paths(snapshot, id).await {
             Ok(paths) => paths,
             Err(error) if crate::objects::is_pruned(&error) => {
@@ -133,7 +132,11 @@ impl traversal::TraversalVisitor for LogCollector<'_, '_> {
             message: snapshot.message.clone(),
             changed_paths,
         });
-        Ok(traversal::VisitControl::Continue)
+        Ok(if self.entries.len() == self.entry_limit {
+            traversal::VisitControl::Stop
+        } else {
+            traversal::VisitControl::Continue
+        })
     }
 }
 
@@ -253,11 +256,13 @@ async fn resolve_reachable(
     head: &str,
     selector: &str,
 ) -> Result<String> {
-    if selector.len() < 8 || !selector.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("snapshot id must be at least 8 hexadecimal characters");
+    if !(8..=64).contains(&selector.len()) || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("snapshot id must be 8 to 64 hexadecimal characters");
     }
+    let normalized = selector.to_ascii_lowercase();
     let mut collector = PrefixMatcher {
-        selector,
+        selector: &normalized,
         matches: Vec::new(),
     };
     let outcome = traversal::walk(

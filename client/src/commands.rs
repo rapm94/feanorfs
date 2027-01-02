@@ -139,8 +139,77 @@ pub struct CatResult {
     pub not_found: bool,
 }
 
+/// Bounded local observations. No worktree scans or remote reads are needed
+/// for these rows, even while the hub is offline.
+#[derive(Debug, Serialize, Default)]
+pub struct AgentActivity {
+    pub auto_coordinate: Option<bool>,
+    pub agents: Vec<AgentActivityRow>,
+    pub runner: Option<feanorfs_agent_core::RunnerStatus>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentActivityRow {
+    pub name: String,
+    pub state: &'static str,
+    pub settled_snapshot: Option<String>,
+    pub observed_at_ms: Option<i64>,
+    pub deferred_count: u32,
+}
+
+async fn agent_activity(base: &Path) -> AgentActivity {
+    let auto_coordinate = feanorfs_agent_core::claim::auto_coordinate_enabled(base).ok();
+    let runner = feanorfs_agent_core::runner_status(base);
+    let mut activity = AgentActivity {
+        auto_coordinate,
+        incomplete: auto_coordinate.is_none() || runner.is_err(),
+        runner: runner.ok().flatten(),
+        agents: Vec::new(),
+    };
+    let Ok(names) = feanorfs_agent_core::list_agents(base).await else {
+        activity.incomplete = true;
+        return activity;
+    };
+    activity.incomplete |= names.len() > 64;
+    for name in names.into_iter().take(64) {
+        let status = feanorfs_agent_core::live_continuous_status(base, &name);
+        let (state, live) = match status {
+            Ok(Some(live)) => {
+                let state = if live.active {
+                    live.phase.as_str()
+                } else {
+                    live.outcome.map_or("stopped", |outcome| outcome.as_str())
+                };
+                (state, Some(live))
+            }
+            Ok(None) => match feanorfs_agent_core::read_continuous_status(base, &name) {
+                Ok(Some(stale)) if stale.active => ("interrupted", None),
+                Ok(None) => ("dormant", None),
+                _ => {
+                    activity.incomplete = true;
+                    ("unknown", None)
+                }
+            },
+            Err(_) => {
+                activity.incomplete = true;
+                ("unknown", None)
+            }
+        };
+        activity.agents.push(AgentActivityRow {
+            name,
+            state,
+            settled_snapshot: live.as_ref().and_then(|s| s.settled_snapshot.clone()),
+            observed_at_ms: live.as_ref().map(|s| s.updated_at_ms),
+            deferred_count: live.map_or(0, |s| s.deferred_count),
+        });
+    }
+    activity
+}
+
 #[derive(Debug, Serialize)]
 pub struct StatusResult {
+    pub agent_activity: AgentActivity,
     pub mirror_state: MirrorState,
     /// Cached activity observation time; separate from the fresh file comparison.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -494,6 +563,7 @@ pub async fn do_status(
 
 async fn do_status_with_ctx(ctx: &SyncCtx<'_>) -> Result<StatusResult> {
     let activity = crate::tray::load_worker_status(ctx.base);
+    let agent_activity = agent_activity(ctx.base).await;
     let (local_files, skipped_symlinks) =
         crate::local::scan_local_directory_with_symlinks(ctx.base, ctx.db, ctx.password()).await?;
     let pending = conflicts::pending_conflict_paths(ctx.db).await?;
@@ -510,6 +580,7 @@ async fn do_status_with_ctx(ctx: &SyncCtx<'_>) -> Result<StatusResult> {
                 })
                 .count() as u32;
             Ok(StatusResult {
+                agent_activity,
                 reported_at_ms: activity.as_ref().map(|s| s.published_at_ms),
                 continuous: activity.as_ref().and_then(|s| s.continuous),
                 resolution: activity.as_ref().and_then(|s| s.resolution),
@@ -551,6 +622,7 @@ async fn do_status_with_ctx(ctx: &SyncCtx<'_>) -> Result<StatusResult> {
                 conflicts::detect_server_rollback(&last, &server_files)
             };
             Ok(StatusResult {
+                agent_activity,
                 reported_at_ms: activity.as_ref().map(|s| s.published_at_ms),
                 continuous: activity.as_ref().and_then(|s| s.continuous),
                 resolution: activity.as_ref().and_then(|s| s.resolution),

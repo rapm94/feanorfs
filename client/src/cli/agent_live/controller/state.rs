@@ -9,7 +9,7 @@ use feanorfs_common::{ContinuousAgentStatus, ContinuousAttention, ContinuousPhas
 use super::{ControllerCore, LIVE_BACKOFF, LOCK_BACKOFF, LOCK_RETRIES};
 
 impl ControllerCore {
-    pub(super) fn current_status(&self) -> ContinuousAgentStatus {
+    pub(in crate::cli::agent_live) fn current_status(&self) -> ContinuousAgentStatus {
         build_status(
             &self.agent,
             self.active,
@@ -97,7 +97,7 @@ impl ControllerCore {
         probe_agent_state(&self.base, &self.db, &self.api, &self.agent).await
     }
 
-    pub(super) fn sync_ctx(&self) -> feanorfs_agent_core::SyncCtx<'_> {
+    pub(in crate::cli::agent_live) fn sync_ctx(&self) -> feanorfs_agent_core::SyncCtx<'_> {
         feanorfs_agent_core::SyncCtx::with_format_version(
             &self.api,
             &self.db,

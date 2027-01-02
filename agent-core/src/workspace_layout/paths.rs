@@ -19,7 +19,11 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        // This helper also runs for hot lookups of existing private slots.
+        // Avoid a metadata write when all permission bits already match.
+        if fs::metadata(path)?.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }

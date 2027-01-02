@@ -58,10 +58,7 @@ pub(super) async fn handle_manifest(
         .db
         .store_canonical_manifest(&query.workspace_id, &query.snapshot_id, &hashes)
         .await
-        .map_err(|error| {
-            tracing::error!(?error, "failed to store snapshot reachability manifest");
-            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
-        })?;
+        .map_err(manifest_storage_error)?;
     match stored {
         ManifestWriteOutcome::Stored | ManifestWriteOutcome::Unchanged => Ok(StatusCode::OK),
         ManifestWriteOutcome::Conflict => Err((
@@ -72,6 +69,27 @@ pub(super) async fn handle_manifest(
             StatusCode::INSUFFICIENT_STORAGE,
             "snapshot list storage is full until the hub's next garbage collection".to_string(),
         )),
+    }
+}
+
+/// Only immutable uploads are safe to retry. Preserve permanent storage
+/// failures and never infer the outcome of a head CAS from a busy database.
+fn manifest_storage_error(error: anyhow::Error) -> (StatusCode, String) {
+    let busy = match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => true,
+        Some(sqlx::Error::Database(db)) => db
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            // The low byte is the primary SQLITE_BUSY or SQLITE_LOCKED code.
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+        _ => false,
+    };
+    if busy {
+        tracing::warn!("manifest storage is busy");
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    } else {
+        tracing::error!(?error, "failed to store snapshot reachability manifest");
+        (StatusCode::INTERNAL_SERVER_ERROR, String::new())
     }
 }
 
@@ -182,4 +200,44 @@ pub(super) async fn handle_get_format(
     Ok(Json(
         serde_json::json!({ "format_version": format_version }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::{sqlite::SqliteConnectOptions, Connection as _, SqliteConnection};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn only_transient_manifest_storage_errors_request_a_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(temp.path().join("busy.sqlite"))
+            .create_if_missing(true)
+            .busy_timeout(Duration::ZERO);
+        let mut owner = SqliteConnection::connect_with(&options).await.unwrap();
+        let mut other = SqliteConnection::connect_with(&options).await.unwrap();
+        let transaction = owner.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let busy = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            manifest_storage_error(busy.into()).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        transaction.rollback().await.unwrap();
+        let permanent = sqlx::query("INSERT INTO nonexistent VALUES (1)")
+            .execute(&mut other)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            manifest_storage_error(permanent.into()).0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            manifest_storage_error(sqlx::Error::PoolTimedOut.into()).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

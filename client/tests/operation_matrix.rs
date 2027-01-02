@@ -82,6 +82,8 @@ fn read_rs_dir(dir: &Path) -> String {
 fn cli_sources(root: &Path) -> String {
     [
         surface(root, "client/src/cli/agent"),
+        surface(root, "client/src/cli/agent_live/interactive.rs"),
+        surface(root, "client/src/cli/runner.rs"),
         surface(root, "client/src/cli/conflicts.rs"),
         surface(root, "client/src/cli/integrator.rs"),
         surface(root, "client/src/cli/history.rs"),
@@ -135,9 +137,19 @@ fn rust_sdk_surface_compiles(
     let _ = workspace.integrator_resume(*observe_options);
     let _ = workspace.coordination_status(None);
     let _ = workspace.guard(feanorfs_common::GuardInput::default());
+    let _ = workspace.review(feanorfs_agent_core::review::ReviewInput {
+        request: String::new(),
+        apply: None,
+        reject: None,
+    });
+    let _ = workspace.queue(feanorfs_agent_core::queue::QueueInput::default());
+    let _ = workspace.workers(feanorfs_agent_core::workers::WorkersInput::default());
     let _ = workspace.capabilities(feanorfs_common::CapabilitiesInput::default());
     let _ = workspace.claim(feanorfs_common::ClaimInput::default());
-    let _ = workspace.done(feanorfs_common::DoneInput::default());
+    let _ = workspace.done(feanorfs_common::DoneInput {
+        inspected_snapshot: Some("a".repeat(64)),
+        ..Default::default()
+    });
     let _ = workspace.integrator_reply(serde_json::from_str(r#"{"kind":"accept"}"#).unwrap());
     let _ = workspace.materialize_conflicts("snapshot", &["src/main.rs".to_string()]);
     let _ = workspace.work_propose(propose_input.clone());
@@ -631,6 +643,30 @@ const COORDINATION_OPERATIONS: &[Operation] = &[
         ..UNMAPPED
     },
     Operation {
+        name: "review",
+        mcp: Some("(\"agent\", \"review\", \"agent_review\")"),
+        docs: "agent review",
+        skill: Some("feanorfs agent review"),
+        cli: Some("Review {"),
+        ..UNMAPPED
+    },
+    Operation {
+        name: "queue",
+        mcp: Some("(\"agent\", \"queue\", \"agent_queue\")"),
+        docs: "agent queue",
+        skill: Some("feanorfs agent queue"),
+        cli: Some("Queue {"),
+        ..UNMAPPED
+    },
+    Operation {
+        name: "workers",
+        mcp: Some("(\"agent\", \"workers\", \"agent_workers\")"),
+        docs: "agent workers",
+        skill: Some("feanorfs agent workers"),
+        cli: Some("Workers {"),
+        ..UNMAPPED
+    },
+    Operation {
         name: "capabilities",
         mcp: Some("(\"agent\", \"capabilities\", \"agent_capabilities\")"),
         docs: "agent capabilities",
@@ -711,6 +747,32 @@ fn every_baseline_operation_stays_exposed_on_every_required_surface() {
 }
 
 #[test]
+fn completion_options_and_local_consent_are_documented_on_their_own_surfaces() {
+    let root = workspace_root();
+    let cli = cli_sources(&root);
+    let docs = surface(&root, "docs/agent-api.md");
+    let skill = surface(&root, "skills/feanorfs-collaboration/SKILL.md");
+    for command in ["agent done --inspected", "agent coordinate --enable"] {
+        check_marker(command, "docs", &docs, command);
+        check_marker(command, "skill", &skill, command);
+    }
+    check_marker("done", "CLI", &cli, "inspected: Option<String>");
+    check_marker(
+        "done",
+        "MCP",
+        &surface(&root, "client/src/cli/mcp/schemas.rs"),
+        "inspected_snapshot",
+    );
+    check_marker("coordinate", "CLI", &cli, "set_auto_coordinate(");
+    check_marker(
+        "agent run",
+        "events",
+        &surface(&root, "client/src/cli/events.rs"),
+        "AgentRunFinished",
+    );
+}
+
+#[test]
 fn core_and_coordination_tiers_partition_operations_without_overlap() {
     assert!(
         !CORE_OPERATIONS.is_empty(),
@@ -783,6 +845,9 @@ fn core_and_coordination_tiers_partition_operations_without_overlap() {
             "coordination_status",
             "guard",
             "integrator_reply",
+            "review",
+            "queue",
+            "workers",
             "capabilities",
             "claim",
             "done",

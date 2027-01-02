@@ -303,6 +303,42 @@ async fn agent_land_materializes_file_directory_transitions() {
 }
 
 #[tokio::test]
+async fn failed_refresh_upload_cannot_turn_peer_files_into_local_edits() {
+    use std::sync::atomic::Ordering;
+    let server = spawn_test_server().await;
+    let main = spawn_test_client_with_server(&server).await;
+    let base = main.workspace.path();
+    write_workspace_file(base, "kept.txt", b"base").await;
+    sync(&server.api, &main.db, base).await;
+    spawn(&server.api, &main.db, base, "busy").await;
+    let agent = agent_path(base, "busy");
+    write_workspace_file(&agent, "kept.txt", b"private").await;
+    write_workspace_file(base, "other.txt", b"peer").await;
+    sync(&server.api, &main.db, base).await;
+
+    server.swap_faults.reject_uploads.store(1, Ordering::SeqCst);
+    let error = feanorfs_client::refresh_agent(base, &main.db, &server.api, "busy")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("/api/upload"), "{error:#}");
+    assert!(
+        !agent.join("other.txt").exists(),
+        "peer bytes installed before their base was prepared"
+    );
+    assert_eq!(read_workspace_file(&agent, "kept.txt").await, b"private");
+    let retry = feanorfs_client::refresh_agent(base, &main.db, &server.api, "busy")
+        .await
+        .unwrap();
+    assert_eq!(retry.refreshed, vec!["other.txt"]);
+    assert_eq!(read_workspace_file(&agent, "other.txt").await, b"peer");
+    let check = feanorfs_client::check_agent(base, &main.db, &server.api, "busy")
+        .await
+        .unwrap();
+    assert_eq!(check.our_changes.len(), 1);
+    assert_eq!(check.our_changes[0].path, "kept.txt");
+}
+
+#[tokio::test]
 async fn agent_refresh_pulls_remote_additions_without_touching_agent_edits() {
     let server = spawn_test_server().await;
     let main = spawn_test_client_with_server(&server).await;

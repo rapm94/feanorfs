@@ -76,6 +76,11 @@ enum FeanorEvent {
     ResolutionResultReceived(ResolutionEvent),
     ResolutionHumanAnswered(ResolutionEvent),
     /// Metadata-only continuous-reconciliation lifecycle wakeups.
+    AgentRunFinished {
+        agent: String,
+        outcome: feanorfs_common::AgentRunOutcome,
+        settled_snapshot: Option<String>,
+    },
     AgentReconcileStarted {
         agent: String,
         phase: String,
@@ -555,8 +560,7 @@ pub async fn run_events(current_dir: &Path) -> anyhow::Result<()> {
     let mut last_signal_cursor: Option<String> = current_snapshot.clone();
     let mut last_emitted_messages: HashSet<String> = HashSet::new();
     let mut emitted_message_order = VecDeque::new();
-    let mut last_live_phases: std::collections::HashMap<String, feanorfs_common::ContinuousPhase> =
-        std::collections::HashMap::new();
+    let mut last_live_phases = std::collections::HashMap::new();
     let mut last_resolution_jobs: std::collections::HashMap<
         String,
         feanorfs_agent_core::ResolutionJobStatus,
@@ -688,7 +692,7 @@ pub async fn run_events(current_dir: &Path) -> anyhow::Result<()> {
 /// lifecycle events, emitting on phase transitions per agent.
 fn project_live_reconciliation(
     current_dir: &Path,
-    last: &mut std::collections::HashMap<String, feanorfs_common::ContinuousPhase>,
+    last: &mut std::collections::HashMap<String, (feanorfs_common::ContinuousPhase, Option<i64>)>,
 ) {
     let Ok(agents) = feanorfs_agent_core::agents_dir(current_dir) else {
         return;
@@ -703,7 +707,7 @@ fn project_live_reconciliation(
         };
         seen.insert(name.clone());
         let status = match feanorfs_agent_core::live_continuous_status(current_dir, &name) {
-            Ok(Some(status)) if status.active => status,
+            Ok(Some(status)) if status.active || status.outcome.is_some() => status,
             _ => {
                 // Forget stopped/stale owners so reactivation in the same
                 // phase emits a fresh lifecycle event.
@@ -711,8 +715,16 @@ fn project_live_reconciliation(
                 continue;
             }
         };
-        let previous = last.insert(name.clone(), status.phase);
-        if previous == Some(status.phase) {
+        let key = (status.phase, status.outcome.map(|_| status.updated_at_ms));
+        if last.insert(name.clone(), key) == Some(key) {
+            continue;
+        }
+        if let Some(outcome) = status.outcome {
+            emit_record(&FeanorEvent::AgentRunFinished {
+                agent: name,
+                outcome,
+                settled_snapshot: status.settled_snapshot,
+            });
             continue;
         }
         let event = match status.phase {
@@ -949,7 +961,7 @@ mod tests {
         project_live_reconciliation(base.path(), &mut phases);
         assert_eq!(
             phases.get("worker"),
-            Some(&feanorfs_common::ContinuousPhase::Idle)
+            Some(&(feanorfs_common::ContinuousPhase::Idle, None))
         );
 
         status.active = false;
@@ -962,7 +974,7 @@ mod tests {
         project_live_reconciliation(base.path(), &mut phases);
         assert_eq!(
             phases.get("worker"),
-            Some(&feanorfs_common::ContinuousPhase::Idle)
+            Some(&(feanorfs_common::ContinuousPhase::Idle, None))
         );
     }
 

@@ -127,8 +127,6 @@ pub(super) async fn refresh_agent_impl(
                 .cloned()
                 .collect(),
         };
-        crate::sync_pass::process_downloads(&agent_ctx, &response, &agent_scan, false).await?;
-        crate::sync_pass::process_delete_local(&response, &agent_path, &agent_runtime.db).await?;
         let refreshed_snapshot = snapshots
             .write(SnapshotInput {
                 files: &current.files,
@@ -138,6 +136,8 @@ pub(super) async fn refresh_agent_impl(
                 message: Some("refresh --replace".to_string()),
             })
             .await?;
+        crate::sync_pass::process_downloads(&agent_ctx, &response, &agent_scan, false).await?;
+        crate::sync_pass::process_delete_local(&response, &agent_path, &agent_runtime.db).await?;
         snapshots
             .write_agent_base(name, &refreshed_snapshot)
             .await?;
@@ -182,9 +182,6 @@ pub(super) async fn refresh_agent_impl(
             .map(|state| state.path.clone())
             .collect(),
     };
-    crate::sync_pass::process_downloads(&agent_ctx, &refresh_response, &agent_scan, false).await?;
-    crate::sync_pass::process_delete_local(&refresh_response, &agent_path, &agent_runtime.db)
-        .await?;
     for theirs in &diff.their_changes {
         if theirs.deleted {
             refreshed_base.remove(&theirs.path);
@@ -195,14 +192,22 @@ pub(super) async fn refresh_agent_impl(
     }
     deferred.extend(diff.conflicts.iter().map(|(edit, _)| edit.path.clone()));
     if !refreshed.is_empty() {
+        // Finish network-dependent preparation before touching the agent's
+        // files. Otherwise a failed upload leaves the old base paired with
+        // peer bytes, which a scoped agent would mistake for its own edits.
+        // As with a partial land, this private base needs no hub manifest.
         let refreshed_snapshot = snapshots
-            .write(SnapshotInput {
+            .write_local(SnapshotInput {
                 files: &refreshed_base,
                 conflicts: &[],
                 parents: vec![base_snapshot],
                 author: name,
                 message: Some("refresh".to_string()),
             })
+            .await?;
+        crate::sync_pass::process_downloads(&agent_ctx, &refresh_response, &agent_scan, false)
+            .await?;
+        crate::sync_pass::process_delete_local(&refresh_response, &agent_path, &agent_runtime.db)
             .await?;
         snapshots
             .write_agent_base(name, &refreshed_snapshot)

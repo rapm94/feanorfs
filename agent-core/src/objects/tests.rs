@@ -74,42 +74,19 @@ async fn conflict_tree_roundtrip_preserves_visible_and_hidden_modes() {
     assert_eq!(conflict.theirs.as_ref().unwrap().mode, 0);
 }
 
-/// A conflict entry's hidden (non-visible) leg may be a chunked file while
-/// the visible leg is small. Its chunk hashes must still be included in
-/// snapshot reachability or server GC can delete them.
-#[tokio::test]
-async fn reachability_expands_hidden_chunked_conflict_leg() {
+async fn hidden_chunked_conflict(ctx: &SyncCtx<'_>) -> (String, String) {
     const SIZE: u64 = 65 * 1024 * 1024 + 5;
-    const CHUNK_BYTES: usize = crate::large_file::CHUNK_BYTES;
-
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("ws");
-    std::fs::create_dir_all(&base).unwrap();
-    let state = crate::workspace_layout::ensure_workspace_state(&base).unwrap();
-    let hub = LocalHub::open(dir.path().join("hub-data"), None)
-        .await
-        .unwrap();
-    let api = ApiClient::local(hub, None);
-    let db = ClientDb::new(state).await.unwrap();
-    let ctx = SyncCtx::new(
-        &api,
-        &db,
-        &base,
-        "test-ws",
-        Some(TEST_PASSWORD),
-        feanorfs_common::LegacyPolicy::Reject,
-    );
 
     // Chunked file with a deterministic first chunk.
-    let path = base.join("large.bin");
+    let path = ctx.base.join("large.bin");
     let mut file = std::fs::File::create(&path).unwrap();
     file.set_len(SIZE).unwrap();
     file.seek(std::io::SeekFrom::Start(0)).unwrap();
     file.write_all(b"A-LARGEMK").unwrap();
     file.sync_all().unwrap();
     drop(file);
-    let fingerprint = crate::large_file::fingerprint(&base, TEST_PASSWORD, "large.bin").unwrap();
-    crate::large_file::upload(&ctx, "large.bin", &fingerprint.encrypted_hash)
+    let fingerprint = crate::large_file::fingerprint(ctx.base, TEST_PASSWORD, "large.bin").unwrap();
+    crate::large_file::upload(ctx, "large.bin", &fingerprint.encrypted_hash)
         .await
         .unwrap();
 
@@ -137,7 +114,7 @@ async fn reachability_expands_hidden_chunked_conflict_leg() {
     );
     let bundle =
         feanorfs_common::flat_to_tree_with_conflicts(&HashMap::new(), &[conflict]).unwrap();
-    let objects = ObjectStore::new(&ctx);
+    let objects = ObjectStore::new(ctx);
     let root = objects.put_bundle(&bundle).await.unwrap();
     let id = objects
         .put_snapshot(&Snapshot {
@@ -149,6 +126,19 @@ async fn reachability_expands_hidden_chunked_conflict_leg() {
         })
         .await
         .unwrap();
+    (id, fingerprint.encrypted_hash)
+}
+
+/// A conflict entry's hidden (non-visible) leg may be a chunked file while
+/// the visible leg is small. Its chunk hashes must still be included in
+/// snapshot reachability or server GC can delete them.
+#[tokio::test]
+async fn reachability_expands_hidden_chunked_conflict_leg() {
+    const CHUNK_BYTES: usize = crate::large_file::CHUNK_BYTES;
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let (id, _) = hidden_chunked_conflict(&ctx).await;
     let hashes = objects.snapshot_reachability(&id, true).await.unwrap();
 
     // Chunk 0 of the hidden leg, sealed exactly like the engine seals it.
@@ -165,6 +155,9 @@ async fn reachability_expands_hidden_chunked_conflict_leg() {
         hashes.contains(&chunk0_hash),
         "hidden chunked conflict leg chunks must be reachable"
     );
+    let mut incomplete = hashes;
+    incomplete.retain(|id| id != &chunk0_hash);
+    assert!(objects.trim_history(&id, &incomplete, 0).await.is_err());
 }
 
 /// The visible leg keeps its fast path: a small visible leg is not fetched
@@ -573,6 +566,53 @@ async fn only_intact_published_closures_are_extended() {
     let other = feanorfs_common::hash_bytes(b"other");
     std::fs::write(path.with_file_name(&other), &stored).unwrap();
     assert_eq!(objects.accepted_closure(&other).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn impossible_accepted_closures_cannot_displace_the_head_or_hide_its_parents() {
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let (left, _) = wide_commit(&ctx, &objects, 1, vec![]).await;
+    let (right, _) = wide_commit(&ctx, &objects, 2, vec![]).await;
+    let parents = [left.clone(), right.clone()];
+    let (head, _) = wide_commit(&ctx, &objects, 3, parents.to_vec()).await;
+
+    // The checksums are good, but no ancestor can include its descendant.
+    // Filtering this list would select the uncached parent's tree as head.
+    objects
+        .cache_manifest(&left, &[left.clone(), head.clone()], true)
+        .await
+        .unwrap();
+    assert!(objects.snapshot_reachability(&head, true).await.is_err());
+
+    // Each cached parent purports to supersede the other's closure.
+    for parent in &parents {
+        objects
+            .cache_manifest(parent, &parents, true)
+            .await
+            .unwrap();
+    }
+    assert!(objects.snapshot_reachability(&head, true).await.is_err());
+
+    // An independent cached branch must not mask a cycle elsewhere.
+    let (other, _) = wide_commit(&ctx, &objects, 4, vec![]).await;
+    let complete = objects.snapshot_reachability(&other, true).await.unwrap();
+    objects
+        .cache_manifest(&other, &complete, true)
+        .await
+        .unwrap();
+    let (merge, _) = wide_commit(&ctx, &objects, 5, vec![head, other.clone()]).await;
+    assert!(objects.snapshot_reachability(&merge, true).await.is_err());
+
+    // The newer left closure supersedes right, and right supersedes other.
+    // Left intentionally omits the oldest list, so it must stay omitted.
+    objects
+        .cache_manifest(&right, &[right.clone(), other.clone()], true)
+        .await
+        .unwrap();
+    let kept = objects.snapshot_reachability(&merge, true).await.unwrap();
+    assert!(kept.contains(&left) && kept.contains(&right) && !kept.contains(&other));
 }
 
 /// Editing one file in a wide folder used to stop publishing for good once
@@ -1213,6 +1253,36 @@ async fn ten_wide_commits(
         commits.push(commit);
     }
     commits
+}
+
+#[tokio::test]
+async fn trimming_requires_a_complete_head_and_never_introduces_new_ids() {
+    let harness = PrunedHistory::new().await;
+    let ctx = harness.ctx();
+    let objects = ObjectStore::new(&ctx);
+    let leaf = file_blob(&ctx, b"file").await;
+    let (head, root) = snapshot_with(&objects, &[("src/a", &leaf)], vec![]).await;
+    let child = objects.get_tree(&root).await.unwrap().entries[0]
+        .hash
+        .clone();
+    let full = full_walk(&objects, &head).await;
+    for missing in [&head, &root, &child, &leaf] {
+        let mut incomplete = full.clone();
+        incomplete.retain(|id| id != missing);
+        assert!(
+            objects.trim_history(&head, &incomplete, 0).await.is_err(),
+            "accepted incomplete head missing {missing}"
+        );
+    }
+
+    // Older snapshots can intentionally have just their ID retained.
+    let (next, next_root) = snapshot_with(&objects, &[], vec![head.clone()]).await;
+    let mut partial = vec![next.clone(), next_root, head];
+    partial.sort_unstable();
+    assert_eq!(
+        objects.trim_history(&next, &partial, 0).await.unwrap(),
+        (partial, None)
+    );
 }
 
 #[tokio::test]

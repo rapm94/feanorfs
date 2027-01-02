@@ -142,6 +142,25 @@ async fn offline_core(base: &tempfile::TempDir) -> ControllerCore {
 }
 
 #[tokio::test]
+async fn extra_catch_up_window_requires_only_inbound_work_on_normal_exit() {
+    let base = tempfile::tempdir().unwrap();
+    let mut core = offline_core(&base).await;
+    assert!(!core.needs_inbound_window(true, 12));
+    core.pending_remote = true;
+    assert!(core.needs_inbound_window(true, 12));
+    assert!(!core.needs_inbound_window(false, 12));
+    assert!(!core.needs_inbound_window(true, 1));
+    core.pending_local = true;
+    assert!(!core.needs_inbound_window(true, 12));
+    core.pending_local = false;
+    core.deferred_count = 1;
+    assert!(!core.needs_inbound_window(true, 12));
+    core.deferred_count = 0;
+    core.offline_failures = 1;
+    assert!(!core.needs_inbound_window(true, 12));
+}
+
+#[tokio::test]
 async fn retryable_refresh_failure_retains_pending_remote_work() {
     let base = tempfile::tempdir().unwrap();
     let mut core = offline_core(&base).await;
@@ -233,6 +252,27 @@ fn ephemeral_gate_requires_a_clean_settled_run() {
     assert!(ephemeral_cleanup_gate(&child_failed).is_err());
 }
 
+#[tokio::test(start_paused = true)]
+async fn pinned_check_waits_for_the_sync_lock_without_publishing_local_work() {
+    let base = tempfile::tempdir().unwrap();
+    let mut core = offline_core(&base).await;
+    let _other = feanorfs_agent_core::lock::SyncLock::acquire(base.path()).unwrap();
+    core.pending_remote = true;
+    core.pending_local = true;
+    core.settled_snapshot = None;
+    core.refresh_before_check().await;
+    assert_eq!(core.lock_failures, 0);
+
+    core.pending_local = false;
+    let start = tokio::time::Instant::now();
+    core.refresh_before_check().await;
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert_eq!(core.phase, ContinuousPhase::Offline);
+    assert!(core.pending_remote);
+    assert!(core.settled_snapshot.is_none());
+}
+
 #[tokio::test]
 async fn lock_contention_is_retried_soon_without_going_offline() {
     let base = tempfile::tempdir().unwrap();
@@ -312,12 +352,22 @@ async fn ephemeral_cleanup_removes_only_a_settled_worktree() {
         reason: "pending_conflicts".to_string(),
         detail: "overlap".to_string(),
     });
-    maybe_clean_ephemeral_worktree(base.path(), "worker", &conflicted)
+    std::fs::create_dir_all(
+        feanorfs_agent_core::paths::agent_root(base.path(), "worker")
+            .unwrap()
+            .join("state"),
+    )
+    .unwrap();
+    let own = || {
+        feanorfs_agent_core::ContinuousOwnerLock::acquire_interactive(base.path(), "worker")
+            .unwrap()
+    };
+    maybe_clean_ephemeral_worktree(base.path(), "worker", own(), &conflicted)
         .await
         .unwrap();
     assert!(worktree.exists(), "conflicts must retain the worktree");
 
-    maybe_clean_ephemeral_worktree(base.path(), "worker", &settled_outcome())
+    maybe_clean_ephemeral_worktree(base.path(), "worker", own(), &settled_outcome())
         .await
         .unwrap();
     assert!(!worktree.exists(), "a settled run removes its worktree");

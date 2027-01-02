@@ -37,7 +37,9 @@ pub(super) async fn run_agent_check(current_dir: &Path, name: &str, json: bool) 
 
 /// One bounded human line for the live continuous projection.
 fn render_live_line(live: &feanorfs_common::ContinuousAgentStatus) -> String {
-    let phase = live.phase.as_str();
+    let phase = live
+        .outcome
+        .map_or(live.phase.as_str(), |outcome| outcome.as_str());
     let head = live
         .observed_head
         .as_deref()
@@ -72,7 +74,7 @@ async fn agent_one_line_state(
     name: &str,
 ) -> String {
     let live = match feanorfs_agent_core::live_continuous_status(current_dir, name) {
-        Ok(Some(status)) if status.active => Some(status),
+        Ok(Some(status)) if status.active || status.outcome.is_some() => Some(status),
         _ => None,
     };
     match check_agent(current_dir, db, api, name).await {
@@ -85,7 +87,11 @@ async fn agent_one_line_state(
                 "clean".into()
             };
             match live {
-                Some(live) => format!("{state} [{}]", live.phase.as_str()),
+                Some(live) => format!(
+                    "{state} [{}]",
+                    live.outcome
+                        .map_or(live.phase.as_str(), |outcome| outcome.as_str())
+                ),
                 None => state,
             }
         }

@@ -70,6 +70,8 @@ pub fn inject_lost_cas(times: u32, replacement_head: Option<String>) {
 pub(crate) enum TestPublishCrashPoint {
     /// After the journal + `PublicationUncertain` record, before the CAS.
     BeforeCas,
+    /// The hub swapped the head, but the caller never received its response.
+    LostResponse,
     /// After the CAS won, before any bookkeeping write.
     AfterCas,
     /// After the history record, before the registry resolve.
@@ -181,7 +183,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
         for _ in 0..MAX_HEAD_RETRIES {
             if let Some(current) = &expected {
                 let current_files = self.load_files(current).await?;
-                if same_view(&current_files, files) {
+                if same_stored_view(&current_files, files) {
                     return Ok(current.clone());
                 }
             }
@@ -711,7 +713,13 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
             .swap_head(self.ctx.workspace_id(), Some(&head), &planned.candidate_id)
             .await?
         {
-            SwapHeadResult::Swapped => Ok(planned.candidate_id.clone()),
+            SwapHeadResult::Swapped => {
+                #[cfg(all(test, feature = "coordination"))]
+                if consume_publish_crash(TestPublishCrashPoint::LostResponse) {
+                    bail!("simulated lost response after guarded CAS");
+                }
+                Ok(planned.candidate_id.clone())
+            }
             SwapHeadResult::Conflict(Some(current)) => Err(anyhow::Error::new(LostCas {
                 current_head: current,
             })),
@@ -833,7 +841,7 @@ impl<'ctx, 'a> SnapshotEngine<'ctx, 'a> {
     ) -> Result<String> {
         let parent = self.read_ref(reference).await?;
         if let Some(current) = &parent {
-            if same_view(&self.load_files(current).await?, files) {
+            if same_stored_view(&self.load_files(current).await?, files) {
                 return Ok(current.clone());
             }
         }
@@ -1023,16 +1031,45 @@ pub(crate) async fn read_candidate_file(
     }
 }
 
+// A scan retains deletion markers. A tree cannot contain one, so normalize
+// only for the comparison with a stored view. Invalid markers must still go
+// through the builder's path checks instead of taking the unchanged shortcut.
+fn same_stored_view(
+    stored: &HashMap<String, FileState>,
+    scan: &HashMap<String, FileState>,
+) -> bool {
+    if stored.len() == scan.len() {
+        return same_view(stored, scan);
+    }
+    let mut live = scan.len();
+    for (path, file) in scan {
+        if file.deleted {
+            if path != &file.path
+                || !feanorfs_common::is_safe_rel_path(path)
+                || path.split('/').count() > feanorfs_common::MAX_TREE_DEPTH
+            {
+                return false;
+            }
+            live -= 1;
+        }
+    }
+    stored.len() == live && matches_entries(stored, scan)
+}
+
 fn same_view(left: &HashMap<String, FileState>, right: &HashMap<String, FileState>) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|(path, state)| {
-            right.get(path).is_some_and(|other| {
-                state.hash == other.hash
-                    && state.size == other.size
-                    && state.deleted == other.deleted
-                    && state.mode == other.mode
-            })
+    left.len() == right.len() && matches_entries(left, right)
+}
+
+fn matches_entries(left: &HashMap<String, FileState>, right: &HashMap<String, FileState>) -> bool {
+    left.iter().all(|(path, state)| {
+        right.get(path).is_some_and(|other| {
+            path == &other.path
+                && state.hash == other.hash
+                && state.size == other.size
+                && state.deleted == other.deleted
+                && state.mode == other.mode
         })
+    })
 }
 
 pub(crate) fn portable_file_mode(metadata: &std::fs::Metadata) -> u32 {
