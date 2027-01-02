@@ -73,7 +73,7 @@ unicode-normalization = "0.1"
 diffy = "0.5"
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 # NAT traversal: UPnP IGD + NAT-PMP/PCP gateway port mapping for direct mesh candidates.
-igd-next = "0.17"
+igd-next = "0.18"
 # Coordinated UDP hole punch transport over QUIC. One Rustls provider stays
 # process-wide: select quinn's aws-lc-rs integration to match the rest of the
 # workspace and keep rustls auto-detection unambiguous.
