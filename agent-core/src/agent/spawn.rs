@@ -399,7 +399,7 @@ async fn spawn_agent_with_ctx(
     replace: bool,
 ) -> Result<usize> {
     validate_name(name)?;
-    let _runner_lifecycle = if replace {
+    let runner_lifecycle = if replace {
         Some(super::runner::RunnerLifecycleLock::acquire_async(ctx.base).await?)
     } else {
         None
@@ -412,18 +412,11 @@ async fn spawn_agent_with_ctx(
             "agent workspace '{name}' has a configured runner; runner removal is required before replacement"
         );
     }
-    let _owner = if let Some(lifecycle) = &_runner_lifecycle {
+    if let Some(lifecycle) = &runner_lifecycle {
         if crate::paths::agent_state_dir(ctx.base, name)?.try_exists()? {
-            Some(
-                super::ContinuousOwnerLock::try_acquire_locked(ctx.base, name, lifecycle)?
-                    .context("stop the active agent before replacing its worktree")?,
-            )
-        } else {
-            None
+            super::runner::ensure_no_interactive_owner(ctx.base, name, lifecycle)?;
         }
-    } else {
-        None
-    };
+    }
     if target.exists() {
         if replace {
             // Preserve the original agent tree until the new copy is committed.
@@ -509,7 +502,9 @@ async fn spawn_agent_with_ctx(
                 backup.display()
             );
         }
-        fs::rename(&owned_root, &backup).await?;
+        fs::rename(&owned_root, &backup)
+            .await
+            .context("stage the original agent root for replacement")?;
         Some(backup)
     } else {
         None

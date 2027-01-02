@@ -17,7 +17,11 @@ use super::test_hooks::{notify_lifecycle_lock_contention, pause_operation_guard_
 
 const LIFETIME_LOCK: &str = "runner-lifetime.lock";
 pub(super) const CONFIGURE_LOCK: &str = "runner-configure.lock";
-pub(super) fn ensure_no_interactive_owner(
+
+/// The caller keeps the workspace lifecycle lock through the mutation. Every
+/// interactive owner needs it to start, so the probe can close the lock file
+/// inside the agent directory before Windows renames or removes that directory.
+pub(crate) fn ensure_no_interactive_owner(
     base: &Path,
     agent: &str,
     lifecycle: &RunnerLifecycleLock,
